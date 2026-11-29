@@ -351,6 +351,11 @@ mod tests {
             // Main structure
             harness.get_by_label("Data Plot");
             harness.get_by_label("TGA Plot Information");
+            harness.get_by_label("Instructions:");
+            harness.get_by_label("- Click a curve to select it");
+            harness.get_by_label("- Right-drag to select a region");
+            harness.get_by_label("- Scroll to zoom; left-drag to pan");
+            harness.get_by_label("- Double-click to reset the view");
 
             // Top menus
             harness.get_by_label("File Manager");

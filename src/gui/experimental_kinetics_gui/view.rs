@@ -191,22 +191,22 @@ impl PlotView {
         ui.heading("TGA Plot Information");
         ui.separator();
         // Инструкции по использованию
-        ui.label("Инструкция:");
-        ui.label("- Кликните по кривой, чтобы выбрать её");
-        ui.label("- Потяните мышью, чтобы выделить область");
-        ui.label("- Колесо мыши — масштаб, перетаскивание — сдвиг");
-        ui.label("- Двойной клик — сброс вида");
+        ui.label("Instructions:");
+        ui.label("- Click a curve to select it");
+        ui.label("- Right-drag to select a region");
+        ui.label("- Scroll to zoom; left-drag to pan");
+        ui.label("- Double-click to reset the view");
         ui.separator();
         // Информация о выбранном графике
         if let Some(index) = model.get_selected_curve_index() {
             // Получаем выбранный график
             let curve = &model.plots[index];
             // Отображаем имя выбранного графика
-            ui.label(format!("Выбрано: {}", curve.get_name()));
-            ui.label(format!("График: {} vs {}", curve.y_name, curve.x_name));
+            ui.label(format!("Selected: {}", curve.get_name()));
+            ui.label(format!("Curve: {} vs {}", curve.y_name, curve.x_name));
         } else {
             // Если график не выбран, показываем соответствующее сообщение
-            ui.label("График не выбран");
+            ui.label("No curve selected");
         }
 
         if let Some([x, y]) = model.interaction.pointer_coordinate {
@@ -218,7 +218,7 @@ impl PlotView {
         if let Some(rect) = &model.interaction.selection_rect {
             let (x_min, x_max, y_min, y_max) = rect.bounds();
             ui.label(format!(
-                "Выделение: x=[{:.2}, {:.2}], y=[{:.2}, {:.2}]",
+                "Selection: x=[{:.2}, {:.2}], y=[{:.2}, {:.2}]",
                 x_min, x_max, y_min, y_max
             ));
 
@@ -230,12 +230,12 @@ impl PlotView {
                 .collect();
 
             if !highlighted.is_empty() {
-                ui.label(format!("Подсвечены: {}", highlighted.join(", ")));
+                ui.label(format!("Highlighted: {}", highlighted.join(", ")));
             }
         }
 
         ui.label(format!(
-            "Вид: x=[{:.2}, {:.2}], y=[{:.2}, {:.2}]",
+            "View: x=[{:.2}, {:.2}], y=[{:.2}, {:.2}]",
             model.interaction.view_range.0,
             model.interaction.view_range.1,
             model.interaction.view_y_range.0,
