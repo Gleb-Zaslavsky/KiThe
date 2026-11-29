@@ -105,6 +105,86 @@ mod tests {
     }
 
     #[derive(Debug)]
+    struct ShapeMetrics {
+        signed_bias_fraction: f64,
+        normalized_rmse: f64,
+        max_error_fraction: f64,
+        correlation: f64,
+        range_ratio: f64,
+    }
+
+    fn shape_metrics(expected: &[f64], actual: &[f64]) -> ShapeMetrics {
+        assert_eq!(expected.len(), actual.len());
+        assert!(expected.len() >= 3);
+
+        let expected_mean = expected.iter().sum::<f64>() / expected.len() as f64;
+        let actual_mean = actual.iter().sum::<f64>() / actual.len() as f64;
+        let expected_range = expected.iter().copied().fold(f64::NEG_INFINITY, f64::max)
+            - expected.iter().copied().fold(f64::INFINITY, f64::min);
+        let actual_range = actual.iter().copied().fold(f64::NEG_INFINITY, f64::max)
+            - actual.iter().copied().fold(f64::INFINITY, f64::min);
+        assert!(expected_range.is_finite() && expected_range > 0.0);
+
+        let squared_error = expected
+            .iter()
+            .zip(actual)
+            .map(|(expected, actual)| (actual - expected).powi(2))
+            .sum::<f64>();
+        let max_error = expected
+            .iter()
+            .zip(actual)
+            .map(|(expected, actual)| (actual - expected).abs())
+            .fold(0.0_f64, f64::max);
+        let covariance = expected
+            .iter()
+            .zip(actual)
+            .map(|(expected, actual)| (expected - expected_mean) * (actual - actual_mean))
+            .sum::<f64>();
+        let expected_variance = expected
+            .iter()
+            .map(|value| (value - expected_mean).powi(2))
+            .sum::<f64>();
+        let actual_variance = actual
+            .iter()
+            .map(|value| (value - actual_mean).powi(2))
+            .sum::<f64>();
+
+        ShapeMetrics {
+            signed_bias_fraction: (actual_mean - expected_mean) / expected_range,
+            normalized_rmse: (squared_error / expected.len() as f64).sqrt() / expected_range,
+            max_error_fraction: max_error / expected_range,
+            correlation: covariance / (expected_variance * actual_variance).sqrt(),
+            range_ratio: actual_range / expected_range,
+        }
+    }
+
+    fn shape_is_preserved(metrics: &ShapeMetrics) -> bool {
+        metrics.signed_bias_fraction.abs() <= 0.05
+            && metrics.normalized_rmse <= 0.08
+            && metrics.max_error_fraction <= 0.15
+            && metrics.correlation >= 0.995
+            && (0.85..=1.15).contains(&metrics.range_ratio)
+    }
+
+    fn transition_matrix_truth(signal: &str, time: f64) -> f64 {
+        match signal {
+            "mass" => 100.0 - 30.0 / (1.0 + (-(time - 120.0) / 16.0).exp()),
+            _ => 300.0 + 0.08 * time + 2.0 / (1.0 + (-(time - 150.0) / 25.0).exp()),
+        }
+    }
+
+    #[test]
+    fn shape_criteria_reject_a_constant_offset_even_when_correlation_is_perfect() {
+        let expected = [0.0, 1.0, 2.0, 3.0, 4.0];
+        let offset = [2.0, 3.0, 4.0, 5.0, 6.0];
+        let metrics = shape_metrics(&expected, &offset);
+
+        assert!((metrics.correlation - 1.0).abs() < 1e-12);
+        assert!(metrics.signed_bias_fraction.abs() > 0.05);
+        assert!(!shape_is_preserved(&metrics));
+    }
+
+    #[derive(Debug)]
     struct SignalFidelity {
         peak_height_error: f64,
         peak_time_error: f64,
@@ -334,6 +414,130 @@ mod tests {
             ds.history_of_operations.vector_of_operations.len(),
             history_len
         );
+    }
+
+    #[test]
+    fn synchronized_rolling_mean_uses_one_complete_case_mask_and_one_undo_step() {
+        let csv = make_csv(12, 7322);
+        let mut dataset = ds_from_csv(&csv);
+        dataset.frame = df!(
+            "time" => (0..12).map(|index| index as f64).collect::<Vec<_>>(),
+            "mass" => (0..12).map(|index| (index < 4 || index > 5).then_some(index as f64)).collect::<Vec<_>>(),
+            "temperature" => (0..12).map(|index| (index != 7).then_some(300.0 + index as f64)).collect::<Vec<_>>()
+        )
+        .unwrap()
+        .lazy();
+
+        let history_before = dataset.history_of_operations.vector_of_operations.len();
+        let undo_before = dataset.undo_depth();
+        let synchronized = dataset
+            .clone()
+            .rolling_mean_columns_synchronized_as(
+                "time",
+                &["mass", "temperature"],
+                &[Some("rolling_mass"), Some("rolling_temperature")],
+                3,
+                Some("rolling_time"),
+            )
+            .unwrap();
+        let frame = synchronized.frame.clone().collect().unwrap();
+        let mass = frame.column("rolling_mass").unwrap().f64().unwrap();
+        let temperature = frame
+            .column("rolling_temperature")
+            .unwrap()
+            .f64()
+            .unwrap();
+        let averaged_time = frame.column("rolling_time").unwrap().f64().unwrap();
+        let mass_mask = mass.iter().map(|value| value.is_some()).collect::<Vec<_>>();
+        assert_eq!(
+            mass_mask,
+            temperature
+                .iter()
+                .map(|value| value.is_some())
+                .collect::<Vec<_>>()
+        );
+        assert_eq!(
+            mass_mask,
+            averaged_time
+                .iter()
+                .map(|value| value.is_some())
+                .collect::<Vec<_>>()
+        );
+        assert_eq!(
+            mass_mask,
+            (0..12).map(|index| [2, 3, 10, 11].contains(&index)).collect::<Vec<_>>()
+        );
+        assert_eq!(mass.get(3), Some(2.0));
+        assert_eq!(temperature.get(3), Some(302.0));
+        assert_eq!(averaged_time.get(3), Some(2.0));
+        assert_eq!(frame.height(), 12);
+        assert_eq!(frame.column("mass").unwrap().null_count(), 2);
+        assert_eq!(synchronized.schema.time.as_deref(), Some("rolling_time"));
+        assert_eq!(synchronized.schema.mass.as_deref(), Some("rolling_mass"));
+        assert_eq!(
+            synchronized.schema.temperature.as_deref(),
+            Some("rolling_temperature")
+        );
+        assert_eq!(
+            synchronized.history_of_operations.vector_of_operations.len(),
+            history_before + 1
+        );
+        assert_eq!(synchronized.undo_depth(), undo_before + 1);
+
+        let mut undo = synchronized.clone();
+        undo.undo_last().unwrap();
+        assert_eq!(undo.list_of_columns(), dataset.list_of_columns());
+        assert_eq!(undo.schema.time, dataset.schema.time);
+        assert_eq!(undo.schema.mass, dataset.schema.mass);
+        assert_eq!(undo.schema.temperature, dataset.schema.temperature);
+    }
+
+    #[test]
+    fn synchronized_rolling_mean_rejects_bad_names_and_short_common_runs_atomically() {
+        let csv = make_csv(8, 7323);
+        let mut dataset = ds_from_csv(&csv);
+        dataset.frame = df!(
+            "time" => (0..8).map(|index| index as f64).collect::<Vec<_>>(),
+            "mass" => [Some(1.0), None, Some(3.0), None, Some(5.0), None, Some(7.0), None],
+            "temperature" => [Some(300.0), Some(301.0), Some(302.0), Some(303.0), Some(304.0), Some(305.0), Some(306.0), Some(307.0)]
+        )
+        .unwrap()
+        .lazy();
+        let columns_before = dataset.list_of_columns();
+        let history_before = dataset.history_of_operations.vector_of_operations.len();
+        let undo_before = dataset.undo_depth();
+
+        let no_common_window = dataset
+            .clone()
+            .rolling_mean_columns_synchronized_as(
+                "time",
+                &["mass", "temperature"],
+                &[None, None],
+                2,
+                None,
+            )
+            .unwrap_err();
+        assert!(no_common_window.to_string().contains("longest segment has 1 rows"));
+        let conflicting_name = dataset
+            .clone()
+            .rolling_mean_columns_synchronized_as(
+                "time",
+                &["mass", "temperature"],
+                &[Some("time"), Some("rolling_temperature")],
+                1,
+                None,
+            )
+            .unwrap_err();
+        assert!(matches!(
+            conflicting_name,
+            TGADomainError::ColumnAlreadyExists(_)
+        ));
+        assert_eq!(dataset.list_of_columns(), columns_before);
+        assert_eq!(
+            dataset.history_of_operations.vector_of_operations.len(),
+            history_before
+        );
+        assert_eq!(dataset.undo_depth(), undo_before);
     }
 
     #[test]
@@ -1410,6 +1614,44 @@ mod tests {
         assert_eq!(df.column("temperature_lowess").unwrap().len(), df.height());
         assert_eq!(df.column("mass_lowess").unwrap().null_count(), 0);
         assert_eq!(df.column("temperature_lowess").unwrap().null_count(), 0);
+    }
+
+    #[test]
+    fn lowess_rejects_non_monotone_x_without_mutating_dataset() {
+        let csv = make_csv(40, 91012);
+        let mut ds = ds_from_csv(&csv);
+        let mut frame = ds.frame.clone().collect().unwrap();
+        let mut time = frame
+            .column("time")
+            .unwrap()
+            .f64()
+            .unwrap()
+            .into_no_null_iter()
+            .collect::<Vec<_>>();
+        time.swap(18, 19);
+        frame
+            .with_column(Series::new("time".into(), time).into())
+            .unwrap();
+        ds.frame = frame.lazy();
+
+        let history_len = ds.history_of_operations.vector_of_operations.len();
+        let error = ds
+            .clone()
+            .lowess_smooth_column_as("time", "mass", Some("lowess_mass"), LowessConfig::default())
+            .unwrap_err();
+
+        assert!(error.to_string().contains("strictly increasing"));
+        let bound_time_error = ds
+            .clone()
+            .lowess_filter_column_as("mass", 0.2, Some("bound_time_lowess"))
+            .unwrap_err();
+        assert!(bound_time_error.to_string().contains("strictly increasing"));
+        let frame_after = ds.frame.clone().collect().unwrap();
+        assert!(frame_after.column("lowess_mass").is_err());
+        assert_eq!(
+            ds.history_of_operations.vector_of_operations.len(),
+            history_len
+        );
     }
 
     #[test]
@@ -2563,11 +2805,11 @@ mod tests {
         let time = (0..240).map(|index| index as f64).collect::<Vec<_>>();
         let mut mass = time
             .iter()
-            .map(|t| Some(100.0 - 0.00001 * t * t))
+            .map(|t| Some(transition_matrix_truth("mass", *t)))
             .collect::<Vec<_>>();
         let mut temperature = time
             .iter()
-            .map(|t| Some(300.0 + 0.05 * t + 0.00001 * t * t))
+            .map(|t| Some(transition_matrix_truth("temperature", *t)))
             .collect::<Vec<_>>();
         for value in &mut mass[70..76] {
             *value = None;
@@ -2591,6 +2833,12 @@ mod tests {
             Method::LsqSpline,
         ];
         let mut transitions = 0;
+        let mut max_bias_fraction = 0.0_f64;
+        let mut max_normalized_rmse = 0.0_f64;
+        let mut max_error_fraction = 0.0_f64;
+        let mut min_correlation = 1.0_f64;
+        let mut min_range_ratio = f64::INFINITY;
+        let mut max_range_ratio = 0.0_f64;
         for signal in ["mass", "temperature"] {
             let expected_source = if signal == "mass" {
                 &source_mass
@@ -2610,7 +2858,9 @@ mod tests {
                     let second_result = second
                         .apply(first_result, &first_name, &second_name, &active_time)
                         .unwrap_or_else(|error| {
-                            panic!("transition {first:?} -> {second:?} failed for {signal}: {error:?}")
+                            panic!(
+                                "transition {first:?} -> {second:?} failed for {signal}: {error:?}"
+                            )
                         });
 
                     let frame = second_result.frame.clone().collect().unwrap();
@@ -2635,27 +2885,31 @@ mod tests {
                             );
                         }
                     }
-                    let block = second_result.materialize(final_time, &[&second_name]).unwrap();
+                    let block = second_result
+                        .materialize(final_time, &[&second_name])
+                        .unwrap();
                     let values = block.columns.get(&second_name).unwrap();
-                    assert!(values.len() >= 80, "{first:?} -> {second:?}: {} points", values.len());
+                    assert!(
+                        values.len() >= 80,
+                        "{first:?} -> {second:?}: {} points",
+                        values.len()
+                    );
                     assert!(block.grid.windows(2).all(|pair| pair[1] > pair[0]));
-                    let max_truth_error = block
+                    let expected_values = block
                         .grid
                         .iter()
-                        .zip(values.iter())
-                        .map(|(x, actual)| {
-                            let expected = if signal == "mass" {
-                                100.0 - 0.00001 * x * x
-                            } else {
-                                300.0 + 0.05 * x + 0.00001 * x * x
-                            };
-                            (actual - expected).abs()
-                        })
-                        .fold(0.0_f64, f64::max);
-                    let tolerance = if signal == "mass" { 0.2 } else { 0.4 };
+                        .map(|x| transition_matrix_truth(signal, *x))
+                        .collect::<Vec<_>>();
+                    let shape = shape_metrics(&expected_values, values);
+                    max_bias_fraction = max_bias_fraction.max(shape.signed_bias_fraction.abs());
+                    max_normalized_rmse = max_normalized_rmse.max(shape.normalized_rmse);
+                    max_error_fraction = max_error_fraction.max(shape.max_error_fraction);
+                    min_correlation = min_correlation.min(shape.correlation);
+                    min_range_ratio = min_range_ratio.min(shape.range_ratio);
+                    max_range_ratio = max_range_ratio.max(shape.range_ratio);
                     assert!(
-                        max_truth_error < tolerance,
-                        "{first:?} -> {second:?} on {signal}: max truth error {max_truth_error}"
+                        shape_is_preserved(&shape),
+                        "{first:?} -> {second:?} on {signal}: shape changed beyond tolerance: {shape:?}"
                     );
 
                     let coverage = second_result
@@ -2671,5 +2925,8 @@ mod tests {
             }
         }
         assert_eq!(transitions, 72);
+        println!(
+            "transition-matrix shape gates: max |bias|={max_bias_fraction:.4}, max NRMSE={max_normalized_rmse:.4}, max point error={max_error_fraction:.4}, min corr={min_correlation:.6}, range ratio=[{min_range_ratio:.4}, {max_range_ratio:.4}]"
+        );
     }
 }

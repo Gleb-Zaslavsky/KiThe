@@ -109,6 +109,11 @@ pub struct Mathematics {
     rolling_col: Option<String>,
     rolling_window: usize,
     rolling_out_col: String,
+    rolling_synchronized_group: bool,
+    rolling_group_columns: Vec<String>,
+    rolling_group_out_columns: HashMap<String, String>,
+    rolling_group_smooth_x: bool,
+    rolling_group_out_x: String,
 
     splines_new_time_col: String,
     splines_n_points: usize,
@@ -258,6 +263,11 @@ impl Mathematics {
             rolling_col: None,
             rolling_window: 5,
             rolling_out_col: String::new(),
+            rolling_synchronized_group: false,
+            rolling_group_columns: Vec::new(),
+            rolling_group_out_columns: HashMap::new(),
+            rolling_group_smooth_x: false,
+            rolling_group_out_x: String::new(),
 
             splines_new_time_col: String::new(),
             splines_n_points: 1000,
@@ -756,22 +766,110 @@ impl Mathematics {
             .open(&mut open)
             .resizable(false)
             .show(ctx, |ui| {
-                ui.label("Sliding-window arithmetic mean for smoothing short-scale fluctuations. Apply reads the selected column and window size; a different output name creates a new column, while the source name replaces it.");
+                ui.label("Sliding-window arithmetic mean for reducing short-scale fluctuations. The default mode smooths one signal; synchronized mode gives selected signals one shared valid-row mask.");
                 ui.add_space(4.0);
-                match Self::columns_for_selected(model) {
-                    Ok(columns) => {
-                        let default_col = model.this_is_y().ok();
-                        Self::selected_column_ui(
-                            ui,
-                            "Column",
-                            "rolling_mean_column_combo",
-                            &mut self.rolling_col,
-                            &columns,
-                            default_col.as_deref(),
-                        );
+                ui.checkbox(
+                    &mut self.rolling_synchronized_group,
+                    "Synchronized group (shared valid rows)",
+                )
+                .on_hover_text(
+                    "Smooth several signals together. A row is used only when the selected X and every selected signal are finite; all outputs then have identical valid rows.",
+                );
+
+                let selected_x = model.this_is_x().ok();
+                let selected_experiment = model.get_experiment_by_selected_curve().ok();
+                let group_candidates = match (&selected_x, &selected_experiment) {
+                    (Some(x), Some(id)) => {
+                        let mut candidates = Vec::new();
+                        for curve in model
+                            .plots
+                            .iter()
+                            .filter(|curve| curve.experiment_id == *id && curve.x_name == *x)
+                        {
+                            if !candidates.contains(&curve.y_name) {
+                                candidates.push(curve.y_name.clone());
+                            }
+                        }
+                        candidates
                     }
-                    Err(err) => {
-                        ui.colored_label(egui::Color32::RED, Self::error_text(err));
+                    _ => Vec::new(),
+                };
+
+                if self.rolling_synchronized_group {
+                    if group_candidates.is_empty() {
+                        ui.colored_label(
+                            egui::Color32::YELLOW,
+                            "Select a plotted curve first. Only curves from the same experiment and sharing its X grid can be grouped.",
+                        );
+                    } else {
+                        self.rolling_group_columns
+                            .retain(|column| group_candidates.contains(column));
+                        if self.rolling_group_columns.is_empty()
+                            && let Some(default_y) = model.this_is_y().ok()
+                            && group_candidates.contains(&default_y)
+                        {
+                            self.rolling_group_columns.push(default_y);
+                        }
+                        ui.label(format!(
+                            "Shared X: {}",
+                            selected_x.as_deref().unwrap_or("<none>")
+                        ));
+                        ui.label("Signals on this plotted X grid:");
+                        for column in &group_candidates {
+                            let mut checked = self.rolling_group_columns.contains(column);
+                            ui.push_id(("rolling_group_signal", column), |ui| {
+                                if ui.checkbox(&mut checked, column).changed() {
+                                    if checked {
+                                        self.rolling_group_columns.push(column.clone());
+                                    } else {
+                                        self.rolling_group_columns
+                                            .retain(|selected| selected != column);
+                                    }
+                                }
+                            });
+                            if checked {
+                                let output = self
+                                    .rolling_group_out_columns
+                                    .entry(column.clone())
+                                    .or_default();
+                                ui.horizontal(|ui| {
+                                    let label = ui.label(format!("Output for {column}"));
+                                    ui.text_edit_singleline(output).labelled_by(label.id);
+                                });
+                            }
+                        }
+                        ui.checkbox(
+                            &mut self.rolling_group_smooth_x,
+                            "Also create an averaged X column",
+                        )
+                        .on_hover_text(
+                            "Creates a new X column using the same window and common mask, then makes it the experiment's active time binding. The source X stays unchanged.",
+                        );
+                        if self.rolling_group_smooth_x {
+                            ui.horizontal(|ui| {
+                                let label = ui.label("Averaged X output");
+                                ui.text_edit_singleline(&mut self.rolling_group_out_x)
+                                    .labelled_by(label.id);
+                            });
+                        }
+                        ui.label("Any missing value in a selected signal excludes that row from every grouped output window. Source columns are preserved unless you explicitly enter a source name as its output.");
+                    }
+                } else {
+                    match Self::columns_for_selected(model) {
+                        Ok(columns) => {
+                            let default_col = model.this_is_y().ok();
+                            Self::selected_column_ui(
+                                ui,
+                                "Column",
+                                "rolling_mean_column_combo",
+                                &mut self.rolling_col,
+                                &columns,
+                                default_col.as_deref(),
+                            );
+                        }
+                        Err(err) => {
+                            ui.colored_label(egui::Color32::RED, Self::error_text(err));
+                        }
                     }
                 }
 
@@ -784,30 +882,58 @@ impl Mathematics {
                 });
                 self.show_window_duration(ui, model, self.rolling_window);
 
-                ui.horizontal(|ui| {
-                    let label = ui.label("Output column (optional)");
-                    let input = ui.text_edit_singleline(&mut self.rolling_out_col);
-                    input.labelled_by(label.id);
-                });
+                if !self.rolling_synchronized_group {
+                    ui.horizontal(|ui| {
+                        let label = ui.label("Output column (optional)");
+                        let input = ui.text_edit_singleline(&mut self.rolling_out_col);
+                        input.labelled_by(label.id);
+                    });
+                }
 
                 ui.horizontal(|ui| {
-                    if ui.button("Apply").on_hover_text("Requires a source column and window size. A different output name creates a column; using the source name edits it in place.").clicked() {
-                        let Some(col) = self.rolling_col.clone().or_else(|| model.this_is_y().ok())
-                        else {
-                            let _ = model.push_message("Select a column first.");
-                            return;
-                        };
-                        let out_col = if self.rolling_out_col.trim().is_empty() {
-                            None
+                    if ui.button("Apply").on_hover_text("Uses the selected window. Single mode processes one signal. Synchronized mode processes every checked signal atomically with one complete-case mask; it creates one output per signal and optionally a new active averaged X column.").clicked() {
+                        let result = if self.rolling_synchronized_group {
+                            let Some(x_column) = selected_x.as_deref() else {
+                                let _ = model.push_message("Select a plotted curve to choose the shared X grid.");
+                                return;
+                            };
+                            if self.rolling_group_columns.is_empty() {
+                                let _ = model.push_message("Select at least one signal for synchronized rolling mean.");
+                                return;
+                            }
+                            let columns = self.rolling_group_columns.iter().map(String::as_str).collect::<Vec<_>>();
+                            let outputs = self.rolling_group_columns.iter().map(|column| {
+                                self.rolling_group_out_columns
+                                    .get(column)
+                                    .map(|name| name.trim())
+                                    .filter(|name| !name.is_empty())
+                            }).collect::<Vec<_>>();
+                            let output_x = self.rolling_group_smooth_x.then_some(self.rolling_group_out_x.trim());
+                            model.synchronized_rolling_mean_for_selected_as(
+                                x_column,
+                                &columns,
+                                &outputs,
+                                self.rolling_window.max(1),
+                                output_x,
+                            )
                         } else {
-                            Some(self.rolling_out_col.trim())
+                            let Some(col) = self.rolling_col.clone().or_else(|| model.this_is_y().ok())
+                            else {
+                                let _ = model.push_message("Select a column first.");
+                                return;
+                            };
+                            let out_col = if self.rolling_out_col.trim().is_empty() {
+                                None
+                            } else {
+                                Some(self.rolling_out_col.trim())
+                            };
+                            model.rolling_mean_for_selected_as(
+                                &col,
+                                self.rolling_window.max(1),
+                                out_col,
+                            )
                         };
-
-                        match model.rolling_mean_for_selected_as(
-                            &col,
-                            self.rolling_window.max(1),
-                            out_col,
-                        ) {
+                        match result {
                             Ok(()) => Self::finalize_success(model, "Rolling mean applied"),
                             Err(err) => Self::set_action_error(model, err),
                         }
@@ -1455,7 +1581,7 @@ impl Mathematics {
 
 #[cfg(test)]
 mod tests {
-    use super::Mathematics;
+    use super::{HampelStrategy, Mathematics};
     use crate::Kinetics::experimental_kinetics::experiment_series_main::{
         ExperimentMeta, ExperimentThermalMode,
     };
@@ -1635,7 +1761,7 @@ mod tests {
     }
 
     #[test]
-    fn gui_filter_chain_handles_null_edges_and_gaps_through_rolling_sg_and_lsq() {
+    fn gui_filter_chain_handles_null_gaps_through_rolling_hampel_lowess_and_lsq() {
         struct State {
             model: PlotModel,
             math: Mathematics,
@@ -1770,6 +1896,115 @@ mod tests {
                 && curve.point_segments().len() >= 2
         }));
 
+        {
+            let math = &mut harness.state_mut().math;
+            math.show_rolling_window = false;
+            math.show_hampel_window = true;
+            math.hampel_col = Some("rolling_mass".into());
+            math.hampel_window = 5;
+            math.hampel_sigma = 3.0;
+            math.hampel_strategy = HampelStrategy::ReplaceWithMedian;
+            math.hampel_out_col = "hampel_rolling_mass".into();
+        }
+        harness.run();
+        harness.get_by_label("Apply").click();
+        harness.run();
+        let frame = harness
+            .state()
+            .model
+            .series
+            .get_experiment_by_id(ID)
+            .unwrap()
+            .dataset
+            .frame
+            .clone()
+            .collect()
+            .unwrap();
+        let rolling_mass = frame
+            .column("rolling_mass")
+            .unwrap()
+            .f64()
+            .unwrap()
+            .iter()
+            .collect::<Vec<_>>();
+        let hampel_mass = frame
+            .column("hampel_rolling_mass")
+            .unwrap()
+            .f64()
+            .unwrap()
+            .iter()
+            .collect::<Vec<_>>();
+        assert_eq!(
+            rolling_mass.iter().map(Option::is_some).collect::<Vec<_>>(),
+            hampel_mass.iter().map(Option::is_some).collect::<Vec<_>>(),
+            "Hampel must preserve null locations"
+        );
+        assert_eq!(
+            frame
+                .column("mass")
+                .unwrap()
+                .f64()
+                .unwrap()
+                .iter()
+                .collect::<Vec<_>>(),
+            source_mass
+        );
+        assert!(harness.state().model.plots.iter().any(|curve| {
+            curve.experiment_id == ID
+                && curve.y_name == "hampel_rolling_mass"
+                && curve.x_name == "time"
+                && curve.point_segments().len() >= 2
+        }));
+
+        {
+            let math = &mut harness.state_mut().math;
+            math.show_hampel_window = false;
+            math.show_lowess_window = true;
+            math.lowess_time_col = Some("time".into());
+            math.lowess_selected_cols = vec!["rolling_mass".into()];
+            math.lowess_out_cols
+                .insert("rolling_mass".into(), "lowess_rolling_mass".into());
+            math.lowess_fraction = 0.3;
+            math.lowess_iterations = 2;
+            math.lowess_delta = 0.0;
+            math.lowess_parallel = false;
+        }
+        harness.run();
+        harness.get_by_label("Apply").click();
+        harness.run();
+        let frame = harness
+            .state()
+            .model
+            .series
+            .get_experiment_by_id(ID)
+            .unwrap()
+            .dataset
+            .frame
+            .clone()
+            .collect()
+            .unwrap();
+        let lowess_mass = frame
+            .column("lowess_rolling_mass")
+            .unwrap()
+            .f64()
+            .unwrap()
+            .iter()
+            .collect::<Vec<_>>();
+        assert_eq!(
+            rolling_mass.iter().map(Option::is_some).collect::<Vec<_>>(),
+            lowess_mass.iter().map(Option::is_some).collect::<Vec<_>>(),
+            "LOWESS must preserve null locations"
+        );
+        let lowess_curve = harness
+            .state()
+            .model
+            .plots
+            .iter()
+            .find(|curve| curve.experiment_id == ID && curve.y_name == "lowess_rolling_mass")
+            .expect("LOWESS result should have a graph");
+        assert_eq!(lowess_curve.x_name, "time");
+        assert!(lowess_curve.point_segments().len() >= 2);
+
         let rolling_curve = harness
             .state()
             .model
@@ -1780,6 +2015,7 @@ mod tests {
         harness.state_mut().model.select_curve(rolling_curve);
         {
             let math = &mut harness.state_mut().math;
+            math.show_lowess_window = false;
             math.show_rolling_window = false;
             math.show_sg_window = true;
             math.sg_col = Some("rolling_mass".into());
@@ -1843,8 +2079,8 @@ mod tests {
         harness.get_by_label("Apply").click();
         harness.run();
 
-        let state = harness.state();
-        let frame = state
+        let frame = harness
+            .state()
             .model
             .series
             .get_experiment_by_id(ID)
@@ -1858,6 +2094,53 @@ mod tests {
             assert!(frame.column(name).is_ok(), "missing LSQ output {name}");
         }
         assert!(frame.column("lsq_mass").unwrap().null_count() > 0);
+
+        {
+            let math = &mut harness.state_mut().math;
+            math.show_sql_splines_window = false;
+            math.show_lowess_window = true;
+            math.lowess_time_col = Some("time_resampled".into());
+            math.lowess_selected_cols = vec!["lsq_mass".into()];
+            math.lowess_out_cols
+                .insert("lsq_mass".into(), "lowess_lsq_mass".into());
+            math.lowess_fraction = 0.5;
+            math.lowess_iterations = 2;
+            math.lowess_delta = 0.0;
+            math.lowess_parallel = false;
+        }
+        harness.run();
+        harness.get_by_label("Apply").click();
+        harness.run();
+
+        let state = harness.state();
+        let frame = state
+            .model
+            .series
+            .get_experiment_by_id(ID)
+            .unwrap()
+            .dataset
+            .frame
+            .clone()
+            .collect()
+            .unwrap();
+        assert!(frame.column("lsq_mass").unwrap().null_count() > 0);
+        let lsq_mask = frame
+            .column("lsq_mass")
+            .unwrap()
+            .f64()
+            .unwrap()
+            .iter()
+            .map(|value| value.is_some())
+            .collect::<Vec<_>>();
+        let lowess_lsq_mask = frame
+            .column("lowess_lsq_mass")
+            .unwrap()
+            .f64()
+            .unwrap()
+            .iter()
+            .map(|value| value.is_some())
+            .collect::<Vec<_>>();
+        assert_eq!(lsq_mask, lowess_lsq_mask);
         assert_eq!(
             frame
                 .column("time")
@@ -1893,12 +2176,196 @@ mod tests {
                 && curve.y_name == "lsq_mass"
                 && curve.point_segments().len() >= 2
         }));
+        let lowess_lsq_curve = state
+            .model
+            .plots
+            .iter()
+            .find(|curve| curve.experiment_id == ID && curve.y_name == "lowess_lsq_mass")
+            .expect("LOWESS on the LSQ grid should have a graph");
+        assert_eq!(lowess_lsq_curve.x_name, "time_resampled");
+        assert!(lowess_lsq_curve.point_segments().len() >= 2);
         assert!(
             state
                 .model
                 .message
-                .contains("LSQ Spline resampling applied")
+                .contains("LOWESS smoothing applied")
         );
+    }
+
+    #[test]
+    fn rolling_window_error_is_visible_and_leaves_dataset_history_and_plots_unchanged() {
+        struct State {
+            model: PlotModel,
+            math: Mathematics,
+        }
+
+        let mut model = load_model_with_two_curves();
+        model.select_curve(0);
+        let experiment_id = model.list_of_experiments()[0].clone();
+        let experiment = model.series.get_experiment_by_id(&experiment_id).unwrap();
+        let frame_before = experiment.dataset.frame.clone().collect().unwrap();
+        let time_binding_before = experiment.dataset.schema.time.clone();
+        let mass_binding_before = experiment.dataset.schema.mass.clone();
+        let history_len_before = experiment
+            .dataset
+            .history_of_operations
+            .vector_of_operations
+            .len();
+        let curves_before = model
+            .plots
+            .iter()
+            .map(|curve| {
+                (
+                    curve.experiment_id.clone(),
+                    curve.x_name.clone(),
+                    curve.y_name.clone(),
+                    curve.points.clone(),
+                )
+            })
+            .collect::<Vec<_>>();
+
+        let mut math = Mathematics::new();
+        math.show_rolling_window = true;
+        math.rolling_col = Some("m".into());
+        math.rolling_window = usize::MAX;
+        math.rolling_out_col = "invalid_rolling_m".into();
+        let mut harness = Harness::new_ui_state(
+            |ui, state: &mut State| state.math.show_windows(ui.ctx(), &mut state.model),
+            State { model, math },
+        );
+
+        harness.run();
+        harness.get_by_label("Apply").click();
+        harness.run();
+
+        let model = &harness.state().model;
+        let experiment = model.series.get_experiment_by_id(&experiment_id).unwrap();
+        assert_eq!(experiment.dataset.frame.clone().collect().unwrap(), frame_before);
+        assert_eq!(experiment.dataset.schema.time, time_binding_before);
+        assert_eq!(experiment.dataset.schema.mass, mass_binding_before);
+        assert_eq!(
+            experiment
+                .dataset
+                .history_of_operations
+                .vector_of_operations
+                .len(),
+            history_len_before
+        );
+        assert!(experiment.dataset.frame.clone().collect().unwrap().column("invalid_rolling_m").is_err());
+        let curves_after = model
+            .plots
+            .iter()
+            .map(|curve| {
+                (
+                    curve.experiment_id.clone(),
+                    curve.x_name.clone(),
+                    curve.y_name.clone(),
+                    curve.points.clone(),
+                )
+            })
+            .collect::<Vec<_>>();
+        assert_eq!(curves_after, curves_before);
+        assert!(
+            model.message.to_lowercase().contains("window"),
+            "expected a visible window-parameter error, got: {}",
+            model.message
+        );
+    }
+
+    #[test]
+    fn synchronized_rolling_gui_aligns_selected_signals_and_creates_shared_x() {
+        struct State {
+            model: PlotModel,
+            math: Mathematics,
+        }
+
+        let mut model = load_model_with_two_curves();
+        model.select_curve(0);
+        let experiment_id = model.list_of_experiments()[0].clone();
+        model
+            .series
+            .mutate_by_id(&experiment_id, |experiment| {
+                let mut frame = experiment.dataset.frame.clone().collect().unwrap();
+                let mut mass = frame
+                    .column("m")
+                    .unwrap()
+                    .f64()
+                    .unwrap()
+                    .iter()
+                    .collect::<Vec<_>>();
+                let mut temperature = frame
+                    .column("T")
+                    .unwrap()
+                    .f64()
+                    .unwrap()
+                    .iter()
+                    .collect::<Vec<_>>();
+                mass[10..12].fill(None);
+                temperature[20] = None;
+                frame
+                    .with_column(Series::new("m".into(), mass).into())
+                    .unwrap();
+                frame
+                    .with_column(Series::new("T".into(), temperature).into())
+                    .unwrap();
+                experiment.dataset.frame = frame.lazy();
+            })
+            .unwrap();
+
+        let mut math = Mathematics::new();
+        math.show_rolling_window = true;
+        math.rolling_window = 5;
+        let mut harness = Harness::new_ui_state(
+            |ui, state: &mut State| state.math.show_windows(ui.ctx(), &mut state.model),
+            State { model, math },
+        );
+
+        harness.run();
+        harness
+            .get_by_label("Synchronized group (shared valid rows)")
+            .click();
+        harness.run();
+        harness.get_by_label("m").click();
+        harness.run();
+        harness.get_by_label("Also create an averaged X column").click();
+        harness.run();
+        assert!(harness.query_by_label("Signals on this plotted X grid:").is_some());
+        harness.get_by_label("Apply").click();
+        harness.run();
+
+        let state = harness.state();
+        let experiment = state.model.series.get_experiment_by_id(&experiment_id).unwrap();
+        let frame = experiment.dataset.frame.clone().collect().unwrap();
+        let mass = frame.column("rolling_m").unwrap().f64().unwrap();
+        let temperature = frame.column("rolling_T").unwrap().f64().unwrap();
+        let averaged_x = frame.column("rolling_t").unwrap().f64().unwrap();
+        let output_mask = mass.iter().map(|value| value.is_some()).collect::<Vec<_>>();
+        assert_eq!(
+            output_mask,
+            temperature
+                .iter()
+                .map(|value| value.is_some())
+                .collect::<Vec<_>>()
+        );
+        assert_eq!(
+            output_mask,
+            averaged_x
+                .iter()
+                .map(|value| value.is_some())
+                .collect::<Vec<_>>()
+        );
+        assert_eq!(experiment.dataset.schema.time.as_deref(), Some("rolling_t"));
+        assert!(state.model.plots.iter().any(|curve| {
+            curve.experiment_id == experiment_id
+                && curve.x_name == "rolling_t"
+                && curve.y_name == "rolling_m"
+        }));
+        assert!(state.model.plots.iter().any(|curve| {
+            curve.experiment_id == experiment_id
+                && curve.x_name == "rolling_t"
+                && curve.y_name == "rolling_T"
+        }));
+        assert!(state.model.message.contains("Rolling mean applied"));
     }
 
     #[test]

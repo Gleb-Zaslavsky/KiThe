@@ -1502,6 +1502,26 @@ impl TGASeries {
         self.try_transform_by_id(id, |exp| exp.rolling_mean_as(col_name, window, out_col))
     }
 
+    pub fn rolling_mean_columns_synchronized_as(
+        &mut self,
+        id: &str,
+        x_column: &str,
+        columns: &[&str],
+        out_columns: &[Option<&str>],
+        window: usize,
+        output_x_column: Option<&str>,
+    ) -> Result<(), TGADomainError> {
+        self.try_transform_by_id(id, |experiment| {
+            experiment.rolling_mean_columns_synchronized_as(
+                x_column,
+                columns,
+                out_columns,
+                window,
+                output_x_column,
+            )
+        })
+    }
+
     /// hampel_filter API method in the experiment/series facade.
     /// It keeps call-sites ergonomic while delegating core logic
     /// to dataset and engine modules in experimental kinetics.

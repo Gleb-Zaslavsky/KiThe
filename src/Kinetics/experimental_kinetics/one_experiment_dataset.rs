@@ -1662,8 +1662,30 @@ impl TGADataset {
         >,
         coverage: Option<TransformCoverage>,
     ) {
+        self.record_column_transform_with_inputs_and_coverage(
+            source_column,
+            target_column,
+            vec![source_column.to_string()],
+            kind,
+            reversible,
+            quality,
+            coverage,
+        );
+    }
+
+    pub(crate) fn record_column_transform_with_inputs_and_coverage(
+        &mut self,
+        source_column: &str,
+        target_column: &str,
+        input_columns: Vec<String>,
+        kind: ColumnTransformKind,
+        reversible: bool,
+        quality: Option<
+            crate::Kinetics::experimental_kinetics::math::ndarray_statistics::FilterQualityReport,
+        >,
+        coverage: Option<TransformCoverage>,
+    ) {
         let operation_id = Some(self.history_of_operations.vector_of_operations.len());
-        let input_columns = vec![source_column.to_string()];
         let quality = Some(match quality {
             Some(report) => TransformQuality::computed(report, QualityReference::PreviousStep),
             None => match &kind {

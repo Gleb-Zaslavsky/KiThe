@@ -640,6 +640,11 @@ fn validate_lowess_inputs(
             "at least two paired samples are required".into(),
         ));
     }
+    if x.windows(2).any(|pair| pair[1] <= pair[0]) {
+        return Err(invalid_parameters(
+            "X must be strictly increasing within each valid segment".into(),
+        ));
+    }
 
     let invalid_x: Vec<_> = x
         .iter()
@@ -765,6 +770,41 @@ fn filter_coverage(
     rows_removed: usize,
 ) -> TransformCoverage {
     TransformCoverage::from_values(input, output, rows_removed)
+}
+
+fn synchronized_rolling_values(
+    input: &[Option<f64>],
+    runs: &[std::ops::Range<usize>],
+    window: usize,
+    column: &str,
+) -> Result<Vec<Option<f64>>, TGADomainError> {
+    let mut output = vec![None; input.len()];
+    for run in runs.iter().filter(|run| run.len() >= window) {
+        for end in run.start + window - 1..run.end {
+            let start = end + 1 - window;
+            let (sum, count) = input[start..=end]
+                .iter()
+                .filter_map(|value| *value)
+                .fold((0.0, 0usize), |(sum, count), value| {
+                    (sum + value, count + 1)
+                });
+            if count != window {
+                return Err(TGADomainError::InvalidOperation(format!(
+                    "Internal alignment failure while computing synchronized rolling mean for '{column}'"
+                )));
+            }
+            let mean = sum / window as f64;
+            if !mean.is_finite() {
+                return Err(TGADomainError::InvalidColumnValues {
+                    column: column.into(),
+                    details: "rolling mean produced a non-finite result".into(),
+                    indices: vec![end],
+                });
+            }
+            output[end] = Some(mean);
+        }
+    }
+    Ok(output)
 }
 
 fn log_filter_quality(
@@ -956,6 +996,192 @@ impl TGADataset {
 
         Ok(self)
     }
+
+    /// Apply one trailing rolling window to several signals using one shared
+    /// complete-case mask. All output signals (and optional averaged X) are
+    /// defined on exactly the same rows; source columns and frame height remain.
+    pub fn rolling_mean_columns_synchronized_as(
+        mut self,
+        x_column: &str,
+        columns: &[&str],
+        out_columns: &[Option<&str>],
+        window: usize,
+        output_x_column: Option<&str>,
+    ) -> Result<Self, TGADomainError> {
+        if columns.is_empty() {
+            return Err(TGADomainError::InvalidOperation(
+                "Synchronized rolling mean requires at least one signal column".into(),
+            ));
+        }
+        if window == 0 {
+            return Err(TGADomainError::InvalidFilterParameters {
+                filter: "synchronized rolling mean".into(),
+                details: "window size must be greater than zero".into(),
+            });
+        }
+        if self.schema.time.as_deref() != Some(x_column) {
+            return Err(TGADomainError::InvalidOperation(format!(
+                "Synchronized rolling mean must use the active time column '{}'; got '{x_column}'",
+                self.schema.time.as_deref().unwrap_or("<unbound>")
+            )));
+        }
+        if columns.contains(&x_column) {
+            return Err(TGADomainError::InvalidOperation(
+                "The X column cannot also be listed as a signal; enable averaged X instead".into(),
+            ));
+        }
+        let mut unique_inputs = HashSet::with_capacity(columns.len());
+        if columns.iter().any(|column| !unique_inputs.insert(*column)) {
+            return Err(TGADomainError::InvalidOperation(
+                "Signal columns in synchronized rolling mean must be unique".into(),
+            ));
+        }
+
+        let out_names = resolved_output_names("rolling_", columns, out_columns)?;
+        validate_output_mapping(&self, columns, &out_names)?;
+        if out_names.iter().any(|name| name == x_column) {
+            return Err(TGADomainError::ColumnAlreadyExists(x_column.into()));
+        }
+
+        let output_x_name = match output_x_column {
+            Some(name) if name.trim().is_empty() => {
+                return Err(TGADomainError::InvalidOperation(
+                    "Averaged X output name cannot be empty".into(),
+                ));
+            }
+            Some(name) => {
+                self.ensure_column_name_is_available(name)?;
+                if out_names.iter().any(|output| output == name) {
+                    return Err(TGADomainError::ColumnAlreadyExists(name.into()));
+                }
+                Some(name.to_string())
+            }
+            None => None,
+        };
+
+        let mut input_frame = self.frame.clone().collect()?;
+        if window > input_frame.height() {
+            return Err(TGADomainError::InvalidFilterParameters {
+                filter: "synchronized rolling mean".into(),
+                details: format!(
+                    "window size {window} exceeds frame height {}",
+                    input_frame.height()
+                ),
+            });
+        }
+        let x_values = extract_optional_f64_column(&input_frame, x_column)?;
+        let signal_values = columns
+            .iter()
+            .map(|column| {
+                extract_optional_f64_column(&input_frame, column).map(|values| (*column, values))
+            })
+            .collect::<Result<Vec<_>, _>>()?;
+        let mut aligned = Vec::with_capacity(signal_values.len() + 1);
+        aligned.push((x_column, x_values.as_slice()));
+        aligned.extend(
+            signal_values
+                .iter()
+                .map(|(column, values)| (*column, values.as_slice())),
+        );
+        let runs = common_finite_runs(&aligned)?;
+        if !runs.iter().any(|run| run.len() >= window) {
+            let longest_run = runs.iter().map(|run| run.len()).max().unwrap_or(0);
+            return Err(TGADomainError::InvalidFilterParameters {
+                filter: "synchronized rolling mean".into(),
+                details: format!(
+                    "no complete-case segment is long enough for window {window}; longest segment has {longest_run} rows"
+                ),
+            });
+        }
+
+        let mut outputs = Vec::with_capacity(columns.len());
+        for ((column, values), output_name) in signal_values.iter().zip(&out_names) {
+            let output = synchronized_rolling_values(values, &runs, window, column)?;
+            outputs.push((column, output_name, values, output));
+        }
+        let averaged_x = if output_x_name.is_some() {
+            Some(synchronized_rolling_values(
+                &x_values,
+                &runs,
+                window,
+                x_column,
+            )?)
+        } else {
+            None
+        };
+
+        for (_, output_name, _, output) in &outputs {
+            input_frame
+                .with_column(Series::new(output_name.as_str().into(), output.clone()).into())?;
+        }
+        if let (Some(name), Some(values)) = (&output_x_name, &averaged_x) {
+            input_frame.with_column(Series::new(name.as_str().into(), values.clone()).into())?;
+        }
+
+        let common_inputs = std::iter::once(x_column.to_string())
+            .chain(columns.iter().map(|column| (*column).to_string()))
+            .collect::<Vec<_>>();
+        self.push_undo_snapshot();
+        for (column, output_name, input, output) in &outputs {
+            self.schema
+                .update_schema_for_numeric_transform(column, output_name);
+            let quality = maybe_filter_quality(input, output, column, output_name);
+            let coverage = filter_coverage(input, output, 0);
+            log_filter_quality("synchronized_rolling_mean", column, output_name, quality.as_ref());
+            self.record_column_transform_with_inputs_and_coverage(
+                column,
+                output_name,
+                common_inputs.clone(),
+                ColumnTransformKind::SynchronizedRollingMean {
+                    window,
+                    x_column: x_column.to_string(),
+                    common_mask: true,
+                    output_x_column: output_x_name.clone(),
+                },
+                true,
+                quality,
+                Some(coverage),
+            );
+        }
+        if let (Some(name), Some(output)) = (&output_x_name, &averaged_x) {
+            self.schema.update_schema_for_numeric_transform(x_column, name);
+            let quality = maybe_filter_quality(&x_values, output, x_column, name);
+            let coverage = filter_coverage(&x_values, output, 0);
+            self.record_column_transform_with_inputs_and_coverage(
+                x_column,
+                name,
+                common_inputs,
+                ColumnTransformKind::SynchronizedRollingMean {
+                    window,
+                    x_column: x_column.to_string(),
+                    common_mask: true,
+                    output_x_column: Some(name.clone()),
+                },
+                true,
+                quality,
+                Some(coverage),
+            );
+        }
+
+        let mut affected = out_names;
+        if let Some(name) = &output_x_name {
+            affected.push(name.clone());
+        }
+        self.frame = input_frame.lazy();
+        self.log_operation(
+            "synchronized_rolling_mean",
+            AffectedColumns::Specific(affected.clone()),
+            None,
+            format!(
+                "Synchronized rolling mean on X='{x_column}' and signals {:?} (window={window}, common complete-case mask, outputs={affected:?})",
+                columns
+            ),
+            true,
+        );
+
+        Ok(self)
+    }
+
     pub fn rolling_mean(self, col_name: &str, window: usize) -> Result<Self, TGADomainError> {
         self.rolling_mean_as(col_name, window, Some(col_name))
     }

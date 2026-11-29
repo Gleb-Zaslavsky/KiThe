@@ -44,6 +44,27 @@ impl TGAExperiment {
         })
     }
 
+    pub fn rolling_mean_columns_synchronized_as(
+        self,
+        x_column: &str,
+        columns: &[&str],
+        out_columns: &[Option<&str>],
+        window: usize,
+        output_x_column: Option<&str>,
+    ) -> Result<Self, TGADomainError> {
+        let dataset = self.dataset.rolling_mean_columns_synchronized_as(
+            x_column,
+            columns,
+            out_columns,
+            window,
+            output_x_column,
+        )?;
+        Ok(Self {
+            dataset,
+            meta: self.meta,
+        })
+    }
+
     pub fn hampel_filter(
         self,
         col: &str,

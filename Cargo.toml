@@ -1,6 +1,6 @@
 [package]
 name = "KiThe"
-version = "0.3.21"
+version = "0.3.22"
 edition = "2024"
 author = "Gleb Zaslavsky"
 license = "MIT"

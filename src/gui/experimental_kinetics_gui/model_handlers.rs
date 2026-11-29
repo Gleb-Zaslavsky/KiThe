@@ -2326,6 +2326,95 @@ impl PlotModel {
         }
         Ok(())
     }
+
+    pub fn synchronized_rolling_mean_for_selected_as(
+        &mut self,
+        x_column: &str,
+        columns: &[&str],
+        out_columns: &[Option<&str>],
+        window: usize,
+        output_x_column: Option<&str>,
+    ) -> Result<(), TGAGUIError> {
+        let id = self.get_experiment_by_selected_curve()?;
+        if columns.is_empty() || columns.len() != out_columns.len() {
+            return Err(TGAGUIError::BindingError(
+                "Select one or more signal columns and provide one output name per signal.".into(),
+            ));
+        }
+        for column in columns {
+            if !self.plots.iter().any(|curve| {
+                curve.experiment_id == id && curve.x_name == x_column && curve.y_name == *column
+            }) {
+                return Err(TGAGUIError::BindingError(format!(
+                    "Signal '{column}' has no plotted curve on X='{x_column}' in experiment '{id}'. Synchronized rolling cannot mix grids."
+                )));
+            }
+        }
+        let experiment = self.series.get_experiment_by_id(&id)?;
+        if experiment.dataset.schema.time.as_deref() != Some(x_column) {
+            return Err(TGAGUIError::BindingError(format!(
+                "The selected X column '{x_column}' is not the active time binding. Select a curve on the active time grid before synchronized rolling."
+            )));
+        }
+
+        let existing = self.list_of_columns(&id)?;
+        let mut output_names = Vec::with_capacity(columns.len());
+        for (source, requested) in columns.iter().zip(out_columns) {
+            let output = match requested.map(str::trim).filter(|name| !name.is_empty()) {
+                Some(name) if name != *source && existing.iter().any(|item| item == name) => {
+                    return Err(TGAGUIError::BindingError(format!(
+                        "Rolling output '{name}' already exists; choose a new name or use the source name to replace that signal explicitly."
+                    )));
+                }
+                Some(name) => name.to_string(),
+                None => fresh_column_name(&existing, &format!("rolling_{source}")),
+            };
+            output_names.push(output);
+        }
+        ensure_distinct_new_names(&output_names)?;
+        let resolved_x = output_x_column
+            .map(|name| {
+                resolve_new_column_name(&existing, Some(name), &format!("rolling_{x_column}"))
+            })
+            .transpose()?;
+        if resolved_x
+            .as_ref()
+            .is_some_and(|x| output_names.iter().any(|name| name == x))
+        {
+            return Err(TGAGUIError::BindingError(
+                "The averaged X name must be different from every signal output name.".into(),
+            ));
+        }
+
+        let output_refs = output_names
+            .iter()
+            .map(|name| Some(name.as_str()))
+            .collect::<Vec<_>>();
+        self.series.rolling_mean_columns_synchronized_as(
+            &id,
+            x_column,
+            columns,
+            &output_refs,
+            window,
+            resolved_x.as_deref(),
+        )?;
+
+        for (source, output) in columns.iter().zip(&output_names) {
+            if source != output {
+                self.remap_active_sources_for_experiment(&id, source, output);
+            }
+        }
+        let plot_x = resolved_x.as_deref().unwrap_or(x_column);
+        for output in &output_names {
+            self.show_column_on_plot(&id, plot_x, output).map_err(|error| {
+                TGAGUIError::post_commit_warning(format!(
+                    "Synchronized rolling data for '{id}' were committed, but the curve '{output}' against '{plot_x}' could not be shown ({error})"
+                ))
+            })?;
+        }
+        Ok(())
+    }
+
     pub fn lowess_smooth_columns_for_selected(
         &mut self,
         time_col: &str,

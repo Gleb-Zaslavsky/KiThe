@@ -173,6 +173,12 @@ pub enum ColumnTransformKind {
     RollingMean {
         window: usize,
     },
+    SynchronizedRollingMean {
+        window: usize,
+        x_column: String,
+        common_mask: bool,
+        output_x_column: Option<String>,
+    },
     Hampel {
         window: usize,
         n_sigma: f64,
@@ -503,6 +509,16 @@ impl std::fmt::Display for ColumnTransformKind {
             ColumnTransformKind::RollingMean { window } => {
                 write!(f, "rolling_mean(window={})", window)
             }
+            ColumnTransformKind::SynchronizedRollingMean {
+                window,
+                x_column,
+                common_mask,
+                output_x_column,
+            } => write!(
+                f,
+                "synchronized_rolling_mean(window={}, x={}, common_mask={}, output_x={:?})",
+                window, x_column, common_mask, output_x_column
+            ),
             ColumnTransformKind::Hampel {
                 window,
                 n_sigma,
