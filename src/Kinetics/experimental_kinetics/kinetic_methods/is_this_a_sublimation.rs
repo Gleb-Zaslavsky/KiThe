@@ -247,6 +247,21 @@ impl SublimationMethod {
         results: &[SublimationResult],
         series: &mut TGASeries,
     ) -> Result<(), TGADomainError> {
+        Self::push_fitted_rates_to_series_as(results, series, "fitted_sublim_rate")
+    }
+
+    /// Publish fitted rates under an explicit, non-overwriting output-column name.
+    pub fn push_fitted_rates_to_series_as(
+        results: &[SublimationResult],
+        series: &mut TGASeries,
+        output_column: &str,
+    ) -> Result<(), TGADomainError> {
+        let output_column = output_column.trim();
+        if output_column.is_empty() {
+            return Err(TGADomainError::InvalidOperation(
+                "Fitted sublimation-rate output column name cannot be empty".into(),
+            ));
+        }
         for res in results {
             let exp = series.get_experiment_by_id(&res.experiment_id)?;
             let temperature_column = exp
@@ -309,7 +324,7 @@ impl SublimationMethod {
                 .collect();
             series.add_column_from_vec(
                 &res.experiment_id,
-                "fitted_sublim_rate",
+                output_column,
                 Unit::PerSecond,
                 ColumnNature::ConversionRate,
                 fitted_rates,
@@ -396,6 +411,7 @@ mod tests {
 
         ExperimentData {
             meta: ExperimentMeta {
+                identity: uuid::Uuid::new_v4().to_string(),
                 id: id.to_string(),
                 heating_rate: None,
                 isothermal_temperature: None,
@@ -615,6 +631,63 @@ mod tests {
             results[0].fitted_conversion_rate[0],
             epsilon = 1e-12
         );
+    }
+
+    #[test]
+    fn named_rate_publication_rejects_existing_name_without_mutation_then_succeeds() {
+        let ids = ["explicit_output"];
+        let view = make_view(1e6, 80_000.0, &ids);
+        let results = SublimationMethod::default().solve(&view).unwrap();
+        let experiment = &view.experiments[0];
+        let synthetic = VirtualTGA {
+            time: experiment.time.clone(),
+            temperature: experiment.temperature.clone(),
+            mass: vec![1.0; experiment.time.len()],
+        };
+        let dataset = TGADataset::create_from_synthetic_data(&synthetic).unwrap();
+        let mut series = TGASeries::new();
+        series
+            .push(TGAExperiment::new(dataset).with_id(ids[0]))
+            .unwrap();
+        let before = series
+            .get_experiment_by_id(ids[0])
+            .unwrap()
+            .dataset
+            .frame
+            .clone()
+            .collect()
+            .unwrap();
+        let revision = series.document_revision();
+
+        assert!(SublimationMethod::push_fitted_rates_to_series_as(
+            &results,
+            &mut series,
+            "mass"
+        )
+        .is_err());
+        assert_eq!(series.document_revision(), revision);
+        assert_eq!(
+            series
+                .get_experiment_by_id(ids[0])
+                .unwrap()
+                .dataset
+                .frame
+                .clone()
+                .collect()
+                .unwrap(),
+            before
+        );
+
+        SublimationMethod::push_fitted_rates_to_series_as(
+            &results,
+            &mut series,
+            "fitted_rate_interval_a",
+        )
+        .unwrap();
+        assert!(series
+            .list_of_columns(ids[0])
+            .unwrap()
+            .contains(&"fitted_rate_interval_a".to_string()));
     }
 
     #[test]

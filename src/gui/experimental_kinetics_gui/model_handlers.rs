@@ -9,8 +9,8 @@ use crate::Kinetics::experimental_kinetics::kinetic_methods::integral_isoconvers
 use crate::Kinetics::experimental_kinetics::kinetic_methods::isoconversion::IsoconversionalMethod;
 use crate::Kinetics::experimental_kinetics::math::exp_kinetics_smooth_filter::HampelStrategy;
 use crate::Kinetics::experimental_kinetics::one_experiment_dataset::{
-    ColumnHistory, ColumnNature, OperationRecord, PreviewRows, TGADomainError,
-    TimeMonotonicityReport, Unit,
+    ColumnDataQualityReport, ColumnHistory, ColumnNature, NumericRowMatch, OperationRecord,
+    PreviewRows, RowSearchDirection, TGADomainError, TimeMonotonicityReport, Unit,
 };
 use RustedSciThe::numerical::data_processing::LSQSplines::SolverKind;
 use RustedSciThe::numerical::data_processing::lowess_wrapper::LowessConfig;
@@ -23,6 +23,46 @@ use std::collections::{HashMap, HashSet};
 use std::path::Path;
 
 mod model_handler_results;
+
+fn fresh_column_name(existing: &[String], base: &str) -> String {
+    if !existing.iter().any(|name| name == base) {
+        return base.to_string();
+    }
+    for suffix in 2_u64.. {
+        let candidate = format!("{base}_{suffix}");
+        if !existing.iter().any(|name| name == &candidate) {
+            return candidate;
+        }
+    }
+    unreachable!("u64 column-name suffix space exhausted")
+}
+
+fn resolve_new_column_name(
+    existing: &[String],
+    requested: Option<&str>,
+    base: &str,
+) -> Result<String, TGAGUIError> {
+    if let Some(requested) = requested.map(str::trim).filter(|name| !name.is_empty()) {
+        if existing.iter().any(|name| name == requested) {
+            return Err(TGAGUIError::BindingError(format!(
+                "Resampling output '{requested}' already exists; choose a new column name"
+            )));
+        }
+        Ok(requested.to_string())
+    } else {
+        Ok(fresh_column_name(existing, base))
+    }
+}
+
+fn ensure_distinct_new_names(names: &[String]) -> Result<(), TGAGUIError> {
+    let unique = names.iter().collect::<HashSet<_>>();
+    if unique.len() != names.len() {
+        return Err(TGAGUIError::BindingError(
+            "Resampling output columns must have distinct names".into(),
+        ));
+    }
+    Ok(())
+}
 
 //=========================================================================================
 #[derive(Debug, Clone)]
@@ -48,6 +88,7 @@ impl PlotCurveBuilder {
     ) -> Self {
         let x_name = plot.name_x;
         let y_name = plot.name_y;
+        let segment_starts = plot.segment_starts;
         let points: Vec<[f64; 2]> = plot
             .x
             .into_iter()
@@ -63,6 +104,7 @@ impl PlotCurveBuilder {
         curve.y_name = y_name;
         curve.ranges = ranges;
         curve.points = points;
+        curve.segment_starts = segment_starts;
 
         Self { curve }
     }
@@ -431,6 +473,61 @@ impl PlotModel {
             info!("created plot for column {}", col);
         }
         Ok(())
+    }
+
+    /// Show a selected dataset column against an explicit X column without
+    /// changing the experiment's persistent plot axes, schema bindings, or
+    /// active kinetic sources.
+    pub fn show_column_on_plot(
+        &mut self,
+        id: &str,
+        x_col: &str,
+        y_col: &str,
+    ) -> Result<bool, TGAGUIError> {
+        if x_col == y_col {
+            return Err(TGAGUIError::BindingError(
+                "X and Y must be different columns".to_string(),
+            ));
+        }
+
+        let short_name = self.create_plot_short_name(id, &x_col.to_string(), &y_col.to_string());
+        if let Some(index) = self
+            .plots
+            .iter()
+            .position(|curve| curve.plot_short_name == short_name)
+        {
+            if self.plots[index].shown {
+                return Ok(false);
+            }
+            self.set_curve_shown(index, true)?;
+            return Ok(true);
+        }
+
+        let experiment_index = self.index_by_id(id)?;
+        let experiment = self.series.get_experiment_by_id(id)?.clone();
+        let experiment = experiment
+            .set_oneframeplot_x(x_col)?
+            .set_oneframeplot_y(y_col)?;
+        let ranges = experiment.plot_xy_ranges()?;
+        let n_points = self
+            .settings
+            .n_points()
+            .filter(|count| *count > 0)
+            .ok_or_else(|| {
+                TGAGUIError::SettingsErrors(
+                    "Plot sample count must be a positive integer.".to_string(),
+                )
+            })?;
+        let sampled = experiment.sample_oneframeplot(
+            Some(ViewRange {
+                t_min: ranges.x_min,
+                t_max: ranges.x_max,
+            }),
+            n_points,
+        )?;
+        self.push_to_vec_of_curves(sampled, id, experiment_index, ranges)?;
+        self.reset_view();
+        Ok(true)
     }
 
     pub fn create_plots_with_new_columns(
@@ -810,6 +907,112 @@ impl PlotModel {
         Ok(data_map)
     }
 
+    pub fn column_preview_page_for_experiment(
+        &self,
+        id: &str,
+        offset: usize,
+        limit: usize,
+    ) -> Result<PreviewRows, TGAGUIError> {
+        self.column_preview_for_experiment(id, offset, limit, false)
+    }
+
+    pub fn column_sample_preview_for_experiment(
+        &self,
+        id: &str,
+        max_rows: usize,
+    ) -> Result<PreviewRows, TGAGUIError> {
+        self.column_preview_for_experiment(id, 0, max_rows, true)
+    }
+
+    pub fn find_numeric_row_for_experiment(
+        &self,
+        id: &str,
+        column: &str,
+        target: f64,
+        tolerance: f64,
+        from_row: Option<usize>,
+        direction: RowSearchDirection,
+    ) -> Result<Option<NumericRowMatch>, TGAGUIError> {
+        let experiment = self.series.get_experiment_by_id(id)?;
+        experiment
+            .dataset
+            .find_numeric_row(column, target, tolerance, from_row, direction)
+            .map_err(|error| TGAGUIError::BindingError(error.to_string()))
+    }
+
+    pub fn numeric_column_tsv_for_experiment(
+        &self,
+        id: &str,
+        column: &str,
+    ) -> Result<(String, usize), TGAGUIError> {
+        let experiment = self.series.get_experiment_by_id(id)?;
+        experiment
+            .dataset
+            .numeric_column_tsv(column)
+            .map_err(|error| TGAGUIError::BindingError(error.to_string()))
+    }
+
+    pub fn numeric_column_diagnostics_for_experiment(
+        &self,
+        id: &str,
+        column: &str,
+    ) -> Result<ColumnDataQualityReport, TGAGUIError> {
+        let experiment = self.series.get_experiment_by_id(id)?;
+        experiment
+            .dataset
+            .numeric_column_diagnostics(column)
+            .map_err(|error| TGAGUIError::BindingError(error.to_string()))
+    }
+
+    pub fn delete_rows_for_experiment(
+        &mut self,
+        id: &str,
+        row_indices: &[usize],
+    ) -> Result<(), TGAGUIError> {
+        self.series.delete_rows_by_index(id, row_indices)?;
+        self.rebuild_plots_for_experiment(id)?;
+        self.reset_view();
+        Ok(())
+    }
+
+    pub fn replace_numeric_cell_for_experiment(
+        &mut self,
+        id: &str,
+        column: &str,
+        row_index: usize,
+        expected_value: f64,
+        replacement_value: f64,
+    ) -> Result<(), TGAGUIError> {
+        self.series.replace_numeric_cell_at_row(
+            id,
+            column,
+            row_index,
+            expected_value,
+            replacement_value,
+        )?;
+        self.rebuild_plots_for_experiment(id)?;
+        self.reset_view();
+        Ok(())
+    }
+
+    fn column_preview_for_experiment(
+        &self,
+        id: &str,
+        offset: usize,
+        limit: usize,
+        sampled: bool,
+    ) -> Result<PreviewRows, TGAGUIError> {
+        let experiment = self.series.get_experiment_by_id(id)?;
+        let columns = self.list_of_columns(id)?;
+        let names = columns.iter().map(String::as_str).collect::<Vec<_>>();
+        let preview = if sampled {
+            experiment.dataset.preview_rows(&names, limit)
+        } else {
+            experiment.dataset.preview_rows_page(&names, offset, limit)
+        };
+        preview.map_err(|error| TGAGUIError::BindingError(error.to_string()))
+    }
+
     pub fn column_samples_for_all_experiment_for_plotting(
         &mut self,
         n_points: usize,
@@ -1102,6 +1305,7 @@ impl PlotModel {
         new_curve.y_name = y_name;
         let x_vec = plot.x;
         let y_vec = plot.y;
+        new_curve.segment_starts = plot.segment_starts;
         let mut points = Vec::new();
         for (xi, yi) in x_vec.iter().zip(y_vec) {
             points.push([*xi, yi]);
@@ -1307,6 +1511,42 @@ impl PlotModel {
                 "No selected curve to delete".to_string(),
             ))
         }
+    }
+
+    /// Change plot visibility without discarding its sampled data or settings.
+    /// Hidden curves are deselected so follow-up actions cannot target an
+    /// invisible curve, and the view is fitted to the remaining visible plots.
+    pub fn set_curve_shown(&mut self, index: usize, shown: bool) -> Result<(), TGAGUIError> {
+        let curve = self
+            .plots
+            .get_mut(index)
+            .ok_or_else(|| TGAGUIError::BindingError(format!("invalid plot index {index}")))?;
+        if curve.shown == shown {
+            return Ok(());
+        }
+
+        curve.shown = shown;
+        if !shown {
+            curve.selected = false;
+            curve.highlighted = false;
+            self.clear_selection_rect();
+        }
+        self.reset_view();
+        Ok(())
+    }
+
+    /// Remove one curve from the plot collection; experiment data is untouched.
+    pub fn delete_curve(&mut self, index: usize) -> Result<(), TGAGUIError> {
+        if index >= self.plots.len() {
+            return Err(TGAGUIError::BindingError(format!(
+                "invalid plot index {index}"
+            )));
+        }
+        self.plots.remove(index);
+        self.clear_selection();
+        self.clear_selection_rect();
+        self.reset_view();
+        Ok(())
     }
 
     pub fn delete_all_plots(&mut self) -> Result<(), TGAGUIError> {
@@ -1931,19 +2171,56 @@ impl PlotModel {
         out_col: Option<&str>,
     ) -> Result<(), TGAGUIError> {
         let id = self.get_experiment_by_selected_curve()?;
+        self.hampel_filter_for_experiment_as(&id, col_name, window, sigma, strategy, out_col)
+    }
+
+    pub fn hampel_drop_count_for_experiment(
+        &self,
+        id: &str,
+        col_name: &str,
+        window: usize,
+        sigma: f64,
+    ) -> Result<usize, TGAGUIError> {
+        let experiment = self.series.get_experiment_by_id(id)?;
+        experiment
+            .dataset
+            .hampel_drop_count(col_name, window, sigma)
+            .map_err(TGAGUIError::from)
+    }
+
+    pub fn hampel_filter_for_experiment_as(
+        &mut self,
+        id: &str,
+        col_name: &str,
+        window: usize,
+        sigma: f64,
+        strategy: HampelStrategy,
+        out_col: Option<&str>,
+    ) -> Result<(), TGAGUIError> {
         let old_cols = self.list_of_columns(&id)?;
+        let is_drop = matches!(&strategy, HampelStrategy::Drop);
         self.series
             .hampel_filter_as(&id, col_name, window, sigma, strategy, out_col)?;
-        if let Some(produced) = out_col {
+        if is_drop {
+            self.remap_active_sources_to_new_column(id, col_name, &old_cols);
+            self.rebuild_plots_for_experiment(id)?;
+            if self
+                .list_of_columns(id)?
+                .iter()
+                .any(|name| !old_cols.contains(name))
+            {
+                self.create_plots_with_new_columns(id, old_cols, None)?;
+            }
+        } else if let Some(produced) = out_col {
             if produced == col_name {
-                self.refresh_plots_after_in_place_mutation(&id)?;
+                self.refresh_plots_after_in_place_mutation(id)?;
             } else {
-                self.remap_active_sources_for_experiment(&id, col_name, produced);
-                self.create_plots_with_new_columns(&id, old_cols, None)?;
+                self.remap_active_sources_for_experiment(id, col_name, produced);
+                self.create_plots_with_new_columns(id, old_cols, None)?;
             }
         } else {
-            self.remap_active_sources_to_new_column(&id, col_name, &old_cols);
-            self.create_plots_with_new_columns(&id, old_cols, None)?;
+            self.remap_active_sources_to_new_column(id, col_name, &old_cols);
+            self.create_plots_with_new_columns(id, old_cols, None)?;
         }
         Ok(())
     }
@@ -2071,15 +2348,55 @@ impl PlotModel {
         config: LowessConfig,
     ) -> Result<(), TGAGUIError> {
         let id = self.get_experiment_by_selected_curve()?;
-        let old_cols = self.list_of_columns(&id)?;
+        if columns.len() != out_columns.len() {
+            return Err(TGAGUIError::BindingError(
+                "LOWESS input and output column counts must match".into(),
+            ));
+        }
+        let existing = self.list_of_columns(&id)?;
+        let mut resolved_outputs = Vec::with_capacity(columns.len());
+        for (source, requested) in columns.iter().zip(out_columns) {
+            let output = match requested.map(str::trim).filter(|name| !name.is_empty()) {
+                Some(output) if output == *source => output.to_string(),
+                Some(output) if existing.iter().any(|name| name == output) => {
+                    return Err(TGAGUIError::BindingError(format!(
+                        "LOWESS output '{output}' already exists; use the source name for explicit in-place replacement or choose a new name"
+                    )));
+                }
+                Some(output) => output.to_string(),
+                None => fresh_column_name(&existing, &format!("lowess_{source}")),
+            };
+            resolved_outputs.push(output);
+        }
+        ensure_distinct_new_names(&resolved_outputs)?;
+        let output_refs: Vec<Option<&str>> = resolved_outputs
+            .iter()
+            .map(|name| Some(name.as_str()))
+            .collect();
         self.series
-            .lowess_smooth_columns_as(&id, time_col, columns, out_columns, config)?;
-        for (source, produced) in columns.iter().zip(out_columns.iter()) {
-            if let Some(produced) = produced {
+            .lowess_smooth_columns_as(&id, time_col, columns, &output_refs, config)?;
+        let mut in_place_mutation = false;
+        for (source, produced) in columns.iter().zip(&resolved_outputs) {
+            if source == produced {
+                in_place_mutation = true;
+            } else {
                 self.remap_active_sources_for_experiment(&id, source, produced);
             }
         }
-        self.create_plots_with_new_columns(&id, old_cols, Some(time_col))?;
+        if in_place_mutation {
+            self.rebuild_plots_for_experiment(&id).map_err(|error| {
+                TGAGUIError::post_commit_warning(format!(
+                    "LOWESS data for '{id}' were committed, but existing plots could not be refreshed ({error})"
+                ))
+            })?;
+        }
+        for produced in &resolved_outputs {
+            self.show_column_on_plot(&id, time_col, produced).map_err(|error| {
+                TGAGUIError::post_commit_warning(format!(
+                    "LOWESS data for '{id}' were committed, but the curve for '{produced}' could not be shown ({error})"
+                ))
+            })?;
+        }
         Ok(())
     }
     // SPLINES
@@ -2108,20 +2425,26 @@ impl PlotModel {
         let id = self.get_experiment_by_selected_curve()?;
         let selected_x = self.this_is_x()?;
         let selected_y = self.this_is_y()?;
-        let old_cols = self.list_of_columns(&id)?;
+        let existing = self.list_of_columns(&id)?;
+        let new_time_col = resolve_new_column_name(&existing, Some(new_time_col), new_time_col)?;
+        let new_col = resolve_new_column_name(&existing, new_col, &format!("spline_{selected_y}"))?;
+        ensure_distinct_new_names(&[new_time_col.clone(), new_col.clone()])?;
         self.series.spline_resample_columns_as(
             &id,
             &selected_x,
-            new_time_col,
+            &new_time_col,
             &[selected_y.as_str()],
-            &[new_col],
+            &[Some(&new_col)],
             n_points,
             kind,
         )?;
-        if let Some(produced) = new_col {
-            self.remap_active_sources_for_experiment(&id, &selected_y, produced);
-        }
-        self.create_plots_with_new_columns(&id, old_cols, Some(new_time_col))?;
+        self.remap_active_sources_for_experiment(&id, &selected_y, &new_col);
+        self.show_column_on_plot(&id, &new_time_col, &new_col)
+            .map_err(|error| {
+                TGAGUIError::post_commit_warning(format!(
+                    "Spline data for '{id}' were committed, but the curve for '{new_col}' could not be shown ({error})"
+                ))
+            })?;
         Ok(())
     }
 
@@ -2153,28 +2476,66 @@ impl PlotModel {
         n_internal_knots: usize,
     ) -> Result<(), TGAGUIError> {
         let id = self.get_experiment_by_selected_curve()?;
-        let old_cols = self.list_of_columns(&id)?;
-        let selected_y = self
-            .get_selected_curve_index()
-            .and_then(|idx| self.plots.get(idx))
-            .map(|curve| curve.y_name.clone());
+        if columns.len() != out_columns.len() {
+            return Err(TGAGUIError::BindingError(
+                "LSQ spline input and output column counts must match".into(),
+            ));
+        }
+        let existing = self.list_of_columns(&id)?;
+        let source_natures = columns
+            .iter()
+            .map(|source| {
+                self.series
+                    .get_experiment_by_id(&id)
+                    .ok()
+                    .and_then(|experiment| experiment.dataset.schema.columns.get(*source))
+                    .map(|metadata| metadata.nature)
+                    .unwrap_or(ColumnNature::Unknown)
+            })
+            .collect::<Vec<_>>();
+        let new_time_col = resolve_new_column_name(&existing, Some(new_time_col), new_time_col)?;
+        let resolved_outputs = columns
+            .iter()
+            .zip(out_columns)
+            .map(|(source, requested)| {
+                resolve_new_column_name(&existing, *requested, &format!("lsq_spline_{source}"))
+            })
+            .collect::<Result<Vec<_>, _>>()?;
+        let mut all_new_names = vec![new_time_col.clone()];
+        all_new_names.extend(resolved_outputs.iter().cloned());
+        ensure_distinct_new_names(&all_new_names)?;
+        let output_refs: Vec<Option<&str>> = resolved_outputs
+            .iter()
+            .map(|name| Some(name.as_str()))
+            .collect();
         self.series.lsq_spline_resample_columns_as(
             &id,
             time_col,
-            new_time_col,
+            &new_time_col,
             columns,
-            out_columns,
+            &output_refs,
             n_points,
             degree,
             n_internal_knots,
             SolverKind::Banded,
         )?;
-        if let (Some(selected_y), Some(produced)) =
-            (selected_y, out_columns.first().and_then(|o| *o))
+        for ((source, produced), nature) in
+            columns.iter().zip(&resolved_outputs).zip(source_natures)
         {
-            self.remap_active_sources_for_experiment(&id, &selected_y, produced);
+            match nature {
+                ColumnNature::Mass => self.set_active_mass_source_for_experiment(&id, produced),
+                ColumnNature::Temperature => {
+                    self.set_active_temperature_source_for_experiment(&id, produced)
+                }
+                _ => self.remap_active_sources_for_experiment(&id, source, produced),
+            }
+            self.show_column_on_plot(&id, &new_time_col, produced)
+                .map_err(|error| {
+                    TGAGUIError::post_commit_warning(format!(
+                        "LSQ spline data for '{id}' were committed, but the curve for '{produced}' could not be shown ({error})"
+                    ))
+                })?;
         }
-        self.create_plots_with_new_columns(&id, old_cols, Some(new_time_col))?;
         Ok(())
     }
     //================================================================================================
@@ -2515,6 +2876,42 @@ impl PlotModel {
             .add_column_from_vec(id, name, unit, nature, data)?;
         Ok(())
     }
+
+    /// Add a formula-derived column without changing plots or active bindings.
+    pub fn add_formula_column(
+        &mut self,
+        id: &str,
+        name: &str,
+        x_column: &str,
+        expression: &str,
+        unit: Unit,
+        nature: ColumnNature,
+    ) -> Result<(), TGAGUIError> {
+        self.series
+            .add_formula_column(id, name, x_column, expression, unit, nature)?;
+        Ok(())
+    }
+
+    /// Add a formula-derived column from several explicitly bound inputs.
+    pub fn add_formula_column_from_columns(
+        &mut self,
+        id: &str,
+        name: &str,
+        variable_columns: &[(String, String)],
+        expression: &str,
+        unit: Unit,
+        nature: ColumnNature,
+    ) -> Result<(), TGAGUIError> {
+        self.series.add_formula_column_from_columns(
+            id,
+            name,
+            variable_columns,
+            expression,
+            unit,
+            nature,
+        )?;
+        Ok(())
+    }
 }
 
 #[cfg(test)]
@@ -2564,6 +2961,7 @@ mod fitting_gui_model_tests {
             .create_from_synthetic_data(
                 &virtual_tga,
                 ExperimentMeta {
+                    identity: uuid::Uuid::new_v4().to_string(),
                     id: "fit_gui".to_string(),
                     heating_rate: None,
                     isothermal_temperature: Some(500.0),
@@ -2590,6 +2988,139 @@ mod fitting_gui_model_tests {
                 && curve.shown
                 && !curve.points.is_empty()
         }));
+    }
+
+    #[test]
+    fn lowess_uses_the_same_explicit_x_for_calculation_and_plot_for_blank_and_named_outputs() {
+        use crate::gui::experimental_kinetics_gui::gui_test::load_model_with_two_curves;
+
+        let prepare = || {
+            let mut model = load_model_with_two_curves();
+            let id = model.list_of_experiments()[0].clone();
+            let mass_curve = model
+                .plots
+                .iter()
+                .position(|curve| curve.y_name == "m")
+                .unwrap();
+            model.select_curve(mass_curve);
+            let time = model
+                .series
+                .get_experiment_by_id(&id)
+                .unwrap()
+                .dataset
+                .column_as_array1("t")
+                .unwrap();
+            model
+                .add_column_from_vec(
+                    &id,
+                    "scaled_time",
+                    Unit::Second,
+                    ColumnNature::Time,
+                    time.into_iter().map(|value| value * 2.0).collect(),
+                )
+                .unwrap();
+            (model, id)
+        };
+        let config = LowessConfig {
+            fraction: 0.2,
+            iterations: 2,
+            ..LowessConfig::default()
+        };
+
+        let (mut default_named, id) = prepare();
+        default_named
+            .lowess_smooth_columns_for_selected_as("scaled_time", &["m"], &[None], config.clone())
+            .unwrap();
+        let (mut explicitly_named, explicit_id) = prepare();
+        explicitly_named
+            .lowess_smooth_columns_for_selected_as(
+                "scaled_time",
+                &["m"],
+                &[Some("lowess_m")],
+                config,
+            )
+            .unwrap();
+
+        for model in [&default_named, &explicitly_named] {
+            assert!(model.plots.iter().any(|curve| {
+                curve.experiment_id == id
+                    && curve.x_name == "scaled_time"
+                    && curve.y_name == "lowess_m"
+            }));
+            assert_eq!(
+                model.active_mass_source_for_experiment(&id).unwrap(),
+                "lowess_m"
+            );
+        }
+        assert_eq!(id, explicit_id);
+    }
+
+    #[test]
+    fn lowess_supports_multiple_outputs_and_explicit_in_place_mapping() {
+        use crate::gui::experimental_kinetics_gui::gui_test::load_model_with_two_curves;
+
+        let mut model = load_model_with_two_curves();
+        let id = model.list_of_experiments()[0].clone();
+        let mass_curve = model
+            .plots
+            .iter()
+            .position(|curve| curve.y_name == "m")
+            .unwrap();
+        model.select_curve(mass_curve);
+        let time = model
+            .series
+            .get_experiment_by_id(&id)
+            .unwrap()
+            .dataset
+            .column_as_array1("t")
+            .unwrap();
+        model
+            .add_column_from_vec(
+                &id,
+                "scaled_time",
+                Unit::Second,
+                ColumnNature::Time,
+                time.into_iter().map(|value| value * 2.0).collect(),
+            )
+            .unwrap();
+        let original_temperature = model
+            .series
+            .get_experiment_by_id(&id)
+            .unwrap()
+            .dataset
+            .column_as_array1("T")
+            .unwrap();
+        let config = LowessConfig {
+            fraction: 0.2,
+            iterations: 2,
+            ..LowessConfig::default()
+        };
+
+        model
+            .lowess_smooth_columns_for_selected_as(
+                "scaled_time",
+                &["m", "T"],
+                &[None, Some("T")],
+                config,
+            )
+            .unwrap();
+
+        let experiment = model.series.get_experiment_by_id(&id).unwrap();
+        assert_ne!(
+            experiment.dataset.column_as_array1("T").unwrap(),
+            original_temperature,
+            "explicitly selecting the source name should replace that source"
+        );
+        assert!(model.plots.iter().any(|curve| {
+            curve.experiment_id == id && curve.x_name == "scaled_time" && curve.y_name == "lowess_m"
+        }));
+        assert!(model.plots.iter().any(|curve| {
+            curve.experiment_id == id && curve.x_name == "scaled_time" && curve.y_name == "T"
+        }));
+        assert_eq!(
+            model.active_mass_source_for_experiment(&id).unwrap(),
+            "lowess_m"
+        );
     }
 }
 

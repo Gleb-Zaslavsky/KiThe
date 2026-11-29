@@ -203,31 +203,27 @@ mod tests {
         series
             .rename_column("a", "temperature", "temperature_renamed")
             .unwrap();
-        assert!(
-            series
-                .get_experiment_by_id("a")
-                .unwrap()
-                .dataset
-                .schema
-                .columns
-                .contains_key("temperature_renamed")
-        );
+        assert!(series
+            .get_experiment_by_id("a")
+            .unwrap()
+            .dataset
+            .schema
+            .columns
+            .contains_key("temperature_renamed"));
 
         series.undo_last("a").unwrap();
         let exp = series.get_experiment_by_id("a").unwrap();
         assert!(exp.dataset.schema.columns.contains_key("temperature"));
-        assert!(
-            !exp.dataset
-                .schema
-                .columns
-                .contains_key("temperature_renamed")
-        );
-        assert!(
-            exp.dataset
-                .history_of_operations
-                .feed_text()
-                .contains("undo_last")
-        );
+        assert!(!exp
+            .dataset
+            .schema
+            .columns
+            .contains_key("temperature_renamed"));
+        assert!(exp
+            .dataset
+            .history_of_operations
+            .feed_text()
+            .contains("undo_last"));
     }
 
     #[test]
@@ -345,16 +341,14 @@ mod tests {
                 .len(),
             original_history
         );
-        assert!(
-            unchanged
-                .dataset
-                .frame
-                .clone()
-                .collect()
-                .unwrap()
-                .column("partial_column")
-                .is_err()
-        );
+        assert!(unchanged
+            .dataset
+            .frame
+            .clone()
+            .collect()
+            .unwrap()
+            .column("partial_column")
+            .is_err());
     }
 
     #[test]
@@ -486,13 +480,11 @@ mod tests {
                 .abs()
                 < 1e-12
         );
-        assert!(
-            series
-                .get_experiment_by_id("ops")
-                .unwrap()
-                .dataset
-                .can_undo()
-        );
+        assert!(series
+            .get_experiment_by_id("ops")
+            .unwrap()
+            .dataset
+            .can_undo());
         series.undo_last("ops").unwrap();
 
         series.filter_rows("ops", col("time").lt(lit(0.5))).unwrap();
@@ -590,6 +582,34 @@ mod tests {
     }
 
     #[test]
+    fn golden_pipeline_trims_only_its_resampled_columns() {
+        let csv = make_csv(1200, 555010);
+        let mut dataset = ds_from_csv(&csv);
+        let mut frame = dataset.frame.clone().collect().unwrap();
+        let unrelated = (0..frame.height())
+            .map(|row| (row >= 500).then_some(row as f64))
+            .collect::<Vec<_>>();
+        frame
+            .with_column(Series::new("unrelated".into(), unrelated).into())
+            .unwrap();
+        dataset.frame = frame.lazy();
+
+        let mut config = golden_cfg(false, false);
+        config.isothermal_temperature = Some(523.15);
+        config.spline_config.n_points = 250;
+        config.spline_config.n_internal_points = 1000;
+
+        let (processed, _) = dataset
+            .apply_golden_pipeline(config)
+            .expect("an unrelated column's null prefix must not drive pipeline trimming");
+        let result = processed.frame.collect().unwrap();
+
+        assert!(result.height() > 0);
+        assert!(result.column("unrelated").unwrap().null_count() > 0);
+        assert!(result.column("time_splined").unwrap().null_count() == 0);
+    }
+
+    #[test]
     fn isothermal_golden_pipeline_preserves_measured_temperature_without_dT_dt() {
         let file = tempfile::NamedTempFile::new().unwrap();
         let mut csv = String::from("time,temperature,mass\n");
@@ -645,6 +665,53 @@ mod tests {
     }
 
     #[test]
+    fn golden_pipeline_save_as_new_exports_only_the_resampled_grid() {
+        let csv = make_csv(1200, 555006);
+        let mut dataset = ds_from_csv(&csv);
+        let mut frame = dataset.frame.clone().collect().unwrap();
+        let mut temperatures = frame
+            .column("temperature")
+            .unwrap()
+            .f64()
+            .unwrap()
+            .iter()
+            .collect::<Vec<_>>();
+        temperatures[..12].fill(None);
+        frame
+            .with_column(Series::new("temperature".into(), temperatures).into())
+            .unwrap();
+        dataset.frame = frame.lazy();
+
+        let mut series = TGASeries::new();
+        series
+            .push(TGAExperiment::new(dataset).with_id("gapped_source"))
+            .unwrap();
+        series
+            .apply_golden_pipeline("gapped_source", golden_cfg(true, false))
+            .unwrap();
+
+        let output = series.get_experiment_by_id("proceeded_gapped_source").unwrap();
+        let output_frame = output.dataset.frame.clone().collect().unwrap();
+        assert!(output_frame.height() > 0);
+        assert!(output_frame.height() < 300, "rate edge nulls should be removed together");
+        assert!(output_frame.column("time_splined").unwrap().null_count() == 0);
+        assert!(output_frame.column("lsq_spline_mass").unwrap().null_count() == 0);
+        assert!(output_frame.column("lsq_spline_alpha").unwrap().null_count() == 0);
+        assert!(output_frame.column("lsq_spline_eta").unwrap().null_count() == 0);
+        assert!(output_frame.column("dalpha_dt").unwrap().null_count() == 0);
+        assert!(output_frame.column("deta_dt").unwrap().null_count() == 0);
+        assert!(output_frame.column("alpha").is_err());
+        assert!(output_frame.column("eta").is_err());
+        assert!(output_frame.column("temperature").is_err());
+        assert!(output_frame.column("lsq_spline_temperature").is_ok());
+        assert_eq!(output.dataset.schema.time.as_deref(), Some("time_splined"));
+        assert_eq!(
+            output.dataset.schema.temperature.as_deref(),
+            Some("lsq_spline_temperature")
+        );
+    }
+
+    #[test]
     fn series_apply_golden_pipeline_drops_source_when_configured() {
         let csv = make_csv(1200, 555002);
         let ds = ds_from_csv(&csv);
@@ -696,15 +763,13 @@ mod tests {
                 .len(),
             source_history
         );
-        assert!(
-            series
-                .get_experiment_by_id("exp1")
-                .unwrap()
-                .dataset
-                .schema
-                .eta
-                .is_none()
-        );
+        assert!(series
+            .get_experiment_by_id("exp1")
+            .unwrap()
+            .dataset
+            .schema
+            .eta
+            .is_none());
     }
 
     #[test]
@@ -760,6 +825,7 @@ mod tests {
             "fit_curve",
             crate::Kinetics::experimental_kinetics::column_provenance::ColumnTransformKind::Fitting {
                 model: "Linear".to_string(),
+                equation: "a*x+b".to_string(),
                 x_col: "time".to_string(),
                 y_col: "mass".to_string(),
                 method: "LM".to_string(),
@@ -800,7 +866,7 @@ mod tests {
         series.to_csv_series(out.path()).unwrap();
 
         let content = std::fs::read_to_string(out.path()).unwrap();
-        assert!(content.contains("# format_version=4"));
+        assert!(content.contains("# format_version=7"));
         assert!(content.contains("#META\tCALIBRATION\tNONE"));
         assert!(content.contains("Minute"));
         assert!(content.contains("Unknown"));
@@ -809,17 +875,17 @@ mod tests {
 
         let restored = TGASeries::from_csv_series(out.path()).unwrap();
         let exp = &restored.experiments()[0];
+        assert_eq!(exp.meta.identity, series.experiments()[0].meta.identity);
         assert_eq!(exp.meta.thermal_mode, ExperimentThermalMode::Isothermal);
         assert_eq!(
             exp.meta.resolved_thermal_mode(),
             ExperimentThermalMode::Isothermal
         );
-        assert!(
-            exp.dataset
-                .history_of_operations
-                .feed_text()
-                .contains("from_csv_series")
-        );
+        assert!(exp
+            .dataset
+            .history_of_operations
+            .feed_text()
+            .contains("from_csv_series"));
         assert_eq!(
             exp.dataset.schema.columns.get("time").unwrap().unit,
             Unit::Minute
@@ -900,15 +966,15 @@ mod tests {
                     return Some(
                         parts
                             .iter()
-                            .take(5)
-                            .chain(parts.iter().skip(6))
+                            .take(3)
+                            .chain(parts.iter().skip(4))
                             .copied()
                             .collect::<Vec<_>>()
                             .join("\t"),
                     );
                 }
-                if line == "# format_version=4" {
-                    return Some("# format_version=1".to_string());
+                if line == "# format_version=7" {
+                    return Some("# format_version=6".to_string());
                 }
                 if line.starts_with("#META\tCALIBRATION\t") {
                     return None;
@@ -943,12 +1009,10 @@ mod tests {
             legacy_dataset.schema.columns["fit_curve"].origin,
             ColumnOrigin::NumericDerived
         );
-        assert!(
-            legacy_dataset.schema.columns["fit_curve"]
-                .provenance
-                .feed_text()
-                .contains("legacy series csv")
-        );
+        assert!(legacy_dataset.schema.columns["fit_curve"]
+            .provenance
+            .feed_text()
+            .contains("legacy series csv"));
 
         let no_version = content
             .lines()
@@ -1049,6 +1113,265 @@ mod tests {
         assert!(operation.expr.is_none());
         assert!(!operation.reversible);
         assert_eq!(restored_dataset.undo_depth(), 0);
+    }
+
+    #[test]
+    fn typed_series_roundtrip_preserves_analysis_result_catalog() {
+        use crate::Kinetics::experimental_kinetics::analysis_results::{
+            AnalysisRange, AnalysisResultKind, AnalysisResultRecord, AnalysisSourceRef,
+            ArrheniusComponentSelection, ArrheniusFitRecord, ArrheniusPoint, CoefficientValue,
+            ParameterSetRecord,
+        };
+        let mut series = TGASeries::new();
+        series
+            .push(TGAExperiment::new(TGADataset::default()).with_id("iso-500K"))
+            .unwrap();
+        let source_identity = series.experiments()[0].meta.identity.clone();
+        let id = series
+            .add_analysis_result(AnalysisResultRecord {
+                id: String::new(),
+                source_experiment_id: Some("iso-500K".into()),
+                source_experiment_ids: vec!["iso-500K".into()],
+                source_experiments: vec![AnalysisSourceRef {
+                    experiment_identity: source_identity.clone(),
+                    experiment_id_snapshot: "iso-500K".into(),
+                }],
+                parent_result_ids: vec![],
+                kind: AnalysisResultKind::ParameterSet(ParameterSetRecord {
+                    method: "Curve fit".into(),
+                    model: "DecExp".into(),
+                    formula: Some("a*exp(-k*x)".into()),
+                    solver: Some("VarPro".into()),
+                    x_column: Some("time".into()),
+                    y_column: Some("conversion".into()),
+                    x_unit: Some("h".into()),
+                    y_unit: Some("1".into()),
+                    range: Some(AnalysisRange {
+                        axis: "time".into(),
+                        start: 0.0,
+                        end: 2.0,
+                    }),
+                    excluded_range: None,
+                    conditions: vec![],
+                    settings: vec![("tolerance".into(), "1e-8".into())],
+                    diagnostics: vec![("R2".into(), 0.99, "1".into())],
+                    coefficients: vec![CoefficientValue {
+                        name: "k".into(),
+                        role: Some("rate constant".into()),
+                        stage: None,
+                        value: 0.4,
+                        unit: "h^-1".into(),
+                    }],
+                }),
+            })
+            .unwrap();
+        let mut incoming_catalog = crate::Kinetics::experimental_kinetics::analysis_results::AnalysisResultCatalog::default();
+        incoming_catalog
+            .insert(series.analysis_results().get(&id).unwrap().clone())
+            .unwrap();
+        let arrhenius_id = incoming_catalog
+            .insert(AnalysisResultRecord {
+                id: "imported-arrhenius".into(),
+                source_experiment_id: None,
+                source_experiment_ids: vec![],
+                source_experiments: vec![AnalysisSourceRef {
+                    experiment_identity: source_identity.clone(),
+                    experiment_id_snapshot: "iso-500K".into(),
+                }],
+                parent_result_ids: vec![id.clone()],
+                kind: AnalysisResultKind::ArrheniusFit(ArrheniusFitRecord {
+                    parent_fit_ids: vec![id.clone()],
+                    coefficient_name: "k".into(),
+                    coefficient_stage: None,
+                    physical_stage_label: "slow reaction step".into(),
+                    selected_components: vec![ArrheniusComponentSelection {
+                        fit_result_id: id.clone(),
+                        coefficient_name: "k".into(),
+                        coefficient_stage: None,
+                        source_rate_value: 0.4,
+                        source_rate_unit: "h^-1".into(),
+                    }],
+                    activation_energy_j_per_mol: 80_000.0,
+                    ln_pre_exponential: Some(1.0e6_f64.ln()),
+                    pre_exponential_per_second: Some(1.0e6),
+                    pre_exponential_status: Some(crate::Kinetics::experimental_kinetics::analysis_results::ArrheniusPreExponentialStatus::Representable),
+                    residual_degrees_of_freedom: Some(0),
+                    r_squared_log_space: Some(0.99),
+                    r_squared_status: Some(crate::Kinetics::experimental_kinetics::analysis_results::ArrheniusRSquaredStatus::Defined),
+                    points: vec![ArrheniusPoint {
+                        fit_result_id: id.clone(),
+                        experiment_identity: source_identity.clone(),
+                        experiment_id: "iso-500K".into(),
+                        temperature_kelvin: 500.0,
+                        rate_per_second: 0.4 / 3600.0,
+                    }],
+                }),
+            })
+            .unwrap();
+        series
+            .merge_analysis_results_from(&incoming_catalog)
+            .unwrap();
+        let merged_arrhenius = series.analysis_results().get(&arrhenius_id).unwrap();
+        let AnalysisResultKind::ArrheniusFit(merged_fit) = &merged_arrhenius.kind else {
+            panic!("expected Arrhenius result");
+        };
+        assert_eq!(merged_fit.parent_fit_ids.len(), 1);
+        assert_eq!(merged_fit.points.len(), 1);
+        let remapped_fit_id = &merged_fit.parent_fit_ids[0];
+        assert_ne!(remapped_fit_id, &id);
+        assert_eq!(&merged_fit.points[0].fit_result_id, remapped_fit_id);
+        assert_eq!(
+            &merged_fit.selected_components[0].fit_result_id,
+            remapped_fit_id
+        );
+        assert!(matches!(
+            &series.analysis_results().get(remapped_fit_id).unwrap().kind,
+            AnalysisResultKind::ParameterSet(_)
+        ));
+        let path = tempfile::NamedTempFile::new().unwrap();
+        series.to_csv_series(path.path()).unwrap();
+        let restored = TGASeries::from_csv_series(path.path()).unwrap();
+        assert_eq!(restored.experiments()[0].meta.identity, source_identity);
+        assert_eq!(restored.analysis_results().records().len(), 3);
+        assert_eq!(
+            restored.analysis_results().get(&id),
+            series.analysis_results().get(&id)
+        );
+        assert_eq!(
+            restored.analysis_results().get(&arrhenius_id),
+            series.analysis_results().get(&arrhenius_id)
+        );
+        let AnalysisResultKind::ArrheniusFit(restored_arrhenius) =
+            &restored.analysis_results().get(&arrhenius_id).unwrap().kind
+        else {
+            panic!("expected Arrhenius fit after typed CSV roundtrip");
+        };
+        assert_eq!(restored_arrhenius.coefficient_name, "k");
+        assert_eq!(restored_arrhenius.coefficient_stage, None);
+        let restored_arrhenius = restored.analysis_results().get(&arrhenius_id).unwrap();
+        let AnalysisResultKind::ArrheniusFit(restored_fit) = &restored_arrhenius.kind else {
+            panic!("expected Arrhenius result after CSV roundtrip");
+        };
+        assert_eq!(
+            restored_fit.parent_fit_ids[0],
+            restored_fit.points[0].fit_result_id
+        );
+        assert_eq!(restored_fit.physical_stage_label, "slow reaction step");
+        assert_eq!(
+            restored_fit.selected_components[0].fit_result_id,
+            restored_fit.parent_fit_ids[0]
+        );
+        assert_eq!(restored_fit.selected_components[0].source_rate_unit, "h^-1");
+        assert!(restored
+            .analysis_results()
+            .get(&restored_fit.parent_fit_ids[0])
+            .is_some());
+        assert!(std::fs::read_to_string(path.path())
+            .unwrap()
+            .contains("# format_version=7"));
+    }
+
+    #[test]
+    fn analysis_source_identity_survives_rename_and_display_id_reuse() {
+        use crate::Kinetics::experimental_kinetics::analysis_results::{
+            AnalysisResultKind, AnalysisResultRecord, AnalysisSourceRef, ParameterSetRecord,
+        };
+        let mut series = TGASeries::new();
+        series
+            .push(TGAExperiment::new(TGADataset::default()).with_id("run-A"))
+            .unwrap();
+        let identity = series.experiments()[0].meta.identity.clone();
+        series
+            .add_analysis_result(AnalysisResultRecord {
+                id: String::new(),
+                kind: AnalysisResultKind::ParameterSet(ParameterSetRecord {
+                    method: "test".into(),
+                    model: "test".into(),
+                    formula: None,
+                    solver: None,
+                    x_column: None,
+                    y_column: None,
+                    x_unit: None,
+                    y_unit: None,
+                    range: None,
+                    excluded_range: None,
+                    conditions: vec![],
+                    settings: vec![],
+                    diagnostics: vec![],
+                    coefficients: vec![],
+                }),
+                source_experiment_id: Some("run-A".into()),
+                source_experiment_ids: vec!["run-A".into()],
+                source_experiments: vec![AnalysisSourceRef {
+                    experiment_identity: identity.clone(),
+                    experiment_id_snapshot: "run-A".into(),
+                }],
+                parent_result_ids: vec![],
+            })
+            .unwrap();
+
+        series.set_experiment_id(0, "renamed-A").unwrap();
+        series
+            .push(TGAExperiment::new(TGADataset::default()).with_id("run-A"))
+            .unwrap();
+        let new_identity = &series.get_experiment_by_id("run-A").unwrap().meta.identity;
+        assert_ne!(new_identity, &identity);
+        let source = &series.analysis_results().records()[0].source_experiments[0];
+        assert_eq!(source.experiment_identity, identity);
+        assert_eq!(source.experiment_id_snapshot, "run-A");
+    }
+
+    #[test]
+    fn series_rejects_duplicate_or_mutated_experiment_identity() {
+        let mut series = TGASeries::new();
+        let original = TGAExperiment::new(TGADataset::default()).with_id("first");
+        let duplicate = TGAExperiment {
+            dataset: TGADataset::default(),
+            meta: ExperimentMeta {
+                id: "second".into(),
+                ..original.meta.clone()
+            },
+        };
+        let identity = original.meta.identity.clone();
+        series.push(original).unwrap();
+        assert!(series.push(duplicate).is_err());
+        assert_eq!(series.len(), 1);
+
+        let error = series.try_mutate_by_id("first", |experiment| {
+            experiment.meta.identity = uuid::Uuid::new_v4().to_string();
+            Ok(())
+        });
+        assert!(error.is_err());
+        assert_eq!(
+            series.get_experiment_by_id("first").unwrap().meta.identity,
+            identity
+        );
+    }
+
+    #[test]
+    fn repeated_raw_file_imports_receive_distinct_source_identities() {
+        let file = tempfile::NamedTempFile::new().unwrap();
+        std::fs::write(file.path(), "t,m\n0,1\n1,0.9\n2,0.8\n").unwrap();
+
+        let template = ExperimentMeta::new();
+        let mut first_meta = template.clone();
+        first_meta.id = "first-import".into();
+        let mut second_meta = template;
+        second_meta.id = "second-import".into();
+
+        let mut series = TGASeries::new();
+        series
+            .push_from_file_with_meta(file.path(), first_meta)
+            .unwrap();
+        series
+            .push_from_file_with_meta(file.path(), second_meta)
+            .unwrap();
+
+        assert_eq!(series.len(), 2);
+        assert_ne!(
+            series.experiments()[0].meta.identity,
+            series.experiments()[1].meta.identity
+        );
     }
 
     #[test]
@@ -1244,5 +1567,97 @@ mod tests {
                 "origin for {name}"
             );
         }
+    }
+
+    #[test]
+    fn typed_series_csv_roundtrip_preserves_null_rows_and_provenance() {
+        let synthetic = VirtualTGA {
+            time: vec![0.0, 1.0, 2.0, 3.0, 4.0],
+            temperature: vec![300.0, 301.0, 302.0, 303.0, 304.0],
+            mass: vec![10.0, 9.0, 8.0, 7.0, 6.0],
+        };
+        let mut dataset = TGADataset::create_from_synthetic_data(&synthetic)
+            .unwrap()
+            .rolling_mean_as("mass", 2, Some("rolling_mass"))
+            .unwrap();
+        dataset = dataset
+            .add_numeric_column(
+                "with_gaps",
+                Unit::Unknown,
+                vec![1.0; 5].into(),
+                ColumnNature::Unknown,
+            )
+            .unwrap()
+            .add_numeric_column(
+                "all_null",
+                Unit::Unknown,
+                vec![0.0; 5].into(),
+                ColumnNature::Unknown,
+            )
+            .unwrap();
+
+        let mut frame = dataset.frame.clone().collect().unwrap();
+        frame
+            .with_column(
+                Series::new(
+                    "with_gaps".into(),
+                    vec![Some(1.0), None, Some(3.0), None, Some(5.0)],
+                )
+                .into(),
+            )
+            .unwrap();
+        frame
+            .with_column(Series::new("all_null".into(), vec![None::<f64>; 5]).into())
+            .unwrap();
+        dataset.frame = frame.lazy();
+        let expected_metadata = ["rolling_mass", "with_gaps", "all_null"]
+            .into_iter()
+            .map(|name| {
+                let meta = &dataset.schema.columns[name];
+                (name, meta.unit, meta.nature, meta.origin)
+            })
+            .collect::<Vec<_>>();
+
+        let mut series = TGASeries::new();
+        series
+            .push(TGAExperiment::new(dataset).with_id("nullable"))
+            .unwrap();
+        let path = tempfile::NamedTempFile::new().unwrap();
+        series.to_csv_series(path.path()).unwrap();
+        let restored = TGASeries::from_csv_series(path.path()).unwrap();
+        let restored_dataset = &restored.get_experiment_by_id("nullable").unwrap().dataset;
+        let restored_frame = restored_dataset.frame.clone().collect().unwrap();
+
+        assert_eq!(restored_frame.height(), 5);
+        let rolling = restored_frame
+            .column("rolling_mass")
+            .unwrap()
+            .f64()
+            .unwrap();
+        assert_eq!(
+            rolling.iter().collect::<Vec<_>>(),
+            vec![None, Some(9.5), Some(8.5), Some(7.5), Some(6.5)]
+        );
+        let gaps = restored_frame.column("with_gaps").unwrap().f64().unwrap();
+        assert_eq!(
+            gaps.iter().collect::<Vec<_>>(),
+            vec![Some(1.0), None, Some(3.0), None, Some(5.0)]
+        );
+        assert_eq!(restored_frame.column("all_null").unwrap().null_count(), 5);
+        for (name, unit, nature, origin) in expected_metadata {
+            let restored_meta = &restored_dataset.schema.columns[name];
+            assert_eq!(restored_meta.unit, unit, "unit for {name}");
+            assert_eq!(restored_meta.nature, nature, "nature for {name}");
+            assert_eq!(restored_meta.origin, origin, "origin for {name}");
+        }
+
+        let provenance = &restored_dataset.schema.columns["rolling_mass"].provenance;
+        assert_eq!(provenance.steps.len(), 2);
+        assert_eq!(provenance.steps[1].input_columns, vec!["mass"]);
+        assert_eq!(provenance.steps[1].output_column, "rolling_mass");
+        assert!(restored_dataset
+            .column_provenance_text("rolling_mass")
+            .unwrap()
+            .contains("rolling_mean(window=2)"));
     }
 }

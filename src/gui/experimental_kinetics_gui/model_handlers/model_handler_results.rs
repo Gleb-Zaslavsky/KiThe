@@ -172,8 +172,13 @@ impl PlotModel {
     pub fn push_sublimation_fitted_rates(
         &mut self,
         results: &[SublimationResult],
+        output_column: &str,
     ) -> Result<(), TGAGUIError> {
-        SublimationMethod::push_fitted_rates_to_series(results, &mut self.series)?;
+        SublimationMethod::push_fitted_rates_to_series_as(
+            results,
+            &mut self.series,
+            output_column,
+        )?;
 
         let plot_result = (|| -> Result<(), TGAGUIError> {
             for res in results {
@@ -188,7 +193,7 @@ impl PlotModel {
                     })?;
 
                 self.set_x(&res.experiment_id, &conv_col)?;
-                self.set_y(&res.experiment_id, "fitted_sublim_rate")?;
+                self.set_y(&res.experiment_id, output_column)?;
                 self.create_points_for_curve_with_builder(&res.experiment_id, Colours::Red)?;
             }
             Ok(())
@@ -198,7 +203,7 @@ impl PlotModel {
             for result in results {
                 self.plots.retain(|plot| {
                     plot.experiment_id != result.experiment_id
-                        || plot.y_name != "fitted_sublim_rate"
+                        || plot.y_name != output_column
                 });
             }
             self.reset_view();

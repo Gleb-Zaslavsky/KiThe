@@ -6,7 +6,7 @@
 
 1. Open **File Manager > Import Data** for a raw TXT/CSV file with a header row, or use **New Experiment** when you also want to enter experiment metadata. Select the file and bind time (`t`), mass/instrument signal (`m`), and temperature (`T`) when present. Check the units before importing.
 2. For an isothermal experiment without a measured temperature column, enter the known temperature in the experiment metadata. A `T` column is not required. If the instrument recorded a nearly constant temperature, bind that column; you can calculate its average later.
-3. Click **Import experiment** / **Select**. The standard `m vs t` plot and, when temperature is bound, `T vs t` plot are created. Inspect them before transforming the data.
+3. Click **Import experiment**. The standard `m vs t` plot and, when temperature is bound, `T vs t` plot are created. Inspect them before transforming the data.
 
 #### Clean and prepare
 

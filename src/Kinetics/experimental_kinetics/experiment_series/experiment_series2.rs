@@ -171,6 +171,11 @@ impl UnitedDataset {
         }
 
         let series = df.column(column_name)?.f64()?;
+        if series.null_count() > 0 {
+            return Err(TGADomainError::InvalidOperation(format!(
+                "Column '{column_name}' for experiment '{id}' contains nulls; use a row-aligned materialization API to preserve X/Y correspondence"
+            )));
+        }
         let out = series.into_no_null_iter().collect::<Vec<f64>>();
         Ok(out)
     }
@@ -215,6 +220,11 @@ impl UnitedDataset {
 
         let field = struct_series.struct_()?.field_by_name(field_name)?;
         let series = field.f64()?;
+        if series.null_count() > 0 {
+            return Err(TGADomainError::InvalidOperation(format!(
+                "Struct field '{field_name}' for experiment '{id}' contains nulls; use a row-aligned materialization API to preserve X/Y correspondence"
+            )));
+        }
         let out = series.into_no_null_iter().collect::<Vec<f64>>();
         Ok(out)
     }
@@ -475,6 +485,7 @@ impl TGASeries {
 
         let mut new_meta = parent.meta.clone();
         new_meta.id = new_id;
+        new_meta.identity = uuid::Uuid::new_v4().to_string();
 
         Ok(TGAExperiment {
             dataset: new_dataset,
@@ -680,6 +691,7 @@ pub fn create_experiment_from_columns(
 
     let mut new_meta = parent.meta.clone();
     new_meta.id = new_id;
+    new_meta.identity = uuid::Uuid::new_v4().to_string();
 
     Ok(TGAExperiment {
         dataset: new_dataset,
@@ -853,6 +865,7 @@ mod tests {
         let exp = TGAExperiment {
             dataset,
             meta: ExperimentMeta {
+                identity: uuid::Uuid::new_v4().to_string(),
                 id: "exp1".to_string(),
                 heating_rate: Some(5.0),
                 isothermal_temperature: None,

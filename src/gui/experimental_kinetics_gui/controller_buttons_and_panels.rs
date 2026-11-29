@@ -53,6 +53,28 @@ fn write_atomically<T>(
     Ok(result)
 }
 
+fn normalized_path_key(path: &Path) -> String {
+    let absolute = path.canonicalize().unwrap_or_else(|_| {
+        if path.is_absolute() {
+            path.to_path_buf()
+        } else {
+            std::env::current_dir()
+                .unwrap_or_else(|_| PathBuf::from("."))
+                .join(path)
+        }
+    });
+    let key = absolute.to_string_lossy().replace('/', "\\");
+    if cfg!(windows) {
+        key.to_lowercase()
+    } else {
+        key
+    }
+}
+
+fn paths_refer_to_same_file(left: &Path, right: &Path) -> bool {
+    normalized_path_key(left) == normalized_path_key(right)
+}
+
 //===================================================================================
 //  DROP DOWN MENUE AT THE TOP OF WINDOW
 //====================================================================================
@@ -179,7 +201,12 @@ impl TopDropDownMenues {
         ui.separator();
         mathematics.show_windows(ui.ctx(), model);
         // Show any open Kinetic Methods windows
-        let _ = KineticMethods::show_windows(ui, model, kinetic_methods);
+        let _ = KineticMethods::show_windows(
+            ui,
+            model,
+            kinetic_methods,
+            new_experiment_dialog,
+        );
     }
 
     fn menu_button_with_shortcut(
@@ -251,8 +278,8 @@ impl FileManager {
         }
 
         if ui
-            .button("Manage Plot")
-            .on_hover_text("Show or hide plot curves and manage their selection.")
+            .button("Add Plot")
+            .on_hover_text("Configure and add plot curves. Use each curve's Show/Delete controls to manage existing plots.")
             .clicked()
         {
             new_experiment_dialog.manage_plot_open = true;
@@ -351,7 +378,9 @@ pub struct WrightPanelControllers;
 impl WrightPanelControllers {
     fn quick_action_tooltip(action: &str) -> &'static str {
         match action {
-            "Manage Plots" => "Open plot visibility and selection controls; no data changes.",
+            "Create Plots" => {
+                "Configure and add curves. Existing curves have separate Show and Delete controls."
+            }
             "Column Manager" => {
                 "Inspect columns, samples, provenance and filter-quality reports; no data changes. Shortcut: F1."
             }
@@ -437,7 +466,7 @@ impl WrightPanelControllers {
     ) -> Result<(), TGAGUIError> {
         state.golden_pipeline_dialog.show(ui.ctx(), model);
         let labels = [
-            "Manage Plots",
+            "Create Plots",
             "Column Manager",
             "Undo",
             "Clear Selected",
@@ -657,7 +686,7 @@ impl WrightPanelControllers {
         ctx: &egui::Context,
     ) -> Result<(), TGAGUIError> {
         match action {
-            "Manage Plots" => {
+            "Create Plots" => {
                 manage_plot_dialog.manage_plot_open = true;
                 ctx.request_repaint();
             }
@@ -864,9 +893,26 @@ impl WrightPanelControllers {
         model.prune_stale_plots();
         ui.separator();
 
-        for curve in model.plots.iter_mut() {
-            ui.collapsing(format!("Configure {}", curve.get_label()), |ui| {
-                ui.checkbox(&mut curve.shown, "Show");
+        let mut visibility_changes = Vec::new();
+        let mut curves_to_delete = Vec::new();
+        for (index, curve) in model.plots.iter_mut().enumerate() {
+            ui.horizontal(|ui| {
+                let mut shown = curve.shown;
+                if ui
+                    .checkbox(&mut shown, format!("Show {}", curve.get_label()))
+                    .changed()
+                {
+                    visibility_changes.push((index, shown));
+                }
+                if ui
+                    .button("Delete")
+                    .on_hover_text("Remove this curve from the plot. Experiment data is unchanged.")
+                    .clicked()
+                {
+                    curves_to_delete.push(index);
+                }
+            });
+            ui.collapsing(format!("Style {}", curve.get_label()), |ui| {
                 ui.horizontal(|ui| {
                     ui.label("Color:");
                     let mut color_rgb = [
@@ -883,6 +929,17 @@ impl WrightPanelControllers {
                     }
                 });
             });
+        }
+
+        for (index, shown) in visibility_changes {
+            if let Err(error) = model.set_curve_shown(index, shown) {
+                let _ = model.push_message(&format!("Could not change plot visibility: {error}"));
+            }
+        }
+        for index in curves_to_delete.into_iter().rev() {
+            if let Err(error) = model.delete_curve(index) {
+                let _ = model.push_message(&format!("Could not delete plot: {error}"));
+            }
         }
     }
 }
@@ -1082,6 +1139,13 @@ struct PendingFileWrite {
     path: PathBuf,
     purpose: SaveDialogPurpose,
     export: Option<ExportRequest>,
+    auxiliary_text: Option<AuxiliaryTextWrite>,
+}
+
+#[derive(Clone, Debug)]
+struct AuxiliaryTextWrite {
+    contents: String,
+    success_message: String,
 }
 
 #[derive(Clone, Debug)]
@@ -1150,7 +1214,7 @@ pub struct NewExperimentDialogState {
     save_selected_columns: HashMap<String, HashSet<String>>,
     current_document_path: Option<PathBuf>,
     document_generation: u64,
-    saved_data_revision: u64,
+    saved_document_revision: u64,
     pending_file_write: Option<PendingFileWrite>,
     pending_open_series: Option<PathBuf>,
     unsaved_changes_open: bool,
@@ -1193,7 +1257,7 @@ impl NewExperimentDialogState {
         }
         let windows = [
             ("Import Data", &mut self.open),
-            ("Manage Plots", &mut self.manage_plot_open),
+            ("Create Plots", &mut self.manage_plot_open),
             ("Column Manager", &mut self.column_manager_open),
         ];
         for (title, is_open) in windows {
@@ -1238,7 +1302,7 @@ impl NewExperimentDialogState {
             save_selected_columns: HashMap::new(),
             current_document_path: None,
             document_generation: 0,
-            saved_data_revision: 0,
+            saved_document_revision: 0,
             pending_file_write: None,
             pending_open_series: None,
             unsaved_changes_open: false,
@@ -1642,12 +1706,13 @@ impl NewExperimentDialogState {
             model.active_mass_sources.clear();
             model.active_temperature_sources.clear();
             self.current_document_path = Some(path.to_path_buf());
-            self.saved_data_revision = model.series.data_revision();
+            self.saved_document_revision = model.series.document_revision();
         } else {
             let mut candidate = model.series.clone();
             for experiment in imported.experiments().iter().cloned() {
                 candidate.push(experiment)?;
             }
+            candidate.merge_analysis_results_from(imported.analysis_results())?;
             model.series = candidate;
         }
 
@@ -2393,6 +2458,7 @@ impl NewExperimentDialogState {
                             .meta
                             .clone();
                         meta.id = id.to_string();
+                        meta.identity = uuid::Uuid::new_v4().to_string();
                         model
                             .series
                             .push(TGAExperiment {
@@ -2874,7 +2940,7 @@ impl NewExperimentDialogState {
     }
 
     fn is_document_dirty(&self, model: &PlotModel) -> bool {
-        model.series.data_revision() != self.saved_data_revision
+        model.series.document_revision() != self.saved_document_revision
     }
 
     pub(crate) fn document_generation(&self) -> u64 {
@@ -2883,7 +2949,7 @@ impl NewExperimentDialogState {
 
     pub(crate) fn reset_save_target_after_external_replacement(&mut self, model: &PlotModel) {
         self.current_document_path = None;
-        self.saved_data_revision = model.series.data_revision();
+        self.saved_document_revision = model.series.document_revision();
         self.pending_file_write = None;
         self.pending_open_series = None;
         self.append_preview = None;
@@ -2901,7 +2967,7 @@ impl NewExperimentDialogState {
         match result {
             Ok(()) => {
                 self.current_document_path = Some(path.to_path_buf());
-                self.saved_data_revision = model.series.data_revision();
+                self.saved_document_revision = model.series.document_revision();
                 self.last_error = None;
                 let _ = model.push_message(&format!("Document saved to {}", path.display()));
                 info!("Document saved to {}", path.display());
@@ -2918,17 +2984,115 @@ impl NewExperimentDialogState {
         }
     }
 
+    pub(crate) fn export_coefficient_table(&mut self, model: &mut PlotModel, contents: String) {
+        let path = {
+            #[cfg(test)]
+            {
+                self.test_next_save_file.take()
+            }
+            #[cfg(not(test))]
+            {
+                rfd::FileDialog::new()
+                    .set_title("Export Coefficient Table")
+                    .set_directory(&self.current_dir)
+                    .set_file_name("coefficients.csv")
+                    .add_filter("CSV file", &["csv"])
+                    .save_file()
+            }
+        };
+        let Some(mut path) = path else {
+            return;
+        };
+        if !path
+            .extension()
+            .and_then(|extension| extension.to_str())
+            .is_some_and(|extension| extension.eq_ignore_ascii_case("csv"))
+        {
+            path.set_extension("csv");
+        }
+        if let Some(parent) = path.parent() {
+            self.current_dir = parent.to_path_buf();
+        }
+
+        if self
+            .current_document_path
+            .as_deref()
+            .is_some_and(|document_path| paths_refer_to_same_file(&path, document_path))
+        {
+            let message = "Coefficient export cannot overwrite the active typed series document. Choose another file.";
+            self.last_error = Some(message.to_string());
+            let _ = model.push_message(message);
+            return;
+        }
+
+        let auxiliary = AuxiliaryTextWrite {
+            contents,
+            success_message: format!("Coefficient table exported to {}", path.display()),
+        };
+        if path.exists() {
+            self.pending_file_write = Some(PendingFileWrite {
+                path,
+                purpose: SaveDialogPurpose::Export,
+                export: None,
+                auxiliary_text: Some(auxiliary),
+            });
+        } else {
+            self.write_auxiliary_text(model, &path, &auxiliary);
+        }
+    }
+
+    fn write_auxiliary_text(
+        &mut self,
+        model: &mut PlotModel,
+        path: &Path,
+        auxiliary: &AuxiliaryTextWrite,
+    ) {
+        let result = write_atomically(path, |temporary_path| {
+            std::fs::write(temporary_path, &auxiliary.contents)
+                .map_err(|error| format!("Could not write '{}': {error}", path.display()))
+        });
+        match result {
+            Ok(()) => {
+                self.last_error = None;
+                let _ = model.push_message(&auxiliary.success_message);
+                info!("{}", auxiliary.success_message);
+            }
+            Err(error) => {
+                self.last_error = Some(format!("Coefficient export failed: {error}"));
+                let _ = model.push_message(&format!("Coefficient export failed: {error}"));
+            }
+        }
+    }
+
+    fn confirm_pending_file_write(&mut self, model: &mut PlotModel) {
+        if let Some(pending) = self.pending_file_write.take() {
+            self.commit_file_write(
+                model,
+                &pending.path,
+                pending.purpose,
+                pending.export,
+                pending.auxiliary_text,
+            );
+        }
+    }
+
     fn commit_file_write(
         &mut self,
         model: &mut PlotModel,
         path: &Path,
         purpose: SaveDialogPurpose,
         export: Option<ExportRequest>,
+        auxiliary_text: Option<AuxiliaryTextWrite>,
     ) {
         if purpose == SaveDialogPurpose::Document {
             if self.write_document(model, path) {
                 self.save_series_open = false;
             }
+            return;
+        }
+
+        if let Some(auxiliary) = auxiliary_text {
+            self.write_auxiliary_text(model, path, &auxiliary);
             return;
         }
 
@@ -2955,11 +3119,13 @@ impl NewExperimentDialogState {
     }
 
     pub fn show_save_series_dialog(&mut self, ctx: &egui::Context, model: &mut PlotModel) {
-        if !self.save_series_open {
+        if !self.save_series_open && self.pending_file_write.is_none() {
             return;
         }
 
-        self.sync_export_columns(model);
+        if self.save_series_open {
+            self.sync_export_columns(model);
+        }
         let mut should_export = false;
         let mut dialog_open = self.save_series_open;
 
@@ -3245,6 +3411,7 @@ impl NewExperimentDialogState {
                         path: save_path,
                         purpose: self.save_dialog_purpose,
                         export: export_request,
+                        auxiliary_text: None,
                     });
                 } else {
                     self.commit_file_write(
@@ -3252,6 +3419,7 @@ impl NewExperimentDialogState {
                         &save_path,
                         self.save_dialog_purpose,
                         export_request,
+                        None,
                     );
                 }
             }
@@ -3277,9 +3445,7 @@ impl NewExperimentDialogState {
         if cancel_overwrite {
             self.pending_file_write = None;
         } else if confirm_overwrite {
-            if let Some(pending) = self.pending_file_write.take() {
-                self.commit_file_write(model, &pending.path, pending.purpose, pending.export);
-            }
+            self.confirm_pending_file_write(model);
         }
     }
 }
@@ -3299,7 +3465,7 @@ impl NewExperimentDialogState {
         }
 
         let mut dialog_open = self.manage_plot_open;
-        egui::Window::new("Manage Plots")
+        egui::Window::new("Create Plots")
             .open(&mut dialog_open)
             .resizable(true)
             .default_size([450.0, 400.0])
@@ -3492,6 +3658,57 @@ mod tests {
         let file = tempfile::NamedTempFile::new().unwrap();
         typed_series().to_csv_series(file.path()).unwrap();
         file
+    }
+
+    #[test]
+    fn coefficient_export_refuses_active_document_path_and_canonical_alias() {
+        let directory = tempfile::tempdir().unwrap();
+        let document_path = directory.path().join("active.csv");
+        typed_series().to_csv_series(&document_path).unwrap();
+        let original = std::fs::read(&document_path).unwrap();
+        let alias_path = directory.path().join(".").join("active.csv");
+        let mut model = PlotModel::default();
+        model.series = typed_series();
+        let mut dialog = NewExperimentDialogState::new();
+        dialog.current_document_path = Some(document_path.clone());
+        dialog.test_next_save_file = Some(alias_path);
+
+        dialog.export_coefficient_table(&mut model, "flat,coefficients\n".into());
+
+        assert_eq!(std::fs::read(&document_path).unwrap(), original);
+        assert!(dialog.pending_file_write.is_none());
+        assert!(dialog.last_error.as_deref().unwrap().contains("cannot overwrite"));
+        assert_eq!(dialog.current_document_path.as_deref(), Some(document_path.as_path()));
+    }
+
+    #[test]
+    fn coefficient_export_requires_confirmation_and_writes_atomically_after_acceptance() {
+        let directory = tempfile::tempdir().unwrap();
+        let document_path = directory.path().join("active.csv");
+        typed_series().to_csv_series(&document_path).unwrap();
+        let export_path = directory.path().join("coefficients.csv");
+        std::fs::write(&export_path, "previous contents").unwrap();
+        let mut model = PlotModel::default();
+        model.series = typed_series();
+        let mut dialog = NewExperimentDialogState::new();
+        dialog.current_document_path = Some(document_path.clone());
+        dialog.test_next_save_file = Some(export_path.clone());
+        let output = "result_id,coefficient\nresult-1,k\n";
+
+        dialog.export_coefficient_table(&mut model, output.into());
+
+        assert_eq!(std::fs::read_to_string(&export_path).unwrap(), "previous contents");
+        assert!(dialog.pending_file_write.is_some());
+        dialog.pending_file_write = None;
+        assert_eq!(std::fs::read_to_string(&export_path).unwrap(), "previous contents");
+
+        dialog.test_next_save_file = Some(export_path.clone());
+        dialog.export_coefficient_table(&mut model, output.into());
+        dialog.confirm_pending_file_write(&mut model);
+
+        assert_eq!(std::fs::read_to_string(&export_path).unwrap(), output);
+        assert_eq!(dialog.current_document_path.as_deref(), Some(document_path.as_path()));
+        assert!(dialog.last_error.is_none());
     }
 
     #[test]

@@ -1,6 +1,6 @@
 use crate::gui::experimental_kinetics_gui::model::PlotModel;
 
-use crate::Kinetics::experimental_kinetics::one_experiment_dataset::Unit;
+use crate::Kinetics::experimental_kinetics::one_experiment_dataset::{ColumnNature, Unit};
 
 use std::path::{Path, PathBuf};
 
@@ -361,7 +361,7 @@ mod tests {
             harness.get_by_label("Test Options");
 
             // Quick actions + controls
-            harness.get_by_label("Manage Plots");
+            harness.get_by_label("Create Plots");
             harness.get_by_label("Undo");
             harness.get_by_label("Clear Selected");
             harness.get_by_label("Reset View");
@@ -448,7 +448,7 @@ mod tests {
             harness.get_by_label("Import Data");
             harness.get_by_label("Open Document");
             harness.get_by_label("Append to experiment");
-            harness.get_by_label("Manage Plot");
+            harness.get_by_label("Add Plot");
             harness.get_by_label("Save As");
             harness.get_by_label("Export CSV");
             harness.get_by_label("Export TXT");
@@ -675,7 +675,7 @@ mod tests {
 
             // Quick action panel (skip the non-ASCII temperature label for robust matching)
             for label in [
-                "Manage Plots",
+                "Create Plots",
                 "Clear Selected",
                 "Reset View",
                 "Refresh",
@@ -868,11 +868,12 @@ mod tests {
     fn tier3_typed_csv_exports_selected_experiments_with_column_metadata_labels() {
         let mut model = load_model_with_one_curve();
         let base = model.series.experiments()[0].clone();
-        model
-            .series
-            .push(base.clone().with_id("condition_two"))
-            .unwrap();
-        model.series.push(base.with_id("condition_three")).unwrap();
+        let mut condition_two = base.clone().with_id("condition_two");
+        condition_two.meta.identity = uuid::Uuid::new_v4().to_string();
+        let mut condition_three = base.with_id("condition_three");
+        condition_three.meta.identity = uuid::Uuid::new_v4().to_string();
+        model.series.push(condition_two).unwrap();
+        model.series.push(condition_three).unwrap();
         let ids = model.list_of_experiments();
         let export_dir = unique_temp_dir("typed_selected_experiments");
         fs::create_dir_all(&export_dir).unwrap();
@@ -929,7 +930,9 @@ mod tests {
         .then(polars::prelude::lit(polars::prelude::NULL))
         .otherwise(polars::prelude::col("m"))
         .alias("m")]);
-        model.series.push(base.with_id("condition_two")).unwrap();
+        let mut condition_two = base.with_id("condition_two");
+        condition_two.meta.identity = uuid::Uuid::new_v4().to_string();
+        model.series.push(condition_two).unwrap();
         let export_dir = unique_temp_dir("excel_export");
         fs::create_dir_all(&export_dir).unwrap();
 
@@ -1059,11 +1062,51 @@ mod tests {
     }
 
     #[test]
+    fn tier3_discard_fit_preview_preserves_the_stored_fitted_model() {
+        use crate::Kinetics::experimental_kinetics::math::fitting::{
+            FitColumnRequest, FittingModelName,
+        };
+
+        let mut model = load_model_with_one_curve();
+        let id = model.list_of_experiments()[0].clone();
+        let session = model
+            .fit_session_and_plot(FitColumnRequest::new(
+                id.clone(),
+                "t",
+                "m",
+                FittingModelName::Linear,
+            ))
+            .unwrap();
+        let result = session.result.clone();
+        let mut app = PlotApp::for_testing(model);
+        app.kinetic_methods_state.fit_sessions.push(session);
+        app.kinetic_methods_state.fit_model_result = Some(result.clone());
+        app.kinetic_methods_state.fit_pending_batch = Some(pending_fit_batch(&id));
+        app.new_experiment_dialog.column_manager_open = true;
+
+        with_plot_app_state_harness(app, |harness| {
+            harness.run();
+            harness.get_by_label("Discard preview").click();
+            harness.run();
+
+            let methods = &harness.state().app.kinetic_methods_state;
+            assert!(methods.fit_pending_batch.is_none());
+            assert_eq!(methods.fit_sessions.len(), 1);
+            assert_eq!(methods.fit_sessions[0].result.output_col, result.output_col);
+            assert_eq!(methods.fit_model_result.as_ref(), Some(&result));
+        });
+    }
+
+    #[test]
     fn tier3_import_typed_series_adds_experiments_without_changing_document_target() {
         let model = load_model_with_one_curve();
         let original_id = model.list_of_experiments()[0].clone();
-        let mut imported = model.series.clone();
-        imported.set_experiment_id(0, "imported_typed").unwrap();
+        let mut imported =
+            crate::Kinetics::experimental_kinetics::experiment_series_main::TGASeries::new();
+        let mut imported_experiment = model.series.experiments()[0].clone();
+        imported_experiment.meta.id = "imported_typed".to_string();
+        imported_experiment.meta.identity = uuid::Uuid::new_v4().to_string();
+        imported.push(imported_experiment).unwrap();
 
         let import_dir = unique_temp_dir("typed_series_add");
         fs::create_dir_all(&import_dir).unwrap();
@@ -1763,6 +1806,25 @@ mod tests {
     }
 
     #[test]
+    fn combined_analysis_labels_conversion_range_as_eta_not_alpha() {
+        let mut app = PlotApp::for_testing(PlotModel::new());
+        app.kinetic_methods_state.combined_kinetics_open = true;
+        let state = PlotAppTestState { app, open: true };
+        let mut harness = Harness::builder()
+            .with_accessibility_check(false)
+            .build_ui_state(
+                |ui, state: &mut PlotAppTestState| state.app.show(ui.ctx(), &mut state.open),
+                state,
+            );
+        harness.run();
+
+        assert!(harness.query_by_label("Conversion η min:").is_some());
+        assert!(harness.query_by_label("η max:").is_some());
+        assert!(harness.query_by_label("alpha_min:").is_none());
+        assert!(harness.query_by_label("alpha_max:").is_none());
+    }
+
+    #[test]
     fn isoconversional_plot_failure_does_not_commit_result_or_hide_existing_curves() {
         let mut model = PlotModel::new();
         model
@@ -1850,7 +1912,7 @@ mod tests {
             click_menu_entry(harness, "Kinetic Methods", "Is this a sublimation?");
             harness.run();
             harness.get_by_label("Conversion X min (optional):");
-            harness.get_by_label("max:");
+            harness.get_by_label("Conversion X max (optional):");
 
             {
                 let state = &mut harness.state_mut().app.kinetic_methods_state;
@@ -1866,19 +1928,38 @@ mod tests {
                     .app
                     .kinetic_methods_state
                     .sublimation_status
-                    .starts_with("Done."),
+                    .starts_with("Fit complete."),
                 "sublimation calculation failed: {}",
                 state.app.kinetic_methods_state.sublimation_status
             );
             assert!(state.app.kinetic_methods_state.sublimation_ea_kj.is_some());
+            assert!(state.app.kinetic_methods_state.sublimation_pending_rates.is_some());
             assert!(
                 state
                     .app
                     .model
                     .list_of_columns(&selected_id)
                     .unwrap()
-                    .contains(&"fitted_sublim_rate".to_string())
+                    .contains(&"deta_dt".to_string())
             );
+            assert!(!state
+                .app
+                .model
+                .list_of_columns(&selected_id)
+                .unwrap()
+                .contains(&"fitted_sublim_rate".to_string()));
+
+            harness.get_by_label("New rate column:");
+            harness.get_by_label("Publish fitted rate column").click();
+            harness.run();
+
+            let state = harness.state();
+            assert!(state
+                .app
+                .model
+                .list_of_columns(&selected_id)
+                .unwrap()
+                .contains(&"fitted_sublim_rate".to_string()));
             let selected_dataset = &state
                 .app
                 .model
@@ -1907,7 +1988,7 @@ mod tests {
     }
 
     #[test]
-    fn tier3_sublimation_plot_selection_does_not_overwrite_manual_bounds() {
+    fn tier3_sublimation_plot_selection_restricts_fit_without_populating_manual_bounds() {
         let mut model = PlotModel::new();
         model
             .generate_synthetic_data_from_config(&non_isothermal_series_config())
@@ -1929,12 +2010,17 @@ mod tests {
             .clone();
         let eta_min = eta.iter().copied().fold(f64::INFINITY, f64::min);
         let eta_max = eta.iter().copied().fold(f64::NEG_INFINITY, f64::max);
+        let selected_min = eta_min + 0.2 * (eta_max - eta_min);
+        let selected_max = eta_min + 0.8 * (eta_max - eta_min);
         model.set_x(&selected_id, "eta").unwrap();
         model.set_y(&selected_id, "deta_dt").unwrap();
         model.create_points_for_curve(&selected_id).unwrap();
         model.select_curve(model.plots.len() - 1);
         model.plots.last_mut().unwrap().highlighted = true;
-        model.interaction.selection_rect = Some(SelectionRect::new([eta_min, 0.0], [eta_max, 1.0]));
+        model.interaction.selection_rect = Some(SelectionRect::new(
+            [selected_min, 0.0],
+            [selected_max, 1.0],
+        ));
 
         let mut app = PlotApp::for_testing(model);
         app.kinetic_methods_state.sublimation_check_open = true;
@@ -1949,12 +2035,37 @@ mod tests {
                     .app
                     .kinetic_methods_state
                     .sublimation_status
-                    .starts_with("Done."),
+                    .starts_with("Fit complete."),
                 "selection-based calculation failed: {}",
                 state.app.kinetic_methods_state.sublimation_status
             );
             assert!(state.app.kinetic_methods_state.sublimation_x_min.is_empty());
             assert!(state.app.kinetic_methods_state.sublimation_x_max.is_empty());
+            let pending = state
+                .app
+                .kinetic_methods_state
+                .sublimation_pending_result
+                .as_ref()
+                .expect("plot-selected fit should remain available for saving");
+            let crate::Kinetics::experimental_kinetics::analysis_results::AnalysisResultKind::ParameterSet(set) = &pending.kind else {
+                panic!("expected typed Sublimation parameters");
+            };
+            let range = set.range.as_ref().expect("fit range should be recorded");
+            assert_eq!(range.axis, "conversion");
+            assert!((range.start - selected_min).abs() < 1e-10);
+            assert!((range.end - selected_max).abs() < 1e-10);
+            assert!(state
+                .app
+                .model
+                .list_of_columns(&selected_id)
+                .unwrap()
+                .contains(&"deta_dt".to_string()));
+            assert!(!state
+                .app
+                .model
+                .list_of_columns(&selected_id)
+                .unwrap()
+                .contains(&"fitted_sublim_rate".to_string()));
         });
     }
 
@@ -2230,12 +2341,66 @@ mod tests {
             harness.get_by_label("Compare experiments").click();
             harness.run();
             assert!(harness.query_by_label("Row").is_none());
+            harness.get_by_label("Sampled comparison");
+            assert!(harness.query_by_label("Next page").is_none());
             harness.get_by_label("Experiments to compare");
             harness.get_by_label("(unnamed experiment)").click();
             harness.get_by_label("comparison_two").click();
             harness.run();
-            harness.get_by_role_and_label(egui::accesskit::Role::Button, " m");
-            harness.get_by_role_and_label(egui::accesskit::Role::Button, "comparison_two m");
+            harness.get_by_role_and_label(egui::accesskit::Role::Button, "(unnamed)::m");
+            harness.get_by_role_and_label(egui::accesskit::Role::Button, "comparison_two::m");
+        });
+    }
+
+    #[test]
+    fn tier3_column_manager_blocks_comparison_of_different_time_grids() {
+        use crate::Kinetics::experimental_kinetics::experiment_series_main::TGAExperiment;
+        use crate::Kinetics::experimental_kinetics::one_experiment_dataset::TGADataset;
+
+        let first_file = tempfile::Builder::new().suffix(".csv").tempfile().unwrap();
+        let second_file = tempfile::Builder::new().suffix(".csv").tempfile().unwrap();
+        std::fs::write(first_file.path(), "time,mass\n0.0,10.0\n1.0,9.0\n2.0,8.0\n").unwrap();
+        std::fs::write(
+            second_file.path(),
+            "time,mass\n0.0,10.0\n1.5,9.0\n2.0,8.0\n",
+        )
+        .unwrap();
+        let first = TGADataset::from_csv_universal(first_file.path())
+            .unwrap()
+            .bind_time("time", Unit::Second)
+            .unwrap();
+        let second = TGADataset::from_csv_universal(second_file.path())
+            .unwrap()
+            .bind_time("time", Unit::Second)
+            .unwrap();
+        let mut model = PlotModel::new();
+        model
+            .series
+            .push(TGAExperiment::new(first).with_id("grid_one"))
+            .unwrap();
+        model
+            .series
+            .push(TGAExperiment::new(second).with_id("grid_two"))
+            .unwrap();
+
+        with_plot_app_state_harness(PlotApp::for_testing(model), |harness| {
+            harness.run();
+            harness.get_by_label("Column Manager").click();
+            harness.run();
+            harness.get_by_label("Compare experiments").click();
+            harness.run();
+            harness.get_by_label("grid_one").click();
+            harness.get_by_label("grid_two").click();
+            harness.run();
+
+            harness.get_by_label_contains("time grids differ at source row 1");
+            assert!(
+                harness
+                    .query_by_role_and_label(egui::accesskit::Role::Button, "grid_one::mass")
+                    .is_none(),
+                "incompatible experiments must not render a side-by-side comparison table"
+            );
+            assert!(harness.query_by_label("No experiments loaded").is_none());
         });
     }
 
@@ -2511,7 +2676,7 @@ mod tests {
         let app = PlotApp::for_testing(load_model_with_one_curve());
         with_plot_app_state_harness(app, |harness| {
             harness.run();
-            click_menu_entry(harness, "File Manager", "Manage Plot");
+            click_menu_entry(harness, "File Manager", "Add Plot");
             assert!(harness.state().app.new_experiment_dialog.manage_plot_open);
         });
     }
@@ -2563,7 +2728,7 @@ mod tests {
             harness.get_by_label("Output column:");
             harness.get_by_label("Tolerance:");
             harness.get_by_label("Max iter:");
-            harness.get_by_label("Initial guess:");
+            harness.get_by_label("Initial guess (optional):");
             harness.get_by_label("Fit data");
             harness.get_by_label("Evaluate on a new X grid");
             harness.get_by_label("Fit");
@@ -2658,6 +2823,16 @@ mod tests {
                     .fit_model_status
                     .starts_with("Fit added '")
             );
+            assert!(state
+                .app
+                .kinetic_methods_state
+                .fit_model_status
+                .contains("used pairs:"));
+            assert!(state
+                .app
+                .kinetic_methods_state
+                .fit_model_status
+                .contains("source rows with null inputs:"));
 
             let model = &state.app.model;
             let experiment = model.series.get_experiment_by_id("fit_workflow").unwrap();
@@ -2994,11 +3169,11 @@ mod tests {
     }
 
     #[test]
-    fn tier2_quick_action_manage_plots_opens_manage_plot_dialog() {
+    fn tier2_quick_action_create_plots_opens_dialog() {
         let app = PlotApp::for_testing(load_model_with_one_curve());
         with_plot_app_state_harness(app, |harness| {
             harness.run();
-            harness.get_by_label("Manage Plots").click();
+            harness.get_by_label("Create Plots").click();
             harness.run();
 
             assert!(harness.state().app.new_experiment_dialog.manage_plot_open);
@@ -3017,6 +3192,18 @@ mod tests {
         model
             .sg_filter_column_for_selected_as("T", 5, 2, 0, 1.0, Some("sg_T"))
             .expect("failed to prepare a quality report");
+        assert!(model
+            .series
+            .get_experiment_by_id("column_details_test")
+            .unwrap()
+            .dataset
+            .column_provenance("sg_T")
+            .unwrap()
+            .steps
+            .last()
+            .unwrap()
+            .coverage
+            .is_some());
         let app = PlotApp::for_testing(model);
         with_plot_app_state_harness(app, |harness| {
             harness.set_size(egui::vec2(1400.0, 1000.0));
@@ -3024,15 +3211,15 @@ mod tests {
             harness.get_by_label("Column Manager").click();
             harness.run();
 
-            harness.get_by_label("Row");
-            harness.get_by_label("190.1300");
+            harness.get_by_label("Source row");
+            harness.get_by_label("Rows 1-100 (source 0-99) | more rows available");
             harness.get_by_label("Column details");
             harness
-                .get_by_role_and_label(egui::accesskit::Role::Button, "column_details_test sg_T")
+                .get_by_role_and_label(egui::accesskit::Role::Button, "sg_T")
                 .scroll_to_me();
             harness.run();
             harness
-                .get_by_role_and_label(egui::accesskit::Role::Button, "column_details_test sg_T")
+                .get_by_role_and_label(egui::accesskit::Role::Button, "sg_T")
                 .click();
             for _ in 0..5 {
                 if harness.query_by_label("Overview").is_some() {
@@ -3062,10 +3249,988 @@ mod tests {
             harness.get_by_label("Correlation");
             harness.get_by_label("First-difference roughness ratio");
             harness.get_by_label("Second-difference roughness ratio");
+            assert!(harness.query_by_label_contains("Data coverage:").is_some());
             harness.get_by_label("These metrics describe change relative to the comparison column; they do not establish accuracy against a true signal.");
             harness.get_by_label("History").click();
             harness.run();
             harness.get_by_label("Operation history");
+        });
+    }
+
+    #[test]
+    fn tier3_column_manager_pages_through_all_source_rows() {
+        let time = (0..205).map(|row| row as f64).collect::<Vec<_>>();
+        let model = {
+            let mut model = PlotModel::new();
+            model
+                .series
+                .create_from_synthetic_data(
+                    &crate::Kinetics::experimental_kinetics::testing_mod::VirtualTGA {
+                        time: time.clone(),
+                        temperature: time.iter().map(|t| 300.0 + t).collect(),
+                        mass: time.iter().map(|t| 1000.0 - t * 0.01).collect(),
+                    },
+                    crate::Kinetics::experimental_kinetics::experiment_series_main::ExperimentMeta {
+                        id: "paging_test".to_string(),
+                        ..Default::default()
+                    },
+                )
+                .unwrap();
+            model.set_x("paging_test", "time").unwrap();
+            model.set_y("paging_test", "mass").unwrap();
+            model.create_points_for_curve("paging_test").unwrap();
+            model
+        };
+        let app = PlotApp::for_testing(model);
+
+        with_plot_app_state_harness(app, |harness| {
+            harness.set_size(egui::vec2(1400.0, 1000.0));
+            harness.run();
+            harness.get_by_label("Column Manager").click();
+            harness.run();
+            harness.get_by_label("Rows 1-100 (source 0-99) | more rows available");
+            harness.get_by_label("0.0000");
+            harness.get_by_label("1000.0000");
+
+            harness
+                .state_mut()
+                .app
+                .model
+                .scale_column("paging_test", "mass", 2.0)
+                .unwrap();
+            harness.run();
+            harness.get_by_label("2000.0000");
+
+            harness.get_by_label("Next page").click();
+            harness.run();
+            harness.get_by_label("Rows 101-200 (source 100-199) | more rows available");
+            harness.get_by_label("100.0000");
+
+            harness.get_by_label("Next page").click();
+            harness.run();
+            harness.get_by_label("Rows 201-205 (source 200-204) | end of data");
+            harness.get_by_label("200.0000");
+
+            harness.get_by_label("Previous page").click();
+            harness.run();
+            harness.get_by_label("Rows 101-200 (source 100-199) | more rows available");
+            harness.get_by_label("First page").click();
+            harness.run();
+            harness.get_by_label("Rows 1-100 (source 0-99) | more rows available");
+        });
+    }
+
+    #[test]
+    fn tier3_column_manager_search_navigates_matches_across_pages() {
+        let time = (0..205).map(|row| row as f64).collect::<Vec<_>>();
+        let mass = time
+            .iter()
+            .map(|t| {
+                if *t == 0.0 || *t == 100.0 {
+                    999.0
+                } else {
+                    1000.0 - t * 0.01
+                }
+            })
+            .collect::<Vec<_>>();
+        let mut model = PlotModel::new();
+        model
+            .series
+            .create_from_synthetic_data(
+                &crate::Kinetics::experimental_kinetics::testing_mod::VirtualTGA {
+                    time: time.clone(),
+                    temperature: time.iter().map(|t| 300.0 + t).collect(),
+                    mass,
+                },
+                crate::Kinetics::experimental_kinetics::experiment_series_main::ExperimentMeta {
+                    id: "search_test".to_string(),
+                    ..Default::default()
+                },
+            )
+            .unwrap();
+        model.set_x("search_test", "time").unwrap();
+        model.set_y("search_test", "mass").unwrap();
+        model.create_points_for_curve("search_test").unwrap();
+
+        with_plot_app_state_harness(PlotApp::for_testing(model), |harness| {
+            harness.set_size(egui::vec2(1400.0, 1000.0));
+            harness.run();
+            harness.get_by_label("Column Manager").click();
+            harness.run();
+            harness
+                .get_by_role_and_label(egui::accesskit::Role::Button, "mass")
+                .click();
+            harness.get_by_label("Target").focus();
+            harness.get_by_label("Target").type_text("999");
+            harness.get_by_label("Tolerance").focus();
+            harness.get_by_label("Tolerance").type_text("0.000001");
+            harness.run();
+            assert_eq!(
+                harness.get_by_label("Target").value().as_deref(),
+                Some("999")
+            );
+
+            harness.get_by_label("Find next").click();
+            harness.run();
+            harness.get_by_label("Found mass = 999.0000 at source row 0 (display row 1).");
+
+            harness.get_by_label("Find next").click();
+            harness.run();
+            harness.get_by_label("Found mass = 999.0000 at source row 100 (display row 101).");
+            harness.get_by_label("Rows 101-200 (source 100-199) | more rows available");
+
+            harness.get_by_label("Find previous").click();
+            harness.run();
+            harness.get_by_label("Found mass = 999.0000 at source row 0 (display row 1).");
+            harness.get_by_label("Rows 1-100 (source 0-99) | more rows available");
+
+            harness.get_by_label("Find previous").click();
+            harness.run();
+            harness.get_by_label(
+                "No previous match; beginning of data reached (search does not wrap).",
+            );
+        });
+    }
+
+    #[test]
+    fn tier3_column_manager_deletes_only_the_confirmed_found_row_and_can_undo() {
+        let time = (0..205).map(|row| row as f64).collect::<Vec<_>>();
+        let mut model = PlotModel::new();
+        model
+            .series
+            .create_from_synthetic_data(
+                &crate::Kinetics::experimental_kinetics::testing_mod::VirtualTGA {
+                    time: time.clone(),
+                    temperature: time.iter().map(|t| 300.0 + t).collect(),
+                    mass: time.iter().map(|t| 1000.0 - t * 0.01).collect(),
+                },
+                crate::Kinetics::experimental_kinetics::experiment_series_main::ExperimentMeta {
+                    id: "row_delete_test".to_string(),
+                    ..Default::default()
+                },
+            )
+            .unwrap();
+        model.set_x("row_delete_test", "time").unwrap();
+        model.set_y("row_delete_test", "mass").unwrap();
+        model.create_points_for_curve("row_delete_test").unwrap();
+
+        with_plot_app_state_harness(PlotApp::for_testing(model), |harness| {
+            harness.set_size(egui::vec2(1400.0, 1000.0));
+            harness.run();
+            harness.get_by_label("Column Manager").click();
+            harness.run();
+            harness
+                .get_by_role_and_label(egui::accesskit::Role::Button, "mass")
+                .click();
+            harness.get_by_label("Target").focus();
+            harness.get_by_label("Target").type_text("999");
+            harness.get_by_label("Tolerance").focus();
+            harness.get_by_label("Tolerance").type_text("0.000001");
+            harness.run();
+            harness.get_by_label("Find next").click();
+            harness.run();
+            harness.get_by_label("Found mass = 999.0000 at source row 100 (display row 101).");
+
+            harness.get_by_label("Delete found row...").click();
+            harness.run();
+            harness.get_by_label("Delete the complete data row?");
+            harness.get_by_label("This removes that row from every column in the experiment. Undo is available from the action bar.");
+            assert_eq!(
+                harness
+                    .state()
+                    .app
+                    .model
+                    .series
+                    .get_experiment_by_id("row_delete_test")
+                    .unwrap()
+                    .dataset
+                    .frame()
+                    .clone()
+                    .collect()
+                    .unwrap()
+                    .height(),
+                205
+            );
+            harness.get_by_label("Cancel").click();
+            harness.run();
+            assert_eq!(
+                harness
+                    .state()
+                    .app
+                    .model
+                    .series
+                    .get_experiment_by_id("row_delete_test")
+                    .unwrap()
+                    .dataset
+                    .frame()
+                    .clone()
+                    .collect()
+                    .unwrap()
+                    .height(),
+                205
+            );
+
+            harness.get_by_label("Delete found row...").click();
+            harness.run();
+            harness.get_by_label("Delete entire row").click();
+            harness.run();
+            let model = &harness.state().app.model;
+            let experiment = model
+                .series
+                .get_experiment_by_id("row_delete_test")
+                .unwrap();
+            let frame = experiment.dataset.frame().clone().collect().unwrap();
+            assert_eq!(frame.height(), 204);
+            assert_eq!(
+                frame.column("time").unwrap().f64().unwrap().get(100),
+                Some(101.0)
+            );
+            assert_eq!(
+                frame.column("temperature").unwrap().f64().unwrap().get(100),
+                Some(401.0)
+            );
+            assert_eq!(
+                frame.column("mass").unwrap().f64().unwrap().get(100),
+                Some(998.99)
+            );
+            assert!(
+                experiment
+                    .dataset
+                    .history_of_operations
+                    .feed_text()
+                    .contains("delete_rows_by_index")
+            );
+            assert_eq!(model.plots[0].points.len(), 204);
+            assert!(model.message.contains("Undo is available"));
+
+            harness
+                .state_mut()
+                .app
+                .model
+                .reverse_experiment("row_delete_test")
+                .unwrap();
+            harness.run();
+            assert_eq!(
+                harness
+                    .state()
+                    .app
+                    .model
+                    .series
+                    .get_experiment_by_id("row_delete_test")
+                    .unwrap()
+                    .dataset
+                    .frame()
+                    .clone()
+                    .collect()
+                    .unwrap()
+                    .height(),
+                205
+            );
+            assert_eq!(harness.state().app.model.plots[0].points.len(), 205);
+
+            harness.get_by_label("Find next").click();
+            harness.run();
+            harness.get_by_label("Delete found row...").click();
+            harness.run();
+            harness
+                .state_mut()
+                .app
+                .model
+                .scale_column("row_delete_test", "mass", 2.0)
+                .unwrap();
+            harness.run();
+            harness.get_by_label("Delete entire row").click();
+            harness.run();
+            let model = &harness.state().app.model;
+            let experiment = model
+                .series
+                .get_experiment_by_id("row_delete_test")
+                .unwrap();
+            assert_eq!(
+                experiment
+                    .dataset
+                    .frame()
+                    .clone()
+                    .collect()
+                    .unwrap()
+                    .height(),
+                205
+            );
+            assert!(
+                model
+                    .message
+                    .contains("Data changed while confirmation was open")
+            );
+        });
+    }
+
+    #[test]
+    fn tier3_column_manager_replaces_only_the_found_cell_and_can_undo() {
+        let time = (0..8).map(|row| row as f64).collect::<Vec<_>>();
+        let mut model = PlotModel::new();
+        model
+            .series
+            .create_from_synthetic_data(
+                &crate::Kinetics::experimental_kinetics::testing_mod::VirtualTGA {
+                    time: time.clone(),
+                    temperature: time.iter().map(|t| 300.0 + t).collect(),
+                    mass: vec![1000.0, 900.0, 800.0, 700.0, 600.0, 500.0, 400.0, 300.0],
+                },
+                crate::Kinetics::experimental_kinetics::experiment_series_main::ExperimentMeta {
+                    id: "cell_replace_test".to_string(),
+                    ..Default::default()
+                },
+            )
+            .unwrap();
+        model.set_x("cell_replace_test", "time").unwrap();
+        model.set_y("cell_replace_test", "mass").unwrap();
+        model.create_points_for_curve("cell_replace_test").unwrap();
+
+        with_plot_app_state_harness(PlotApp::for_testing(model), |harness| {
+            harness.set_size(egui::vec2(1400.0, 1000.0));
+            harness.run();
+            harness.get_by_label("Column Manager").click();
+            harness.run();
+            harness
+                .get_by_role_and_label(egui::accesskit::Role::Button, "mass")
+                .click();
+            harness.get_by_label("Target").focus();
+            harness.get_by_label("Target").type_text("700");
+            harness.get_by_label("Tolerance").focus();
+            harness.get_by_label("Tolerance").type_text("0");
+            harness.run();
+            harness.get_by_label("Find next").click();
+            harness.run();
+            harness.get_by_label("Found mass = 700.0000 at source row 3 (display row 4).");
+
+            harness.get_by_label("Replace found value...").click();
+            harness.run();
+            harness.get_by_label("mass at source row 3 (display row 4) currently equals 700.0000");
+            harness.get_by_label("New value").focus();
+            harness.get_by_label("New value").type_text("725");
+            harness.run();
+            harness.get_by_label("Cancel").click();
+            harness.run();
+
+            let frame = harness
+                .state()
+                .app
+                .model
+                .series
+                .get_experiment_by_id("cell_replace_test")
+                .unwrap()
+                .dataset
+                .frame()
+                .clone()
+                .collect()
+                .unwrap();
+            assert_eq!(
+                frame.column("mass").unwrap().f64().unwrap().get(3),
+                Some(700.0)
+            );
+
+            harness.get_by_label("Replace found value...").click();
+            harness.run();
+            harness.get_by_label("New value").focus();
+            harness.get_by_label("New value").type_text("725");
+            harness.run();
+            harness.get_by_label("Replace cell").click();
+            harness.run();
+            let model = &harness.state().app.model;
+            let experiment = model
+                .series
+                .get_experiment_by_id("cell_replace_test")
+                .unwrap();
+            let frame = experiment.dataset.frame().clone().collect().unwrap();
+            assert_eq!(
+                frame.column("mass").unwrap().f64().unwrap().get(3),
+                Some(725.0)
+            );
+            assert_eq!(
+                frame.column("mass").unwrap().f64().unwrap().get(2),
+                Some(800.0)
+            );
+            assert_eq!(
+                frame.column("time").unwrap().f64().unwrap().get(3),
+                Some(3.0)
+            );
+            assert_eq!(
+                frame.column("temperature").unwrap().f64().unwrap().get(3),
+                Some(303.0)
+            );
+            assert!(
+                experiment
+                    .dataset
+                    .history_of_operations
+                    .feed_text()
+                    .contains("replace_numeric_cell_at_row")
+            );
+            assert_eq!(model.plots[0].points.len(), 8);
+            assert!(model.message.contains("Undo is available"));
+
+            harness
+                .state_mut()
+                .app
+                .model
+                .reverse_experiment("cell_replace_test")
+                .unwrap();
+            harness.run();
+            let frame = harness
+                .state()
+                .app
+                .model
+                .series
+                .get_experiment_by_id("cell_replace_test")
+                .unwrap()
+                .dataset
+                .frame()
+                .clone()
+                .collect()
+                .unwrap();
+            assert_eq!(
+                frame.column("mass").unwrap().f64().unwrap().get(3),
+                Some(700.0)
+            );
+        });
+    }
+
+    #[test]
+    fn tier3_column_manager_copies_full_column_without_mutating_data() {
+        let time = (0..6).map(|row| row as f64).collect::<Vec<_>>();
+        let mut model = PlotModel::new();
+        model
+            .series
+            .create_from_synthetic_data(
+                &crate::Kinetics::experimental_kinetics::testing_mod::VirtualTGA {
+                    time: time.clone(),
+                    temperature: time.iter().map(|t| 300.0 + t).collect(),
+                    mass: vec![10.0, 9.0, 8.0, 7.0, 6.0, 5.0],
+                },
+                crate::Kinetics::experimental_kinetics::experiment_series_main::ExperimentMeta {
+                    id: "column_copy_test".to_string(),
+                    ..Default::default()
+                },
+            )
+            .unwrap();
+        model.set_x("column_copy_test", "time").unwrap();
+        model.set_y("column_copy_test", "mass").unwrap();
+        model.create_points_for_curve("column_copy_test").unwrap();
+
+        with_plot_app_state_harness(PlotApp::for_testing(model), |harness| {
+            harness.set_size(egui::vec2(1400.0, 1000.0));
+            harness.run();
+            harness.get_by_label("Column Manager").click();
+            harness.run();
+            harness
+                .get_by_role_and_label(egui::accesskit::Role::Button, "mass")
+                .click();
+            harness.run();
+            harness.get_by_label("Copy full column").click();
+            harness.run();
+            assert!(
+                harness
+                    .state()
+                    .app
+                    .model
+                    .message
+                    .contains("Copied 6 values")
+            );
+            let experiment = harness
+                .state()
+                .app
+                .model
+                .series
+                .get_experiment_by_id("column_copy_test")
+                .unwrap();
+            assert_eq!(
+                experiment
+                    .dataset
+                    .frame()
+                    .clone()
+                    .collect()
+                    .unwrap()
+                    .height(),
+                6
+            );
+            assert_eq!(harness.state().app.model.plots[0].points.len(), 6);
+        });
+    }
+
+    #[test]
+    fn tier3_column_manager_runs_and_invalidates_cached_quality_diagnostics() {
+        let time = (0..6).map(|row| row as f64).collect::<Vec<_>>();
+        let mut model = PlotModel::new();
+        model
+            .series
+            .create_from_synthetic_data(
+                &crate::Kinetics::experimental_kinetics::testing_mod::VirtualTGA {
+                    time: time.clone(),
+                    temperature: time.iter().map(|t| 300.0 + t).collect(),
+                    mass: vec![10.0, 9.0, 8.0, 7.0, 6.0, 5.0],
+                },
+                crate::Kinetics::experimental_kinetics::experiment_series_main::ExperimentMeta {
+                    id: "quality_diagnostics_test".to_string(),
+                    ..Default::default()
+                },
+            )
+            .unwrap();
+        model.set_x("quality_diagnostics_test", "time").unwrap();
+        model.set_y("quality_diagnostics_test", "mass").unwrap();
+        model
+            .create_points_for_curve("quality_diagnostics_test")
+            .unwrap();
+
+        with_plot_app_state_harness(PlotApp::for_testing(model), |harness| {
+            harness.set_size(egui::vec2(1400.0, 1000.0));
+            harness.run();
+            harness.get_by_label("Column Manager").click();
+            harness.run();
+            harness
+                .get_by_role_and_label(egui::accesskit::Role::Button, "mass")
+                .click();
+            harness.run();
+            harness.get_by_label("Quality").click();
+            harness.run();
+            harness.get_by_label("Run data diagnostics").click();
+            harness.run();
+            harness.get_by_label("6 rows | finite: 6 | null: 0 | NaN: 0 | infinite: 0");
+            harness.get_by_label("Finite range: 5.0000 to 10.0000");
+
+            harness
+                .state_mut()
+                .app
+                .model
+                .scale_column("quality_diagnostics_test", "mass", 2.0)
+                .unwrap();
+            harness.run();
+            harness.get_by_label(
+                "Run diagnostics to inspect all source rows. Results refresh after the next data/schema change.",
+            );
+            harness.get_by_label("Run data diagnostics").click();
+            harness.run();
+            harness.get_by_label("Finite range: 10.0000 to 20.0000");
+        });
+    }
+
+    #[test]
+    fn tier3_column_manager_warns_before_dropping_referenced_columns() {
+        let time = (0..6).map(|row| row as f64).collect::<Vec<_>>();
+        let mut model = PlotModel::new();
+        let synthetic = crate::Kinetics::experimental_kinetics::testing_mod::VirtualTGA {
+            time: time.clone(),
+            temperature: time.iter().map(|t| 300.0 + t).collect(),
+            mass: vec![10.0, 9.0, 8.0, 7.0, 6.0, 5.0],
+        };
+        let mut dataset = crate::Kinetics::experimental_kinetics::one_experiment_dataset::TGADataset::create_from_synthetic_data(&synthetic)
+            .unwrap();
+        dataset = dataset
+            .add_column_from_vec(
+                "mass_sg",
+                Unit::Milligram,
+                crate::Kinetics::experimental_kinetics::one_experiment_dataset::ColumnNature::Mass,
+                vec![10.0, 9.0, 8.0, 7.0, 6.0, 5.0],
+            )
+            .unwrap();
+        dataset
+            .schema
+            .columns
+            .get_mut("mass_sg")
+            .unwrap()
+            .provenance
+            .root_columns = vec!["mass".to_string()];
+        model
+            .series
+            .push(
+                crate::Kinetics::experimental_kinetics::experiment_series_main::TGAExperiment::new(
+                    dataset,
+                )
+                .with_id("drop_warning_test"),
+            )
+            .unwrap();
+        model.set_x("drop_warning_test", "time").unwrap();
+        model.set_y("drop_warning_test", "mass").unwrap();
+        model.create_points_for_curve("drop_warning_test").unwrap();
+        model.set_active_mass_source_for_experiment("drop_warning_test", "mass");
+
+        with_plot_app_state_harness(PlotApp::for_testing(model), |harness| {
+            harness.set_size(egui::vec2(1400.0, 1000.0));
+            harness.run();
+            harness.get_by_label("Column Manager").click();
+            harness.run();
+            harness
+                .state_mut()
+                .app
+                .column_manager_state
+                .select_column_for_test("drop_warning_test", "mass");
+            harness.run();
+            harness.get_by_label("Delete columns (1)").click();
+            harness.run();
+            harness.get_by_label("Schema binding: mass");
+            harness.get_by_label("Active calculation source: mass");
+            harness.get_by_label("Derived descendants retained: mass_sg");
+            assert!(
+                harness
+                    .query_by_label_contains("Used by plots: Y axis")
+                    .is_some()
+            );
+            assert!(
+                harness
+                    .query_by_label_contains("Plots using deleted columns will be removed")
+                    .is_some()
+            );
+            assert!(
+                harness
+                    .state()
+                    .app
+                    .model
+                    .series
+                    .get_experiment_by_id("drop_warning_test")
+                    .unwrap()
+                    .dataset
+                    .schema
+                    .mass
+                    .is_some()
+            );
+
+            harness.get_by_label("Cancel").click();
+            harness.run();
+            harness.get_by_label("Delete columns (1)");
+            harness.get_by_label("Delete columns (1)").click();
+            harness.run();
+            harness.get_by_label("Delete columns").click();
+            harness.run();
+
+            let model = &harness.state().app.model;
+            let dataset = &model
+                .series
+                .get_experiment_by_id("drop_warning_test")
+                .unwrap()
+                .dataset;
+            assert!(dataset.schema.mass.is_none());
+            assert!(dataset.schema.columns.contains_key("mass_sg"));
+            assert!(
+                dataset
+                    .frame()
+                    .clone()
+                    .collect()
+                    .unwrap()
+                    .column("mass_sg")
+                    .is_ok()
+            );
+            assert!(model.plots.is_empty());
+        });
+    }
+
+    #[test]
+    fn tier3_column_manager_can_plot_selected_column_without_changing_sources() {
+        let time = (0..8).map(|row| row as f64).collect::<Vec<_>>();
+        let synthetic = crate::Kinetics::experimental_kinetics::testing_mod::VirtualTGA {
+            time: time.clone(),
+            temperature: time.iter().map(|t| 300.0 + 2.0 * t).collect(),
+            mass: time.iter().map(|t| 10.0 - 0.25 * t).collect(),
+        };
+        let dataset = crate::Kinetics::experimental_kinetics::one_experiment_dataset::TGADataset::create_from_synthetic_data(&synthetic)
+            .unwrap();
+        let mut model = PlotModel::new();
+        model
+            .series
+            .push(
+                crate::Kinetics::experimental_kinetics::experiment_series_main::TGAExperiment::new(
+                    dataset,
+                )
+                .with_id("column_plot_test"),
+            )
+            .unwrap();
+        model.set_x("column_plot_test", "time").unwrap();
+        model.set_y("column_plot_test", "mass").unwrap();
+        model.create_points_for_curve("column_plot_test").unwrap();
+        model.set_active_mass_source_for_experiment("column_plot_test", "mass");
+
+        let before_schema = {
+            let dataset = &model
+                .series
+                .get_experiment_by_id("column_plot_test")
+                .unwrap()
+                .dataset;
+            (dataset.schema.time.clone(), dataset.schema.mass.clone())
+        };
+        let original_axes = (
+            model
+                .series
+                .oneframeplot_axis_name(
+                    "column_plot_test",
+                    crate::Kinetics::experimental_kinetics::exp_engine_api::XY::X,
+                )
+                .unwrap(),
+            model
+                .series
+                .oneframeplot_axis_name(
+                    "column_plot_test",
+                    crate::Kinetics::experimental_kinetics::exp_engine_api::XY::Y,
+                )
+                .unwrap(),
+        );
+
+        with_plot_app_state_harness(PlotApp::for_testing(model), |harness| {
+            harness.set_size(egui::vec2(1400.0, 1000.0));
+            harness.run();
+            harness.get_by_label("Column Manager").click();
+            harness.run();
+            harness
+                .state_mut()
+                .app
+                .column_manager_state
+                .select_inspector_column_for_test("column_plot_test", "temperature");
+            harness.run();
+            harness.get_by_label("Show on plot").click();
+            harness.run();
+
+            let model = &harness.state().app.model;
+            assert!(model.plots.iter().any(|curve| {
+                curve.experiment_id == "column_plot_test"
+                    && curve.x_name == "time"
+                    && curve.y_name == "temperature"
+                    && curve.shown
+            }));
+            assert_eq!(model.plots.len(), 2);
+            assert_eq!(
+                model
+                    .active_mass_source_for_experiment("column_plot_test")
+                    .unwrap(),
+                "mass"
+            );
+            assert_eq!(
+                model
+                    .series
+                    .oneframeplot_axis_name(
+                        "column_plot_test",
+                        crate::Kinetics::experimental_kinetics::exp_engine_api::XY::X
+                    )
+                    .unwrap(),
+                original_axes.0
+            );
+            assert_eq!(
+                model
+                    .series
+                    .oneframeplot_axis_name(
+                        "column_plot_test",
+                        crate::Kinetics::experimental_kinetics::exp_engine_api::XY::Y
+                    )
+                    .unwrap(),
+                original_axes.1
+            );
+            let dataset = &model
+                .series
+                .get_experiment_by_id("column_plot_test")
+                .unwrap()
+                .dataset;
+            assert_eq!(
+                (dataset.schema.time.clone(), dataset.schema.mass.clone()),
+                before_schema
+            );
+
+            harness.get_by_label("Show on plot").click();
+            harness.run();
+            assert_eq!(harness.state().app.model.plots.len(), 2);
+        });
+    }
+
+    #[test]
+    fn tier3_column_manager_zooms_graph_to_selected_source_row_interval() {
+        let time = (0..8).map(|row| row as f64).collect::<Vec<_>>();
+        let synthetic = crate::Kinetics::experimental_kinetics::testing_mod::VirtualTGA {
+            time: time.clone(),
+            temperature: time.iter().map(|t| 300.0 + 2.0 * t).collect(),
+            mass: time.iter().map(|t| 10.0 - 0.25 * t).collect(),
+        };
+        let dataset = crate::Kinetics::experimental_kinetics::one_experiment_dataset::TGADataset::create_from_synthetic_data(&synthetic)
+            .unwrap();
+        let mut model = PlotModel::new();
+        model
+            .series
+            .push(
+                crate::Kinetics::experimental_kinetics::experiment_series_main::TGAExperiment::new(
+                    dataset,
+                )
+                .with_id("column_interval_test"),
+            )
+            .unwrap();
+        model.set_x("column_interval_test", "time").unwrap();
+        model.set_y("column_interval_test", "mass").unwrap();
+        model
+            .create_points_for_curve("column_interval_test")
+            .unwrap();
+        let full_view = model.interaction.view_range;
+
+        with_plot_app_state_harness(PlotApp::for_testing(model), |harness| {
+            harness.set_size(egui::vec2(1400.0, 1000.0));
+            harness.run();
+            harness.get_by_label("Column Manager").click();
+            harness.run();
+            {
+                let state = &mut harness.state_mut().app.column_manager_state;
+                state.select_inspector_column_for_test("column_interval_test", "mass");
+                state.select_source_row_interval_for_test("column_interval_test", 2, 5);
+            }
+            harness.run();
+            harness.get_by_label("Selected source rows: 3-6");
+            harness.get_by_label("Zoom plot to interval").click();
+            harness.run();
+
+            let model = &harness.state().app.model;
+            assert!(model.interaction.view_range.0 > full_view.0);
+            assert!(model.interaction.view_range.1 < full_view.1);
+            assert!((model.interaction.view_range.0 - 1.85).abs() < 1e-9);
+            assert!((model.interaction.view_range.1 - 5.15).abs() < 1e-9);
+            assert_eq!(model.plots.len(), 1);
+            assert_eq!(
+                model
+                    .series
+                    .get_experiment_by_id("column_interval_test")
+                    .unwrap()
+                    .dataset
+                    .schema
+                    .time
+                    .as_deref(),
+                Some("time")
+            );
+            assert!(model.message.contains("source rows 3-6"));
+        });
+    }
+
+    #[test]
+    fn tier3_column_manager_compares_processed_columns_against_explicit_reference() {
+        let time = (0..8).map(|row| row as f64).collect::<Vec<_>>();
+        let mass = vec![10.0, 9.0, 8.2, 7.0, 6.3, 5.0, 4.5, 4.0];
+        let synthetic = crate::Kinetics::experimental_kinetics::testing_mod::VirtualTGA {
+            time: time.clone(),
+            temperature: time.iter().map(|t| 300.0 + 2.0 * t).collect(),
+            mass: mass.clone(),
+        };
+        let mut dataset = crate::Kinetics::experimental_kinetics::one_experiment_dataset::TGADataset::create_from_synthetic_data(&synthetic)
+            .unwrap();
+        let processed = mass
+            .iter()
+            .enumerate()
+            .map(|(index, value)| value + if index % 2 == 0 { 0.04 } else { -0.04 })
+            .collect();
+        dataset = dataset
+            .add_column_from_vec("mass_sg", Unit::Milligram, ColumnNature::Mass, processed)
+            .unwrap();
+        let mut model = PlotModel::new();
+        model
+            .series
+            .push(
+                crate::Kinetics::experimental_kinetics::experiment_series_main::TGAExperiment::new(
+                    dataset,
+                )
+                .with_id("column_compare_test"),
+            )
+            .unwrap();
+        let original_values = model
+            .series
+            .get_experiment_by_id("column_compare_test")
+            .unwrap()
+            .dataset
+            .column_as_array1("mass_sg")
+            .unwrap();
+        let original_history_len = model
+            .series
+            .get_experiment_by_id("column_compare_test")
+            .unwrap()
+            .dataset
+            .history_of_operations
+            .vector_of_operations
+            .len();
+
+        with_plot_app_state_harness(PlotApp::for_testing(model), |harness| {
+            harness.set_size(egui::vec2(1400.0, 1000.0));
+            harness.run();
+            harness.get_by_label("Column Manager").click();
+            harness.run();
+            harness
+                .state_mut()
+                .app
+                .column_manager_state
+                .select_inspector_column_for_test("column_compare_test", "mass_sg");
+            harness
+                .state_mut()
+                .app
+                .column_manager_state
+                .configure_comparison_for_test("mass", &["mass_sg"]);
+            harness.run();
+            harness.get_by_label("Compare columns").click();
+            harness.run();
+
+            harness.get_by_label("Reference: column(mass) | common valid rows: 8");
+            harness.get_by_label_contains(
+                "The reference is a comparison choice, not a known true signal",
+            );
+            assert!(harness.query_by_label("RMSE").is_some());
+            assert!(harness.query_by_label("Normalized RMSE").is_some());
+            assert!(harness.query_by_label("Correlation").is_some());
+            assert!(harness.query_by_label("First differences").is_some());
+            assert!(harness.query_by_label("Second differences").is_some());
+
+            harness.get_by_label("mass_sg [Milligram]").click();
+            harness.run();
+            assert!(
+                harness
+                    .query_by_label("Reference: column(mass) | common valid rows: 8")
+                    .is_none()
+            );
+            harness.get_by_label("mass_sg [Milligram]").click();
+            harness.run();
+            harness.get_by_label("Compare columns").click();
+            harness.run();
+            harness.get_by_label("Reference: column(mass) | common valid rows: 8");
+
+            let experiment = harness
+                .state()
+                .app
+                .model
+                .series
+                .get_experiment_by_id("column_compare_test")
+                .unwrap();
+            assert_eq!(
+                experiment.dataset.column_as_array1("mass_sg").unwrap(),
+                original_values
+            );
+            assert_eq!(
+                experiment
+                    .dataset
+                    .history_of_operations
+                    .vector_of_operations
+                    .len(),
+                original_history_len
+            );
+
+            harness
+                .state_mut()
+                .app
+                .model
+                .add_column_from_vec(
+                    "column_compare_test",
+                    "mass_extra",
+                    Unit::Milligram,
+                    ColumnNature::Mass,
+                    vec![10.0, 9.0, 8.0, 7.0, 6.0, 5.0, 4.0, 3.0],
+                )
+                .unwrap();
+            harness.run();
+            assert!(
+                harness
+                    .state()
+                    .app
+                    .model
+                    .message
+                    .contains("Comparison report invalidated because data or schema changed")
+            );
+            assert!(
+                harness
+                    .query_by_label("Reference: column(mass) | common valid rows: 8")
+                    .is_none()
+            );
         });
     }
 
@@ -4008,6 +5173,56 @@ mod tests {
     }
 
     #[test]
+    fn tier2_show_checkbox_restores_hidden_curve_without_recreating_it() {
+        let mut model = load_model_with_one_curve();
+        model.select_curve(0);
+        let show_label = format!("Show {}", model.plots[0].get_label());
+        let original_points = model.plots[0].points.clone();
+        let app = PlotApp::for_testing(model);
+
+        with_plot_app_state_harness(app, |harness| {
+            harness.set_size(egui::vec2(1500.0, 1100.0));
+            harness.run();
+            harness.get_by_label(&show_label).click();
+            harness.run();
+            let model = &harness.state().app.model;
+            assert_eq!(model.plots.len(), 1);
+            assert!(!model.plots[0].shown);
+            assert!(!model.plots[0].selected);
+
+            harness.get_by_label(&show_label).click();
+            harness.run();
+            let model = &harness.state().app.model;
+            assert_eq!(model.plots.len(), 1);
+            assert!(model.plots[0].shown);
+            assert_eq!(model.plots[0].points, original_points);
+        });
+    }
+
+    #[test]
+    fn deleting_curve_from_its_controls_preserves_experiment_data() {
+        let model = load_model_with_one_curve();
+        let experiment_id = model.plots[0].experiment_id.clone();
+        let columns_before = model.list_of_columns(&experiment_id).unwrap();
+        let app = PlotApp::for_testing(model);
+
+        with_plot_app_state_harness(app, |harness| {
+            harness.set_size(egui::vec2(1500.0, 1100.0));
+            harness.run();
+            harness.get_by_label("Delete").click();
+            harness.run();
+
+            let model = &harness.state().app.model;
+            assert!(model.plots.is_empty());
+            assert!(model.series.get_experiment_by_id(&experiment_id).is_ok());
+            assert_eq!(
+                model.list_of_columns(&experiment_id).unwrap(),
+                columns_before
+            );
+        });
+    }
+
+    #[test]
     fn tier2_quick_action_xy_buttons_change_axis_mode() {
         let app = PlotApp::for_testing(load_model_with_one_curve());
         with_plot_app_state_harness(app, |harness| {
@@ -4203,6 +5418,28 @@ mod tests {
                 .iter()
                 .all(|plot| plot.experiment_id != experiment_id)
         );
+    }
+
+    #[test]
+    fn spline_plot_failure_reports_that_resampled_columns_were_committed() {
+        use RustedSciThe::numerical::data_processing::splines::SplineKind;
+
+        let mut model = load_model_with_one_curve();
+        let experiment_id = model.list_of_experiments()[0].clone();
+        model.select_curve(0);
+        model.settings.set_n_points(None);
+
+        let error = model
+            .splines_for_selected_as("spline_time", 100, SplineKind::Linear, Some("spline_T"))
+            .expect_err("plot sampling failure should be reported after the spline is committed");
+
+        assert!(matches!(
+            error,
+            crate::gui::experimental_kinetics_gui::model::TGAGUIError::PostCommitWarning(_)
+        ));
+        let columns = model.list_of_columns(&experiment_id).unwrap();
+        assert!(columns.contains(&"spline_T".to_string()));
+        assert!(columns.contains(&"spline_time".to_string()));
     }
 
     #[test]

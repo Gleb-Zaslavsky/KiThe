@@ -181,19 +181,7 @@ impl PlotApp {
         );
         if self.new_experiment_dialog.document_generation() != document_generation {
             self.column_manager_state.clear_pending_confirmations();
-            self.kinetic_methods_state.fit_sessions.clear();
-            self.kinetic_methods_state.fit_pending_batch = None;
-            self.kinetic_methods_state.fit_model_result = None;
-            self.kinetic_methods_state.fit_model_status.clear();
-            self.kinetic_methods_state.fit_model_experiment_id.clear();
-            self.kinetic_methods_state.fit_model_x_col.clear();
-            self.kinetic_methods_state.fit_model_y_col.clear();
-            self.kinetic_methods_state
-                .fit_reconstructed_experiment_id
-                .clear();
-            self.kinetic_methods_state
-                .isoconversional_selected_experiments
-                .clear();
+            self.kinetic_methods_state.on_document_replaced();
         }
         let workspace_cleared = show_column_manager_window(
             ui.ctx(),
@@ -220,6 +208,7 @@ impl PlotApp {
                 .show_settings_window(ui.ctx(), &mut self.model);
         }
         // Show help window if open (managed inside TestOptions)
+        self.test_options.open_requested_contextual_help(ui.ctx());
         self.test_options.show_help_window_ui(ui.ctx());
         // Show synthetic data window if requested
         self.test_options

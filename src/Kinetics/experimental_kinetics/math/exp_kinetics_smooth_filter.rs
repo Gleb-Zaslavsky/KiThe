@@ -4,10 +4,14 @@
 //! error context. RustedSciThe owns the numerical filter and spline primitives;
 //! their behavior is guarded here by integration regression tests.
 
-use crate::Kinetics::experimental_kinetics::column_provenance::ColumnTransformKind;
-use crate::Kinetics::experimental_kinetics::math::ndarray_statistics::filter_quality_from_arrays;
+use crate::Kinetics::experimental_kinetics::column_provenance::{
+    ColumnTransformKind, TransformCoverage,
+};
+use crate::Kinetics::experimental_kinetics::math::ndarray_statistics::{
+    FilterQualityReport, filter_quality_from_arrays, filter_quality_from_segments,
+};
 use crate::Kinetics::experimental_kinetics::one_experiment_dataset::{
-    AffectedColumns, TGADataset, TGADomainError,
+    AffectedColumns, ColumnNature, TGADataset, TGADomainError, TGASchema, Unit,
 };
 use RustedSciThe::numerical::data_processing::LSQSplines::{
     SolverKind, make_lsq_univariate_spline,
@@ -17,14 +21,13 @@ use RustedSciThe::numerical::data_processing::lowess_wrapper::{
 };
 use RustedSciThe::numerical::data_processing::savgol2::SG_filter_dyn;
 use RustedSciThe::numerical::data_processing::splines::{
-    SplineKind, spline_eval, spline_keys, spline_resample, uniform_grid_from,
+    SplineKind, spline_eval, spline_keys, uniform_grid_from,
 };
 use log::{info, warn};
 use ndarray::{Array1, s};
 use polars::prelude::*;
 use std::any::Any;
 use std::collections::HashSet;
-use std::f64;
 use std::time::Instant;
 /* TODO!:
 SG как альтернатива derive_rate
@@ -81,6 +84,180 @@ fn extract_optional_f64_column(
     let values = casted.f64().map_err(TGADomainError::PolarsError)?;
     Ok(values.iter().collect())
 }
+
+/// Split aligned optional samples into contiguous finite runs without compacting
+/// columns independently. Nulls delimit runs; NaN and infinities are invalid data.
+fn aligned_finite_runs(
+    x: &[Option<f64>],
+    y: &[Option<f64>],
+    x_name: &str,
+    y_name: &str,
+) -> Result<Vec<std::ops::Range<usize>>, TGADomainError> {
+    if x.len() != y.len() {
+        return Err(TGADomainError::InvalidOperation(format!(
+            "Aligned columns '{x_name}' and '{y_name}' have different lengths"
+        )));
+    }
+    for (name, values) in [(x_name, x), (y_name, y)] {
+        let indices = values
+            .iter()
+            .enumerate()
+            .filter_map(|(i, value)| value.filter(|v| !v.is_finite()).map(|_| i))
+            .collect::<Vec<_>>();
+        if !indices.is_empty() {
+            return Err(TGADomainError::InvalidColumnValues {
+                column: name.into(),
+                details: "expected finite values or nulls".into(),
+                indices,
+            });
+        }
+    }
+    let mut runs = Vec::new();
+    let mut start = None;
+    for i in 0..x.len() {
+        let valid = x[i].is_some() && y[i].is_some();
+        match (start, valid) {
+            (None, true) => start = Some(i),
+            (Some(begin), false) => {
+                runs.push(begin..i);
+                start = None;
+            }
+            _ => {}
+        }
+    }
+    if let Some(begin) = start {
+        runs.push(begin..x.len());
+    }
+    Ok(runs)
+}
+
+/// Find row-aligned runs where X and every requested signal are present.
+fn common_finite_runs(
+    columns: &[(&str, &[Option<f64>])],
+) -> Result<Vec<std::ops::Range<usize>>, TGADomainError> {
+    let Some((_, first)) = columns.first() else {
+        return Err(TGADomainError::InvalidOperation(
+            "At least one column is required to find valid data runs".into(),
+        ));
+    };
+    for (name, values) in columns.iter().copied() {
+        if values.len() != first.len() {
+            return Err(TGADomainError::ExperimentDataLengthMismatch {
+                experiment_id: "<dataset>".into(),
+                column: name.into(),
+                expected: first.len(),
+                actual: values.len(),
+            });
+        }
+        let invalid = values
+            .iter()
+            .enumerate()
+            .filter_map(|(index, value)| value.filter(|value| !value.is_finite()).map(|_| index))
+            .collect::<Vec<_>>();
+        if !invalid.is_empty() {
+            return Err(TGADomainError::InvalidColumnValues {
+                column: name.into(),
+                details: "expected finite values or nulls".into(),
+                indices: invalid,
+            });
+        }
+    }
+
+    let row_is_valid = |index: usize| columns.iter().all(|(_, values)| values[index].is_some());
+    let mut runs = Vec::new();
+    let mut start = None;
+    for index in 0..first.len() {
+        match (start, row_is_valid(index)) {
+            (None, true) => start = Some(index),
+            (Some(begin), false) => {
+                runs.push(begin..index);
+                start = None;
+            }
+            _ => {}
+        }
+    }
+    if let Some(begin) = start {
+        runs.push(begin..first.len());
+    }
+    Ok(runs)
+}
+
+/// Evaluate a spline only over valid segments; gaps remain null in the output.
+fn spline_values_on_grid(
+    x: &[f64],
+    y: &[f64],
+    runs: &[std::ops::Range<usize>],
+    grid: &[f64],
+    kind: SplineKind,
+    column: &str,
+    operation: &str,
+) -> Result<Vec<Option<f64>>, TGADomainError> {
+    let mut output = vec![None; grid.len()];
+    for run in runs {
+        if run.len() < 2 {
+            continue;
+        }
+        let xs = &x[run.clone()];
+        let ys = &y[run.clone()];
+        if xs.windows(2).any(|pair| pair[1] <= pair[0]) {
+            return Err(TGADomainError::InvalidColumnValues {
+                column: column.into(),
+                details: "X must be strictly increasing within each valid data segment".into(),
+                indices: run.clone().collect(),
+            });
+        }
+        let begin = grid.partition_point(|value| *value < xs[0]);
+        let end = grid.partition_point(|value| *value <= xs[xs.len() - 1]);
+        if begin == end {
+            continue;
+        }
+
+        let keys = spline_keys(xs, ys, kind).map_err(|error| {
+            contextual_backend_error(
+                operation,
+                column,
+                format!("spline construction failed on rows {run:?}: {error}"),
+            )
+        })?;
+        let segment_grid = &grid[begin..end];
+        let interior = segment_grid
+            .iter()
+            .copied()
+            .filter(|value| *value > xs[0] && *value < xs[xs.len() - 1])
+            .collect::<Vec<_>>();
+        let evaluated = if interior.is_empty() {
+            Vec::new()
+        } else {
+            spline_eval(keys, &interior).map_err(|error| {
+                contextual_backend_error(
+                    operation,
+                    column,
+                    format!("spline evaluation failed on rows {run:?}: {error}"),
+                )
+            })?
+        };
+        validate_backend_output(operation, column, &evaluated, interior.len())?;
+        let mut interior_values = evaluated.into_iter();
+        for (offset, value) in segment_grid.iter().copied().enumerate() {
+            let result = if value == xs[0] {
+                Some(ys[0])
+            } else if value == xs[xs.len() - 1] {
+                Some(ys[ys.len() - 1])
+            } else {
+                interior_values.next()
+            };
+            output[begin + offset] = result;
+        }
+        if interior_values.next().is_some() {
+            return Err(contextual_backend_error(
+                operation,
+                column,
+                "spline returned more values than requested",
+            ));
+        }
+    }
+    Ok(output)
+}
 pub fn resample_all_columns(
     df: &DataFrame,
     time_col: &str,
@@ -100,88 +277,111 @@ pub fn resample_all_columns(
         });
     }
 
-    let x_old = extract_f64_column(df, time_col)?;
-    if x_old.len() < 2
-        || x_old.iter().any(|value| !value.is_finite())
-        || x_old.windows(2).any(|pair| pair[1] <= pair[0])
-    {
-        return Err(TGADomainError::InvalidColumnValues {
-            column: time_col.into(),
-            details: "spline resampling requires at least two finite, strictly increasing X values"
-                .into(),
-            indices: Vec::new(),
+    let x_old = extract_optional_f64_column(df, time_col)?;
+    let signal_columns = df
+        .columns()
+        .iter()
+        .filter(|column| column.name().as_str() != time_col)
+        .map(|column| {
+            let name = column.name().to_string();
+            extract_optional_f64_column(df, &name).map(|values| (name, values))
+        })
+        .collect::<Result<Vec<_>, _>>()?;
+    if signal_columns.is_empty() {
+        return Err(TGADomainError::InvalidOperation(
+            "Spline resampling requires at least one signal column besides X".into(),
+        ));
+    }
+    let mut aligned = Vec::with_capacity(signal_columns.len() + 1);
+    aligned.push((time_col, x_old.as_slice()));
+    aligned.extend(
+        signal_columns
+            .iter()
+            .map(|(name, values)| (name.as_str(), values.as_slice())),
+    );
+    let runs = common_finite_runs(&aligned)?;
+    if !runs.iter().any(|run| run.len() >= 2) {
+        return Err(TGADomainError::InvalidFilterParameters {
+            filter: "spline resampling".into(),
+            details: "no contiguous complete-case segment has at least two points".into(),
         });
     }
-    if x_new[0] < x_old[0] || x_new[x_new.len() - 1] > x_old[x_old.len() - 1] {
+    let mut previous_end = None;
+    for run in &runs {
+        let values = run
+            .clone()
+            .filter_map(|index| x_old[index])
+            .collect::<Vec<_>>();
+        if values.windows(2).any(|pair| pair[1] <= pair[0])
+            || previous_end.is_some_and(|end| values[0] <= end)
+        {
+            return Err(TGADomainError::InvalidColumnValues {
+                column: time_col.into(),
+                details: "X must increase within and between complete-case segments".into(),
+                indices: run.clone().collect(),
+            });
+        }
+        previous_end = values.last().copied();
+    }
+    let valid_start = runs
+        .iter()
+        .find(|run| run.len() >= 2)
+        .and_then(|run| x_old[run.start])
+        .ok_or(TGADomainError::OutOfRange)?;
+    let valid_end = runs
+        .iter()
+        .rev()
+        .find(|run| run.len() >= 2)
+        .and_then(|run| x_old[run.end - 1])
+        .ok_or(TGADomainError::OutOfRange)?;
+    if x_new[0] < valid_start || x_new[x_new.len() - 1] > valid_end {
         return Err(TGADomainError::OutOfRange);
     }
 
-    let mut cols: Vec<Column> = Vec::with_capacity(df.width());
-
-    for col in df.columns() {
-        let name = col.name();
-        let y_new = if name.as_str() == time_col {
-            x_new.to_vec()
-        } else {
-            let y_old = extract_f64_column(df, name)?;
-            if y_old.len() != x_old.len() {
-                return Err(TGADomainError::ExperimentDataLengthMismatch {
-                    experiment_id: "<dataframe>".into(),
-                    column: name.to_string(),
-                    expected: x_old.len(),
-                    actual: y_old.len(),
-                });
-            }
-            let keys = spline_keys(&x_old, &y_old, kind).map_err(|error| {
-                contextual_backend_error(
-                    "resample_all_columns",
-                    name,
-                    format!("spline construction failed: {error}"),
-                )
-            })?;
-            let interior: Vec<f64> = x_new
-                .iter()
-                .copied()
-                .filter(|value| *value > x_old[0] && *value < x_old[x_old.len() - 1])
-                .collect();
-            let interior_values = if interior.is_empty() {
-                Vec::new()
-            } else {
-                spline_eval(keys, &interior).map_err(|error| {
-                    contextual_backend_error(
-                        "resample_all_columns",
-                        name,
-                        format!(
-                            "spline evaluation failed (kind={kind:?}, points={}): {error}",
-                            x_new.len()
-                        ),
-                    )
-                })?
-            };
-            let mut interior_values = interior_values.into_iter();
-            x_new
-                .iter()
-                .map(|value| {
-                    if *value == x_old[0] {
-                        Ok(y_old[0])
-                    } else if *value == x_old[x_old.len() - 1] {
-                        Ok(y_old[y_old.len() - 1])
-                    } else {
-                        interior_values.next().ok_or_else(|| {
-                            contextual_backend_error(
-                                "resample_all_columns",
-                                name,
-                                "spline returned fewer values than requested",
-                            )
-                        })
-                    }
-                })
-                .collect::<Result<Vec<_>, _>>()?
-        };
-        validate_backend_output("resample_all_columns", name, &y_new, x_new.len())?;
-        cols.push(Series::new(name.clone(), y_new).into());
+    let x_values = x_old
+        .iter()
+        .map(|value| value.unwrap_or(f64::NAN))
+        .collect::<Vec<_>>();
+    let mut resampled = Vec::with_capacity(signal_columns.len());
+    for (name, values) in &signal_columns {
+        let y_values = values
+            .iter()
+            .map(|value| value.unwrap_or(f64::NAN))
+            .collect::<Vec<_>>();
+        let output = spline_values_on_grid(
+            &x_values,
+            &y_values,
+            &runs,
+            x_new,
+            kind,
+            name,
+            "resample_all_columns",
+        )?;
+        resampled.push((name.as_str(), output));
     }
 
+    let output_time = (0..x_new.len())
+        .map(|index| {
+            resampled
+                .iter()
+                .any(|(_, values)| values[index].is_some())
+                .then_some(x_new[index])
+        })
+        .collect::<Vec<_>>();
+    let mut cols = Vec::with_capacity(df.width());
+    for column in df.columns() {
+        let name = column.name().as_str();
+        if name == time_col {
+            cols.push(Series::new(name.into(), output_time.clone()).into());
+        } else {
+            let values = resampled
+                .iter()
+                .find(|(column_name, _)| *column_name == name)
+                .map(|(_, values)| values.clone())
+                .ok_or_else(|| TGADomainError::ColumnNotFound(name.to_string()))?;
+            cols.push(Series::new(name.into(), values).into());
+        }
+    }
     Ok(DataFrame::new(x_new.len(), cols)?)
 }
 
@@ -308,6 +508,39 @@ fn validate_hampel_parameters(window: usize, n_sigma: f64) -> Result<(), TGADoma
     Ok(())
 }
 
+fn hampel_drop_mask(
+    column: &str,
+    values: &[f64],
+    window: usize,
+    n_sigma: f64,
+) -> Result<Vec<bool>, TGADomainError> {
+    validate_hampel_parameters(window, n_sigma)?;
+    if window > values.len() {
+        return Err(TGADomainError::InvalidFilterParameters {
+            filter: "Hampel".into(),
+            details: format!("window {window} exceeds column length {}", values.len()),
+        });
+    }
+    let mut keep = vec![true; values.len()];
+    let half_window = window / 2;
+    for index in half_window..(values.len() - half_window) {
+        let window_values = &values[(index - half_window)..=(index + half_window)];
+        let median = hampel_median(window_values.to_vec());
+        let mad = median_abs_deviation(window_values, median);
+        if !mad.is_finite() {
+            return Err(TGADomainError::InvalidColumnValues {
+                column: column.into(),
+                details: "Hampel deviation overflowed".into(),
+                indices: vec![index],
+            });
+        }
+        if (values[index] - median).abs() > n_sigma * 1.4826 * mad {
+            keep[index] = false;
+        }
+    }
+    Ok(keep)
+}
+
 fn validate_spline_kind(kind: SplineKind) -> Result<(), TGADomainError> {
     if matches!(kind, SplineKind::Bezier(tension) if !tension.is_finite()) {
         return Err(TGADomainError::InvalidFilterParameters {
@@ -316,6 +549,30 @@ fn validate_spline_kind(kind: SplineKind) -> Result<(), TGADomainError> {
         });
     }
     Ok(())
+}
+
+fn uniform_grid_for_range(
+    start: f64,
+    end: f64,
+    n_points: usize,
+) -> Result<Vec<f64>, TGADomainError> {
+    if n_points < 2 || !start.is_finite() || !end.is_finite() || end <= start {
+        return Err(TGADomainError::InvalidFilterParameters {
+            filter: "spline resampling".into(),
+            details: "grid requires at least two points and a finite, increasing range".into(),
+        });
+    }
+    let epsilon = (end - start) * 1e-12;
+    let adjusted_start = start + epsilon;
+    let adjusted_end = end - epsilon;
+    let step = (adjusted_end - adjusted_start) / (n_points as f64 - 1.0);
+    Ok((0..n_points)
+        .map(|index| match index {
+            0 => adjusted_start,
+            last if last == n_points - 1 => adjusted_end,
+            _ => adjusted_start + index as f64 * step,
+        })
+        .collect())
 }
 
 fn contextual_backend_error(
@@ -446,19 +703,68 @@ fn resolved_output_names(
         .collect())
 }
 
+fn paired_finite_segments(
+    raw: &[Option<f64>],
+    filtered: &[Option<f64>],
+    input_valid: Option<&[bool]>,
+) -> (Vec<Vec<f64>>, Vec<Vec<f64>>) {
+    let mut raw_segments = Vec::new();
+    let mut filtered_segments = Vec::new();
+    let mut current_raw = Vec::new();
+    let mut current_filtered = Vec::new();
+    for index in 0..raw.len().min(filtered.len()) {
+        let input_is_valid = input_valid
+            .and_then(|mask| mask.get(index))
+            .copied()
+            .unwrap_or(true);
+        match (input_is_valid.then_some(raw[index]).flatten(), filtered[index]) {
+            (Some(raw), Some(filtered)) if raw.is_finite() && filtered.is_finite() => {
+                current_raw.push(raw);
+                current_filtered.push(filtered);
+            }
+            _ => {
+                if !current_raw.is_empty() {
+                    raw_segments.push(std::mem::take(&mut current_raw));
+                    filtered_segments.push(std::mem::take(&mut current_filtered));
+                }
+            }
+        }
+    }
+    if !current_raw.is_empty() {
+        raw_segments.push(current_raw);
+        filtered_segments.push(current_filtered);
+    }
+    (raw_segments, filtered_segments)
+}
+
 fn maybe_filter_quality(
-    raw: &[f64],
-    filtered: &[f64],
+    raw: &[Option<f64>],
+    filtered: &[Option<f64>],
     raw_name: &str,
     filtered_name: &str,
-) -> Option<crate::Kinetics::experimental_kinetics::math::ndarray_statistics::FilterQualityReport> {
-    filter_quality_from_arrays(
-        &Array1::from_vec(raw.to_vec()),
-        &Array1::from_vec(filtered.to_vec()),
-        raw_name,
-        filtered_name,
-    )
-    .ok()
+) -> Option<FilterQualityReport> {
+    if raw.len() != filtered.len() {
+        return None;
+    }
+    if raw.iter().all(|value| value.is_some_and(f64::is_finite))
+        && filtered
+            .iter()
+            .all(|value| value.is_some_and(f64::is_finite))
+    {
+        let raw = Array1::from_iter(raw.iter().map(|value| value.unwrap_or_default()));
+        let filtered = Array1::from_iter(filtered.iter().map(|value| value.unwrap_or_default()));
+        return filter_quality_from_arrays(&raw, &filtered, raw_name, filtered_name).ok();
+    }
+    let (raw_segments, filtered_segments) = paired_finite_segments(raw, filtered, None);
+    filter_quality_from_segments(&raw_segments, &filtered_segments, raw_name, filtered_name).ok()
+}
+
+fn filter_coverage(
+    input: &[Option<f64>],
+    output: &[Option<f64>],
+    rows_removed: usize,
+) -> TransformCoverage {
+    TransformCoverage::from_values(input, output, rows_removed)
 }
 
 fn log_filter_quality(
@@ -486,6 +792,53 @@ fn log_filter_quality(
 }
 
 impl TGADataset {
+    /// Counts exactly the rows removed by Hampel `Drop`, respecting null-delimited runs.
+    /// This is a read-only preflight used to obtain informed user confirmation.
+    pub fn hampel_drop_count(
+        &self,
+        col: &str,
+        window: usize,
+        n_sigma: f64,
+    ) -> Result<usize, TGADomainError> {
+        validate_hampel_parameters(window, n_sigma)?;
+        let frame = self
+            .frame
+            .clone()
+            .select([polars::prelude::col(col)])
+            .collect()?;
+        let values = extract_optional_f64_column(&frame, col)?;
+        if window > values.len() {
+            return Err(TGADomainError::InvalidFilterParameters {
+                filter: "Hampel".into(),
+                details: format!("window {window} exceeds column length {}", values.len()),
+            });
+        }
+        let invalid_indices = values
+            .iter()
+            .enumerate()
+            .filter_map(|(index, value)| value.filter(|value| !value.is_finite()).map(|_| index))
+            .collect::<Vec<_>>();
+        if !invalid_indices.is_empty() {
+            return Err(TGADomainError::InvalidColumnValues {
+                column: col.to_string(),
+                details: "Hampel requires finite values".into(),
+                indices: invalid_indices,
+            });
+        }
+        let valid_x = vec![Some(0.0); values.len()];
+        let runs = aligned_finite_runs(&valid_x, &values, "<row index>", col)?;
+        let mut dropped = 0;
+        for run in runs.into_iter().filter(|run| run.len() >= window) {
+            let segment = values[run]
+                .iter()
+                .filter_map(|value| *value)
+                .collect::<Vec<_>>();
+            let keep = hampel_drop_mask(col, &segment, window, n_sigma)?;
+            dropped += keep.iter().filter(|keep| !**keep).count();
+        }
+        Ok(dropped)
+    }
+
     pub fn smooth_columns(
         mut self,
         cols: &[&str],
@@ -568,19 +921,7 @@ impl TGADataset {
         );
         let output_df = new_frame.clone().collect()?;
         let output_series = output_df.column(&out_col)?.f64()?;
-        let mut raw_valid = Vec::new();
-        let mut filtered_valid = Vec::new();
-        for (index, raw) in raw_values.iter().enumerate() {
-            if let (Some(raw), Some(filtered)) = (
-                raw.and_then(|value| value.is_finite().then_some(value)),
-                output_series.get(index),
-            ) {
-                if filtered.is_finite() {
-                    raw_valid.push(raw);
-                    filtered_valid.push(filtered);
-                }
-            }
-        }
+        let filtered_values = output_series.iter().collect::<Vec<_>>();
 
         self.push_undo_snapshot();
 
@@ -590,14 +931,16 @@ impl TGADataset {
         );
         self.schema
             .update_schema_for_numeric_transform(col_name, &out_col);
-        let quality = maybe_filter_quality(&raw_valid, &filtered_valid, col_name, &out_col);
+        let quality = maybe_filter_quality(&raw_values, &filtered_values, col_name, &out_col);
+        let coverage = filter_coverage(&raw_values, &filtered_values, 0);
         log_filter_quality("rolling_mean", col_name, &out_col, quality.as_ref());
-        self.record_column_transform(
+        self.record_column_transform_with_coverage(
             col_name,
             &out_col,
             ColumnTransformKind::RollingMean { window },
             true,
             quality,
+            Some(coverage),
         );
         self.log_operation(
             "rolling_mean",
@@ -616,128 +959,17 @@ impl TGADataset {
     pub fn rolling_mean(self, col_name: &str, window: usize) -> Result<Self, TGADomainError> {
         self.rolling_mean_as(col_name, window, Some(col_name))
     }
-    /// Apply a centered Hampel filter to a null-free column.
-    /// Edge samples are copied unchanged; use `hampel_filter_null_safe` for
-    /// nullable input.
+    /// Apply centered Hampel independently to each finite run.
+    /// Existing nulls and run edges are preserved; `Drop` removes only detected rows.
     pub fn hampel_filter_as(
-        mut self,
+        self,
         col: &str,
         window: usize,
         n_sigma: f64,
         strategy: HampelStrategy,
         out_col: Option<&str>,
     ) -> Result<Self, TGADomainError> {
-        let out_col = default_output_name("hampel_", col, out_col);
-        validate_hampel_parameters(window, n_sigma)?;
-        validate_filter_output(&self, col, &out_col)?;
-        let mut df = self.frame.clone().collect()?;
-        let s = df.column(col)?.f64()?;
-        if s.null_count() > 0 {
-            return Err(TGADomainError::InvalidOperation(format!(
-                "Hampel filter '{}' requires a null-free input; use hampel_filter_null_safe for nullable data",
-                col
-            )));
-        }
-
-        let values: Vec<f64> = s.into_no_null_iter().collect();
-        let invalid_indices: Vec<usize> = values
-            .iter()
-            .enumerate()
-            .filter_map(|(index, value)| (!value.is_finite()).then_some(index))
-            .collect();
-        if !invalid_indices.is_empty() {
-            return Err(TGADomainError::InvalidColumnValues {
-                column: col.into(),
-                details: "Hampel requires finite values".into(),
-                indices: invalid_indices,
-            });
-        }
-        if window > values.len() {
-            return Err(TGADomainError::InvalidFilterParameters {
-                filter: "Hampel".into(),
-                details: format!("window {window} exceeds column length {}", values.len()),
-            });
-        }
-        self.push_undo_snapshot();
-        let is_drop = matches!(&strategy, HampelStrategy::Drop);
-        let n = values.len();
-        let k = window / 2;
-
-        let mut mask = vec![true; n];
-        let mut out = values.clone();
-
-        for i in k..(n - k) {
-            let w = &values[(i - k)..=(i + k)];
-            let med = hampel_median(w.to_vec());
-            let mad = median_abs_deviation(w, med);
-            if !mad.is_finite() {
-                return Err(TGADomainError::InvalidColumnValues {
-                    column: col.into(),
-                    details: "Hampel deviation overflowed".into(),
-                    indices: vec![i],
-                });
-            }
-            let thresh = n_sigma * 1.4826 * mad;
-
-            if (values[i] - med).abs() > thresh {
-                match strategy {
-                    HampelStrategy::ReplaceWithMedian => out[i] = med,
-                    HampelStrategy::ReplaceWithNaN => out[i] = f64::NAN,
-                    HampelStrategy::Drop => mask[i] = false,
-                }
-            }
-        }
-
-        let mut new_df = df
-            .with_column(Series::new(out_col.clone().into(), out).into())?
-            .clone();
-        if is_drop {
-            new_df = new_df.filter(&BooleanChunked::from_slice("mask".into(), &mask))?;
-        }
-        let filtered_values = if is_drop {
-            None
-        } else {
-            Some(extract_f64_column(&new_df, &out_col)?)
-        };
-        info!(
-            "new column with Hampel filtered data named {:?} has been created",
-            out_col
-        );
-        let list_of_cols = &new_df.get_column_names();
-        info!("now list of columns is {:?}", list_of_cols);
-        self.schema
-            .update_schema_for_numeric_transform(col, &out_col);
-        let quality = filtered_values
-            .as_deref()
-            .and_then(|filtered| maybe_filter_quality(&values, filtered, col, &out_col));
-        log_filter_quality("hampel", col, &out_col, quality.as_ref());
-        self.record_column_transform(
-            col,
-            &out_col,
-            ColumnTransformKind::Hampel {
-                window,
-                n_sigma,
-                strategy: format!("{:?}", &strategy),
-            },
-            true,
-            quality,
-        );
-        self.log_operation(
-            "hampel_filter",
-            if is_drop {
-                AffectedColumns::All
-            } else {
-                AffectedColumns::Specific(vec![out_col.clone()])
-            },
-            None,
-            format!(
-                "Hampel filter on '{}' -> '{}' (window={}, n_sigma={}, strategy={:?})",
-                col, out_col, window, n_sigma, strategy
-            ),
-            true,
-        );
-        self.frame = new_df.clone().lazy();
-        Ok(self)
+        self.hampel_filter_null_safe_as(col, window, n_sigma, strategy, out_col)
     }
     pub fn hampel_filter(
         self,
@@ -761,6 +993,27 @@ impl TGADataset {
         validate_hampel_parameters(window, n_sigma)?;
         validate_filter_output(&self, col, &out_col)?;
         let mut df = self.frame.clone().collect()?;
+        if matches!(&strategy, HampelStrategy::Drop) {
+            let has_resampled_columns = self.schema.columns.values().any(|meta| {
+                meta.provenance.steps.iter().any(|step| {
+                    matches!(
+                        &step.kind,
+                        ColumnTransformKind::SplineResample { .. }
+                            | ColumnTransformKind::LsqSplineResample { .. }
+                    )
+                })
+            });
+            let bound_time_has_nulls = match self.schema.time.as_deref() {
+                Some(time_col) => df.column(time_col)?.null_count() > 0,
+                None => false,
+            };
+            if has_resampled_columns || bound_time_has_nulls {
+                return Err(TGADomainError::InvalidOperation(
+                    "Hampel Drop removes complete dataframe rows, but this dataset contains resampled columns or nulls in the bound time column. Use a replacement strategy or create a separate experiment on one shared grid.".into(),
+                )
+                .with_context("hampel_filter", None, Some(col)));
+            }
+        }
         let s = df.column(col)?.f64()?;
 
         let values: Vec<Option<f64>> = s.iter().collect();
@@ -782,53 +1035,65 @@ impl TGADataset {
                 details: format!("window {window} exceeds column length {}", values.len()),
             });
         }
-        self.push_undo_snapshot();
         let is_drop = matches!(&strategy, HampelStrategy::Drop);
-        let n = values.len();
         let k = window / 2;
-
-        let mut mask = vec![true; n];
+        let mut mask = vec![true; values.len()];
         let mut out = values.clone();
-
-        for i in k..(n - k) {
-            let Some(xi) = values[i] else {
-                continue;
-            };
-
-            let window_vals: Vec<f64> = values[(i - k)..=(i + k)]
+        let valid_x = vec![Some(0.0); values.len()];
+        let runs = aligned_finite_runs(&valid_x, &values, "<row index>", col)?;
+        let usable_run_count = runs.iter().filter(|run| run.len() >= window).count();
+        if usable_run_count == 0 {
+            return Err(TGADomainError::InvalidFilterParameters {
+                filter: "Hampel".into(),
+                details: format!(
+                    "no contiguous non-null segment is long enough for window {window}"
+                ),
+            }
+            .with_context("hampel_filter", None, Some(col)));
+        }
+        let skipped_run_count = runs.len() - usable_run_count;
+        if skipped_run_count > 0 {
+            warn!(
+                "Hampel skipped {} segment(s) shorter than window {} for column '{}'",
+                skipped_run_count, window, col
+            );
+        }
+        for run in runs.into_iter().filter(|run| run.len() >= window) {
+            let segment = values[run.clone()]
                 .iter()
-                .filter_map(|v| *v)
-                .collect();
-
-            if window_vals.len() < 3 {
+                .filter_map(|value| *value)
+                .collect::<Vec<_>>();
+            if is_drop {
+                let keep = hampel_drop_mask(col, &segment, window, n_sigma)?;
+                for (offset, keep) in keep.into_iter().enumerate() {
+                    if !keep {
+                        mask[run.start + offset] = false;
+                    }
+                }
                 continue;
             }
-
-            let med = hampel_median(window_vals.clone());
-            let mad = median_abs_deviation(&window_vals, med);
-
-            if !mad.is_finite() {
-                return Err(TGADomainError::InvalidOperation(format!(
-                    "Hampel deviation overflowed in column '{}' near row {}",
-                    col, i
-                )));
-            }
-
-            if mad == 0.0 {
-                continue;
-            }
-
-            let thresh = n_sigma * 1.4826 * mad;
-
-            if (xi - med).abs() > thresh {
-                match strategy {
-                    HampelStrategy::ReplaceWithMedian => out[i] = Some(med),
-                    HampelStrategy::ReplaceWithNaN => out[i] = None,
-                    HampelStrategy::Drop => mask[i] = false,
+            for local in k..(segment.len() - k) {
+                let window_values = &segment[(local - k)..=(local + k)];
+                let median = hampel_median(window_values.to_vec());
+                let mad = median_abs_deviation(window_values, median);
+                if !mad.is_finite() {
+                    return Err(TGADomainError::InvalidColumnValues {
+                        column: col.into(),
+                        details: "Hampel deviation overflowed".into(),
+                        indices: vec![run.start + local],
+                    });
+                }
+                if (segment[local] - median).abs() > n_sigma * 1.4826 * mad {
+                    match strategy {
+                        HampelStrategy::ReplaceWithMedian => out[run.start + local] = Some(median),
+                        HampelStrategy::ReplaceWithNaN => out[run.start + local] = None,
+                        HampelStrategy::Drop => {}
+                    }
                 }
             }
         }
 
+        self.push_undo_snapshot();
         let new_df = df
             .with_column(Series::new(out_col.clone().into(), out).into())?
             .clone();
@@ -838,11 +1103,8 @@ impl TGADataset {
         } else {
             new_df
         };
-        let filtered_values = if is_drop {
-            None
-        } else {
-            Some(extract_optional_f64_column(&new_df, &out_col)?)
-        };
+        let result_values = extract_optional_f64_column(&new_df, &out_col)?;
+        let filtered_values = (!is_drop).then_some(&result_values);
         info!(
             "new column with Hampel filtered data named {:?} has been created",
             out_col
@@ -851,21 +1113,15 @@ impl TGADataset {
         info!("now list of columns is {:?}", list_of_cols);
         self.schema
             .update_schema_for_numeric_transform(col, &out_col);
-        let quality = filtered_values.as_ref().and_then(|filtered| {
-            let mut raw_valid = Vec::new();
-            let mut filtered_valid = Vec::new();
-            for (raw, output) in values.iter().zip(filtered) {
-                if let (Some(raw), Some(output)) = (raw, output) {
-                    if raw.is_finite() && output.is_finite() {
-                        raw_valid.push(*raw);
-                        filtered_valid.push(*output);
-                    }
-                }
-            }
-            maybe_filter_quality(&raw_valid, &filtered_valid, col, &out_col)
-        });
+        let quality = filtered_values
+            .and_then(|filtered| maybe_filter_quality(&values, filtered, col, &out_col));
+        let coverage = filter_coverage(
+            &values,
+            &result_values,
+            df.height().saturating_sub(new_df.height()),
+        );
         log_filter_quality("hampel", col, &out_col, quality.as_ref());
-        self.record_column_transform(
+        self.record_column_transform_with_coverage(
             col,
             &out_col,
             ColumnTransformKind::Hampel {
@@ -875,6 +1131,7 @@ impl TGADataset {
             },
             true,
             quality,
+            Some(coverage),
         );
         self.log_operation(
             "hampel_filter_null_safe",
@@ -921,9 +1178,9 @@ impl TGADataset {
         self
     }
     */
-    /// Apply a Savitzky-Golay filter using RustedSciThe's nearest-value edge padding.
-    /// The result keeps the input length and has no nulls; null and non-finite input
-    /// values are rejected before calling the backend.
+    /// Apply Savitzky-Golay independently to contiguous finite runs.
+    /// Nearest-value padding applies at each run's edges; nulls and runs shorter
+    /// than the window remain null, and no filtering crosses a gap.
     pub fn sg_filter_column_as(
         mut self,
         col: &str,
@@ -948,53 +1205,50 @@ impl TGADataset {
             .with_context("sg_filter_column", None, Some(col)));
         }
         validate_filter_output(&self, col, &out_col)?;
+        if deriv > 0 && out_col == col {
+            return Err(TGADomainError::InvalidFilterParameters {
+                filter: "Savitzky-Golay derivative".into(),
+                details: "derivatives must use a separate output column; overwriting the source would corrupt its signal role and unit".into(),
+            }
+            .with_context("sg_filter_column", None, Some(col)));
+        }
         let mut df = self.frame.clone().collect()?;
 
-        let values = extract_f64_column(&df, col)
-            .map_err(|error| error.with_context("sg_filter_column", None, Some(col)))?;
-        let invalid_indices: Vec<usize> = values
-            .iter()
-            .enumerate()
-            .filter_map(|(index, value)| (!value.is_finite()).then_some(index))
-            .collect();
-        if !invalid_indices.is_empty() {
-            return Err(TGADomainError::InvalidColumnValues {
-                column: col.into(),
-                details: "Savitzky-Golay requires finite values".into(),
-                indices: invalid_indices,
-            }
-            .with_context("sg_filter_column", None, Some(col)));
-        }
-        if window > values.len() {
+        let raw_values = extract_optional_f64_column(&df, col)?;
+        let valid_x = vec![Some(0.0); raw_values.len()];
+        let runs = aligned_finite_runs(&valid_x, &raw_values, "<row index>", col)?;
+        if !runs.iter().any(|run| run.len() >= window) {
             return Err(TGADomainError::InvalidFilterParameters {
                 filter: "Savitzky-Golay".into(),
-                details: format!("window {window} exceeds column length {}", values.len()),
+                details: format!(
+                    "no contiguous finite segment contains the requested window of {window} points"
+                ),
             }
             .with_context("sg_filter_column", None, Some(col)));
         }
-        let raw_values = values.clone();
-
-        // The backend exposes a panic-based legacy API. Contain that failure at
-        // this boundary and return it through the normal GUI-visible error path.
-        let filtered = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
-            SG_filter_dyn(values.iter(), window, poly_order, Some(deriv), Some(delta))
-        }))
-        .map_err(|payload| {
-            contextual_backend_error(
-                "sg_filter_column",
-                col,
-                format!(
-                    "Savitzky-Golay failed (window={window}, poly_order={poly_order}, deriv={deriv}, delta={delta}): {}",
-                    panic_payload_message(payload.as_ref())
-                ),
-            )
-        })?;
-        validate_backend_output("sg_filter_column", col, &filtered, raw_values.len())?;
-        let values = Column::new(out_col.clone().into(), filtered);
+        let mut filtered = vec![None; raw_values.len()];
+        for run in runs.into_iter().filter(|run| run.len() >= window) {
+            let segment = raw_values[run.clone()]
+                .iter()
+                .filter_map(|value| *value)
+                .collect::<Vec<_>>();
+            // The backend exposes a panic-based legacy API; contain it at this boundary.
+            let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                SG_filter_dyn(segment.iter(), window, poly_order, Some(deriv), Some(delta))
+            })).map_err(|payload| contextual_backend_error(
+                "sg_filter_column", col,
+                format!("Savitzky-Golay failed (window={window}, poly_order={poly_order}, deriv={deriv}, delta={delta}): {}", panic_payload_message(payload.as_ref())),
+            ))?;
+            validate_backend_output("sg_filter_column", col, &result, segment.len())?;
+            for (offset, value) in result.into_iter().enumerate() {
+                filtered[run.start + offset] = Some(value);
+            }
+        }
+        let values = Column::new(out_col.clone().into(), filtered.clone());
         let new_df = df
             .with_column(values)
             .map_err(TGADomainError::PolarsError)?;
-        let filtered_values = extract_f64_column(&new_df, &out_col)?;
+        let filtered_values = extract_optional_f64_column(&new_df, &out_col)?;
 
         self.push_undo_snapshot();
         info!(
@@ -1004,11 +1258,19 @@ impl TGADataset {
         let list_of_cols = &new_df.get_column_names();
         info!("now list of columns is {:?}", list_of_cols);
         self.frame = new_df.clone().lazy();
-        self.schema
-            .update_schema_for_numeric_transform(col, &out_col);
-        let quality = maybe_filter_quality(&raw_values, &filtered_values, col, &out_col);
-        log_filter_quality("savitzky_golay", col, &out_col, quality.as_ref());
-        self.record_column_transform(
+        let coverage = filter_coverage(&raw_values, &filtered_values, 0);
+        let quality = if deriv == 0 {
+            self.schema
+                .update_schema_for_numeric_transform(col, &out_col);
+            let quality = maybe_filter_quality(&raw_values, &filtered_values, col, &out_col);
+            log_filter_quality("savitzky_golay", col, &out_col, quality.as_ref());
+            quality
+        } else {
+            self.schema.add_derivative_column(col, &out_col, deriv);
+            info!("Savitzky-Golay derivative output '{out_col}' is not scored as a smoother");
+            None
+        };
+        self.record_column_transform_with_coverage(
             col,
             &out_col,
             ColumnTransformKind::SavitzkyGolay {
@@ -1020,6 +1282,7 @@ impl TGADataset {
             },
             true,
             quality,
+            Some(coverage),
         );
         self.log_operation(
             "sg_filter_column",
@@ -1050,21 +1313,8 @@ impl TGADataset {
         Ok(S)
     }
     //===============================================================================
-    fn lowess_reference_x(&self, df: &DataFrame) -> Result<Vec<f64>, TGADomainError> {
-        if let Some(time_col) = self.schema.time.as_deref() {
-            if df
-                .get_column_names()
-                .iter()
-                .any(|name| name.as_str() == time_col)
-            {
-                return extract_f64_column(df, time_col);
-            }
-        }
-        Ok((0..df.height()).map(|i| i as f64).collect())
-    }
-
     /// Apply LOWESS against bound time (or row indices when time is unbound).
-    /// It preserves frame height and rejects null/non-finite inputs.
+    /// It preserves row alignment and smooths each contiguous finite segment.
     pub fn lowess_filter_column(self, col: &str, frac: f64) -> Result<Self, TGADomainError> {
         self.lowess_filter_column_as(col, frac, Some(col))
     }
@@ -1077,39 +1327,73 @@ impl TGADataset {
     ) -> Result<Self, TGADomainError> {
         let out_col = default_output_name("lowess_", col, out_col);
         let mut df = self.frame.clone().collect()?;
-        let x = self.lowess_reference_x(&df)?;
-        let y = extract_f64_column(&df, col)?;
-        let raw_values = y.clone();
+        let raw_values = extract_optional_f64_column(&df, col)?;
+        let (x_name, x_values) = if let Some(time_col) = self.schema.time.as_deref() {
+            (
+                time_col.to_string(),
+                extract_optional_f64_column(&df, time_col)?,
+            )
+        } else {
+            (
+                "<row index>".to_string(),
+                (0..df.height()).map(|i| Some(i as f64)).collect(),
+            )
+        };
+        let runs = aligned_finite_runs(&x_values, &raw_values, &x_name, col)?;
         let cfg = LowessConfig {
             fraction: frac,
             ..LowessConfig::default()
         };
-        let x_column = self.schema.time.as_deref().unwrap_or("<row index>");
-        validate_lowess_inputs("lowess_filter_column", col, x_column, &x, &y, &cfg)?;
         validate_filter_output(&self, col, &out_col)?;
-
-        let filtered = lowess_smooth_values(&x, &y, &cfg).map_err(|e| {
-            contextual_backend_error(
-                "lowess_filter_column",
-                col,
-                format!("LOWESS fit failed (config={cfg:?}): {e:?}"),
-            )
-        })?;
-        validate_backend_output("lowess_filter_column", col, &filtered, y.len())?;
+        if !runs.iter().any(|run| run.len() >= 2) {
+            return Err(TGADomainError::InvalidFilterParameters {
+                filter: "LOWESS".into(),
+                details: format!(
+                    "no contiguous X/Y segment has at least two points (X='{x_name}', Y='{col}')"
+                ),
+            });
+        }
+        let mut filtered = vec![None; raw_values.len()];
+        for run in runs.into_iter().filter(|run| run.len() >= 2) {
+            let x = x_values[run.clone()]
+                .iter()
+                .filter_map(|v| *v)
+                .collect::<Vec<_>>();
+            let y = raw_values[run.clone()]
+                .iter()
+                .filter_map(|v| *v)
+                .collect::<Vec<_>>();
+            validate_lowess_inputs("lowess_filter_column", col, &x_name, &x, &y, &cfg)?;
+            let output = lowess_smooth_values(&x, &y, &cfg).map_err(|e| {
+                contextual_backend_error(
+                    "lowess_filter_column",
+                    col,
+                    format!(
+                        "LOWESS failed on rows {}..{} (config={cfg:?}): {e:?}",
+                        run.start, run.end
+                    ),
+                )
+            })?;
+            validate_backend_output("lowess_filter_column", col, &output, y.len())?;
+            for (offset, value) in output.into_iter().enumerate() {
+                filtered[run.start + offset] = Some(value);
+            }
+        }
         self.push_undo_snapshot();
-        df.with_column(Column::new(out_col.clone().into(), filtered))?;
-        let filtered_values = extract_f64_column(&df, &out_col)?;
+        df.with_column(Column::new(out_col.clone().into(), filtered.clone()))?;
         self.schema
             .update_schema_for_numeric_transform(col, &out_col);
-        let quality = maybe_filter_quality(&raw_values, &filtered_values, col, &out_col);
+        let quality = maybe_filter_quality(&raw_values, &filtered, col, &out_col);
+        let coverage = filter_coverage(&raw_values, &filtered, 0);
         log_filter_quality("lowess", col, &out_col, quality.as_ref());
         self.frame = df.lazy();
-        self.record_column_transform(
+        self.record_column_transform_with_coverage(
             col,
             &out_col,
             ColumnTransformKind::Lowess { frac },
             true,
             quality,
+            Some(coverage),
         );
         self.log_operation(
             "lowess_filter",
@@ -1153,8 +1437,8 @@ impl TGADataset {
         self.lowess_smooth_columns_as(time_col, columns, &out_cols, config)
     }
 
-    /// Smooth multiple columns against an explicit X column in one operation.
-    /// Frame height is preserved; null and non-finite inputs are rejected.
+    /// Smooth multiple columns against X using one shared null mask.
+    /// Frame height and row positions are preserved; nulls split independent runs.
     pub fn lowess_smooth_columns_as(
         mut self,
         time_col: &str,
@@ -1169,32 +1453,81 @@ impl TGADataset {
             ));
         }
         let out_names = resolved_output_names("lowess_", columns, out_columns)?;
-        let x = extract_f64_column(&df, time_col)?;
+        let x = extract_optional_f64_column(&df, time_col)?;
         validate_output_mapping(&self, columns, &out_names)?;
-        let mut results = Vec::with_capacity(columns.len());
-        for (&col, out_name) in columns.iter().zip(out_names.iter()) {
-            let y = extract_f64_column(&df, col)?;
-            validate_lowess_inputs("lowess_smooth_columns", col, time_col, &x, &y, &config)?;
-            let smoothed = lowess_smooth_values(&x, &y, &config).map_err(|e| {
-                contextual_backend_error(
-                    "lowess_smooth_columns",
-                    col,
-                    format!("LOWESS fit failed (config={config:?}): {e:?}"),
-                )
-            })?;
-            validate_backend_output("lowess_smooth_columns", col, &smoothed, y.len())?;
-            results.push((col, out_name, y, smoothed));
+        let inputs = columns
+            .iter()
+            .map(|column| extract_optional_f64_column(&df, column).map(|values| (*column, values)))
+            .collect::<Result<Vec<_>, _>>()?;
+        let mut aligned = Vec::with_capacity(inputs.len() + 1);
+        aligned.push((time_col, x.as_slice()));
+        aligned.extend(
+            inputs
+                .iter()
+                .map(|(column, values)| (*column, values.as_slice())),
+        );
+        let runs = common_finite_runs(&aligned)?;
+        if !runs.iter().any(|run| run.len() >= 2) {
+            return Err(TGADomainError::InvalidFilterParameters {
+                filter: "LOWESS".into(),
+                details: format!(
+                    "no contiguous segment has at least two aligned samples across X='{time_col}' and columns {columns:?}"
+                ),
+            }
+            .with_context("lowess_smooth_columns", None, Some(time_col)));
         }
 
+        let mut results = Vec::with_capacity(columns.len());
+        for ((col, raw_values), out_name) in inputs.iter().zip(out_names.iter()) {
+            let mut smoothed_values = vec![None; raw_values.len()];
+            for run in runs.iter().filter(|run| run.len() >= 2) {
+                let x_run = run.clone().filter_map(|index| x[index]).collect::<Vec<_>>();
+                let y_run = run
+                    .clone()
+                    .filter_map(|index| raw_values[index])
+                    .collect::<Vec<_>>();
+                validate_lowess_inputs(
+                    "lowess_smooth_columns",
+                    col,
+                    time_col,
+                    &x_run,
+                    &y_run,
+                    &config,
+                )?;
+                let output = lowess_smooth_values(&x_run, &y_run, &config).map_err(|error| {
+                    contextual_backend_error(
+                        "lowess_smooth_columns",
+                        col,
+                        format!(
+                            "LOWESS fit failed on rows {}..{} (config={config:?}): {error:?}",
+                            run.start, run.end
+                        ),
+                    )
+                })?;
+                validate_backend_output("lowess_smooth_columns", col, &output, y_run.len())?;
+                for (offset, value) in output.iter().copied().enumerate() {
+                    smoothed_values[run.start + offset] = Some(value);
+                }
+            }
+            results.push((col, out_name, smoothed_values));
+        }
+
+        for (_, out_name, values) in &results {
+            df = df
+                .with_column(Column::new((*out_name).clone().into(), values.clone()))?
+                .clone();
+        }
         self.push_undo_snapshot();
-        for (col, out_name, raw_values, smoothed) in results {
-            let quality = maybe_filter_quality(&raw_values, &smoothed, col, out_name);
+        for ((col, raw_values), (_, out_name, output)) in
+            inputs.iter().zip(results.iter())
+        {
+            let quality = maybe_filter_quality(raw_values, output, col, out_name);
+            let coverage = filter_coverage(raw_values, output, 0);
             log_filter_quality("lowess", col, out_name, quality.as_ref());
 
-            df.with_column(Column::new(out_name.clone().into(), smoothed))?;
             self.schema
                 .update_schema_for_numeric_transform(col, out_name);
-            self.record_column_transform(
+            self.record_column_transform_with_coverage(
                 col,
                 out_name,
                 ColumnTransformKind::Lowess {
@@ -1202,6 +1535,7 @@ impl TGADataset {
                 },
                 true,
                 quality,
+                Some(coverage),
             );
         }
 
@@ -1225,8 +1559,9 @@ impl TGADataset {
 
     /// Resample selected values on a new grid while preserving the frame's row count.
     ///
-    /// Existing columns remain in the frame. Resampled columns and the new grid are
-    /// padded with trailing nulls when `n_points` is smaller than the source height.
+    /// Existing columns remain in the frame. Nulls in X or any selected signal split
+    /// independent spline segments; unsupported grid points remain null in all outputs.
+    /// Outputs are padded with trailing nulls when `n_points` is smaller than the source height.
     /// With explicit output names, source columns remain unchanged; omitted names
     /// overwrite the selected columns. Output metadata inherits unit and nature,
     /// records a numeric-derived origin, and the active binding follows the output.
@@ -1271,49 +1606,121 @@ impl TGADataset {
         }
         let out_names = resolved_output_names("spline_", columns, out_columns)?;
 
-        // --- old time ---
-        let t_old = extract_f64_column(&df, time_col)?;
-        if t_old.iter().any(|value| !value.is_finite())
-            || t_old.windows(2).any(|pair| pair[1] <= pair[0])
-        {
+        let t_old = extract_optional_f64_column(&df, time_col)?;
+        let y_old = columns
+            .iter()
+            .map(|column| extract_optional_f64_column(&df, column).map(|values| (*column, values)))
+            .collect::<Result<Vec<_>, _>>()?;
+        let mut aligned_columns = Vec::with_capacity(y_old.len() + 1);
+        aligned_columns.push((time_col, t_old.as_slice()));
+        aligned_columns.extend(
+            y_old
+                .iter()
+                .map(|(column, values)| (*column, values.as_slice())),
+        );
+        let runs = common_finite_runs(&aligned_columns)?;
+        let usable_runs = runs.iter().filter(|run| run.len() >= 2).count();
+        if usable_runs == 0 {
+            return Err(TGADomainError::InvalidFilterParameters {
+                filter: "spline resampling".into(),
+                details: "at least one contiguous segment with two aligned X/Y samples is required"
+                    .into(),
+            }
+            .with_context("spline_resample", None, Some(time_col)));
+        }
+        let mut previous_end = None;
+        for run in &runs {
+            let values = run
+                .clone()
+                .filter_map(|index| t_old[index])
+                .collect::<Vec<_>>();
+            if values.windows(2).any(|pair| pair[1] <= pair[0])
+                || previous_end.is_some_and(|end| values[0] <= end)
+            {
+                return Err(TGADomainError::InvalidOperation(
+                    "Spline resampling requires strictly increasing time within and between valid segments".into(),
+                ));
+            }
+            previous_end = values.last().copied();
+        }
+        let valid_start = runs
+            .iter()
+            .find(|run| run.len() >= 2)
+            .and_then(|run| t_old[run.start])
+            .ok_or_else(|| TGADomainError::InvalidOperation("No usable spline segment".into()))?;
+        let valid_end = runs
+            .iter()
+            .rev()
+            .find(|run| run.len() >= 2)
+            .and_then(|run| t_old[run.end - 1])
+            .ok_or_else(|| TGADomainError::InvalidOperation("No usable spline segment".into()))?;
+        if valid_end <= valid_start {
             return Err(TGADomainError::InvalidOperation(
-                "Spline resampling requires finite, strictly increasing time values".into(),
+                "Spline resampling requires a non-empty time range".into(),
             ));
         }
+        let t_grid = uniform_grid_for_range(valid_start, valid_end, n_points)
+            .map_err(|error| error.with_context("spline_resample", None, Some(time_col)))?;
+        validate_backend_output("spline_resample", time_col, &t_grid, n_points)?;
         let mut all_inputs = columns.to_vec();
         all_inputs.push(time_col);
         let mut all_outputs = out_names.clone();
         all_outputs.push(new_time_col.to_string());
         validate_output_mapping(&self, &all_inputs, &all_outputs)?;
-        self.push_undo_snapshot();
+        let x_values = t_old
+            .iter()
+            .map(|value| value.unwrap_or(f64::NAN))
+            .collect::<Vec<_>>();
+        let mut computed = Vec::with_capacity(columns.len());
+        for ((col, y_values), out_name) in y_old.iter().zip(out_names.iter()) {
+            let y_values = y_values.iter().copied().collect::<Vec<_>>();
+            let y_grid = spline_values_on_grid(
+                &x_values,
+                &y_values
+                    .iter()
+                    .map(|value| value.unwrap_or(f64::NAN))
+                    .collect::<Vec<_>>(),
+                &runs,
+                &t_grid,
+                kind,
+                col,
+                "spline_resample",
+            )?;
+            computed.push((*col, out_name.clone(), y_grid));
+        }
 
-        // --- resample requested columns ---
-        for (&col, out_name) in columns.iter().zip(out_names.iter()) {
-            let y_old = extract_f64_column(&df, col)?;
-            if y_old.iter().any(|value| !value.is_finite()) {
-                return Err(TGADomainError::InvalidOperation(format!(
-                    "Spline resampling requires finite values in column '{}'",
-                    col
-                )));
-            }
-
-            let (_, y_new) = spline_resample(&t_old, &y_old, n_points, kind).map_err(|error| {
-                contextual_backend_error(
-                    "spline_resample",
-                    col,
-                    format!("spline evaluation failed (points={n_points}, kind={kind:?}): {error}"),
-                )
-            })?;
-            validate_backend_output("spline_resample", col, &y_new, n_points)?;
-            let y_series = Column::new(out_name.clone().into(), y_new);
-            let n_new = y_series.len();
-            let y_series = y_series.extend_constant(AnyValue::Null, n - n_new)?;
+        for (_, out_name, y_grid) in &computed {
+            let mut output = y_grid.clone();
+            output.resize(n, None);
+            let y_series = Column::new(out_name.clone().into(), output);
             df = df.with_column(y_series)?.clone();
+        }
+        let mut time_values = (0..n_points)
+            .map(|index| {
+                computed
+                    .iter()
+                    .any(|(_, _, values)| values[index].is_some())
+                    .then_some(t_grid[index])
+            })
+            .collect::<Vec<_>>();
+        let time_coverage = filter_coverage(&t_old, &time_values, 0);
+        time_values.resize(n, None);
+        let time_column = Column::new(new_time_col.into(), time_values);
+        df = df.with_column(time_column)?.clone();
+
+        self.push_undo_snapshot();
+        for (col, out_name, y_grid) in computed {
             self.schema
                 .update_schema_for_numeric_transform(col, &out_name);
-            self.record_column_transform(
+            let source_values = y_old
+                .iter()
+                .find(|(source, _)| *source == col)
+                .map(|(_, values)| values.as_slice())
+                .unwrap_or(&[]);
+            let coverage = filter_coverage(source_values, &y_grid, 0);
+            self.record_column_transform_with_coverage(
                 col,
-                out_name,
+                &out_name,
                 ColumnTransformKind::SplineResample {
                     time_col: time_col.to_string(),
                     new_time_col: new_time_col.to_string(),
@@ -1322,27 +1729,12 @@ impl TGADataset {
                 },
                 true,
                 None,
+                Some(coverage),
             );
         }
-        info!("updating ");
-        // --- new grid ---
-        let t_new = uniform_grid_from(&t_old, n_points, kind).map_err(|error| {
-            contextual_backend_error(
-                "spline_resample",
-                time_col,
-                format!("grid generation failed (points={n_points}, kind={kind:?}): {error}"),
-            )
-        })?;
-        validate_backend_output("spline_resample", time_col, &t_new, n_points)?;
-
-        // --- add new time column ---
-        let time_column = Column::new(new_time_col.into(), t_new);
-        let n_new = time_column.len();
-        let time_column = time_column.extend_constant(AnyValue::Null, n - n_new)?;
-        df = df.clone().with_column(time_column)?.clone();
         self.schema
             .update_schema_for_numeric_transform(time_col, new_time_col);
-        self.record_column_transform(
+        self.record_column_transform_with_coverage(
             time_col,
             new_time_col,
             ColumnTransformKind::SplineResample {
@@ -1353,6 +1745,7 @@ impl TGADataset {
             },
             true,
             None,
+            Some(time_coverage),
         );
         let list_of_cols = &df.get_column_names();
         info!("now list of columns is {:?}", list_of_cols);
@@ -1362,8 +1755,8 @@ impl TGADataset {
             AffectedColumns::All,
             None,
             format!(
-                "Spline resampling of {:?} and time '{}' -> '{}' (points={}, kind={:?})",
-                columns, time_col, new_time_col, n_points, kind
+                "Spline resampling of {:?} on {} contiguous valid segment(s), time '{}' -> '{}' (points={}, kind={:?}); gaps remain null",
+                columns, usable_runs, time_col, new_time_col, n_points, kind
             ),
             true,
         );
@@ -1438,6 +1831,9 @@ impl TGADataset {
         )
     }
 
+    /// Fit each selected signal on contiguous complete-case runs only.
+    /// The shared output time and signal columns retain nulls at unsupported
+    /// grid points, so a later filter can continue without bridging gaps.
     pub fn lsq_spline_resample_columns_as(
         mut self,
         time_col: &str,
@@ -1465,6 +1861,20 @@ impl TGADataset {
             .with_context("lsq_spline_resample", None, Some(time_col)));
         }
 
+        let time_unit = self
+            .schema
+            .columns
+            .get(time_col)
+            .map(|metadata| metadata.unit)
+            .ok_or_else(|| TGADomainError::ColumnNotFound(time_col.to_string()))?;
+        if !matches!(time_unit, Unit::Second | Unit::Minute | Unit::Hour) {
+            return Err(TGADomainError::InvalidUnitForBinding {
+                field: "time",
+                unit: time_unit,
+            }
+            .with_context("lsq_spline_resample", None, Some(time_col)));
+        }
+
         let mut df = self.frame.clone().collect()?;
         let n = df.height();
         if n_points > n {
@@ -1482,45 +1892,96 @@ impl TGADataset {
                 "LSQ spline resampling requires at least one non-time data column".into(),
             ));
         }
-        let out_names = resolved_output_names("lsq_spline_", columns, out_columns)?;
-        let t_old = extract_f64_column(&df, time_col)?;
-        if t_old.len() < 2 {
-            return Err(TGADomainError::InvalidOperation(
-                "LSQ spline resampling requires at least 2 points".into(),
-            ));
-        }
-        if t_old.iter().any(|value| !value.is_finite()) {
-            return Err(TGADomainError::InvalidOperation(
-                "LSQ spline resampling requires finite time values".into(),
-            ));
-        }
-        if degree >= t_old.len() {
-            return Err(TGADomainError::InvalidOperation(format!(
-                "LSQ spline degree {} must be smaller than the {} input points",
-                degree,
-                t_old.len()
-            )));
-        }
-        for i in 1..t_old.len() {
-            if t_old[i] <= t_old[i - 1] {
+        let mut selected_schema_natures = Vec::new();
+        for &column in columns {
+            let nature = self
+                .schema
+                .columns
+                .get(column)
+                .map(|metadata| metadata.nature)
+                .unwrap_or(ColumnNature::Unknown);
+            if nature == ColumnNature::Time {
                 return Err(TGADomainError::InvalidOperation(format!(
-                    "Time column must be strictly monotonic for LSQ spline resampling:
-                     t[{}] {} is smaller than t[{}] = {} ",
-                    i,
-                    t_old[i],
-                    i - 1,
-                    t_old[i - 1]
+                    "Time column '{column}' is the resampling grid, not a signal column"
                 )));
             }
+            if TGASchema::has_binding_for_nature(nature) {
+                if selected_schema_natures.contains(&nature) {
+                    return Err(TGADomainError::InvalidOperation(format!(
+                        "Select at most one LSQ input column for schema role {nature:?}"
+                    )));
+                }
+                selected_schema_natures.push(nature);
+            }
         }
-
-        let t_new = uniform_grid_from(&t_old, n_points, SplineKind::Linear).map_err(|error| {
-            contextual_backend_error(
-                "lsq_spline_resample",
-                time_col,
-                format!("grid generation failed (points={n_points}, kind=Linear): {error}"),
-            )
-        })?;
+        let out_names = resolved_output_names("lsq_spline_", columns, out_columns)?;
+        let t_old = extract_optional_f64_column(&df, time_col)?;
+        let y_old = columns
+            .iter()
+            .map(|column| extract_optional_f64_column(&df, column).map(|values| (*column, values)))
+            .collect::<Result<Vec<_>, _>>()?;
+        let mut aligned_columns = Vec::with_capacity(y_old.len() + 1);
+        aligned_columns.push((time_col, t_old.as_slice()));
+        aligned_columns.extend(
+            y_old
+                .iter()
+                .map(|(column, values)| (*column, values.as_slice())),
+        );
+        let runs = common_finite_runs(&aligned_columns)?;
+        let usable_runs = runs
+            .iter()
+            .filter(|run| run.len() > degree && n_internal_knots <= run.len() - degree - 1)
+            .count();
+        if usable_runs == 0 {
+            return Err(TGADomainError::InvalidFilterParameters {
+                filter: "LSQ spline resampling".into(),
+                details: format!(
+                    "no contiguous segment can support degree {degree} and {n_internal_knots} internal knots"
+                ),
+            }
+            .with_context("lsq_spline_resample", None, Some(time_col)));
+        }
+        let mut previous_end = None;
+        for run in &runs {
+            let values = run
+                .clone()
+                .filter_map(|index| t_old[index])
+                .collect::<Vec<_>>();
+            if values.windows(2).any(|pair| pair[1] <= pair[0])
+                || previous_end.is_some_and(|end| values[0] <= end)
+            {
+                return Err(TGADomainError::InvalidColumnValues {
+                    column: time_col.into(),
+                    details: "time must increase within and between valid segments".into(),
+                    indices: run.clone().collect(),
+                });
+            }
+            previous_end = values.last().copied();
+        }
+        let valid_start = runs
+            .iter()
+            .find(|run| run.len() > degree && n_internal_knots <= run.len() - degree - 1)
+            .and_then(|run| t_old[run.start])
+            .ok_or_else(|| TGADomainError::InvalidOperation("No usable LSQ segment".into()))?;
+        let valid_end = runs
+            .iter()
+            .rev()
+            .find(|run| run.len() > degree && n_internal_knots <= run.len() - degree - 1)
+            .and_then(|run| t_old[run.end - 1])
+            .ok_or_else(|| TGADomainError::InvalidOperation("No usable LSQ segment".into()))?;
+        if valid_end <= valid_start {
+            return Err(TGADomainError::InvalidOperation(
+                "LSQ spline resampling requires a non-empty time range".into(),
+            ));
+        }
+        let t_new = uniform_grid_from(&[valid_start, valid_end], n_points, SplineKind::Linear)
+            .map_err(|error| {
+                contextual_backend_error(
+                    "lsq_spline_resample",
+                    time_col,
+                    format!("grid generation failed (points={n_points}, kind=Linear): {error}"),
+                )
+            })?;
         validate_backend_output("lsq_spline_resample", time_col, &t_new, n_points)?;
         if t_new.windows(2).any(|pair| pair[1] <= pair[0]) {
             warn!(
@@ -1538,24 +1999,12 @@ impl TGADataset {
         let mut all_outputs = out_names.clone();
         all_outputs.push(new_time_col.to_string());
         validate_output_mapping(&self, &all_inputs, &all_outputs)?;
-        let max_internal_knots = t_old.len() - degree - 1;
-        if n_internal_knots > max_internal_knots {
-            return Err(TGADomainError::InvalidFilterParameters {
-                filter: "LSQ spline resampling".into(),
-                details: format!(
-                    "requested {} internal knots, but at most {} are valid for {} points and degree {}",
-                    n_internal_knots, max_internal_knots, t_old.len(), degree
-                ),
-            }
-            .with_context("lsq_spline_resample", None, Some(time_col)));
-        }
-        self.push_undo_snapshot();
         let solver_label = match solver {
             SolverKind::DenseQR => "DenseQR".to_string(),
             SolverKind::Banded => "Banded".to_string(),
         };
         info!(
-            "Starting LSQ spline resampling '{}' -> '{}' for columns {:?} | input_rows={} target_points={} degree={} internal_knots={} solver={} | generated monotonic grid points={} spanning [{:.6}, {:.6}]",
+            "Starting LSQ spline resampling '{}' -> '{}' for columns {:?} | input_rows={} target_points={} degree={} internal_knots={} solver={} | usable_segments={} generated monotonic grid points={} spanning [{:.6}, {:.6}]",
             time_col,
             new_time_col,
             columns,
@@ -1564,57 +2013,108 @@ impl TGADataset {
             degree,
             n_internal_knots,
             solver_label,
+            usable_runs,
             t_new.len(),
             t_new.first().copied().unwrap_or(f64::NAN),
             t_new.last().copied().unwrap_or(f64::NAN)
         );
-        let t_old_arr = Array1::from_vec(t_old.clone());
-        let t_new_arr = Array1::from_vec(t_new.clone());
-
-        let used_internal_knots = n_internal_knots;
-        let xmin = t_old[0];
-        let xmax = t_old[t_old.len() - 1];
-        let internal_knots = if used_internal_knots == 0 {
-            Array1::<f64>::zeros(0)
-        } else {
-            Array1::linspace(xmin, xmax, used_internal_knots + 2)
-                .slice(s![1..used_internal_knots + 1])
-                .to_owned()
-        };
-
-        for (&col, out_name) in columns.iter().zip(out_names.iter()) {
-            let y_old = extract_f64_column(&df, col)?;
-            if y_old.iter().any(|value| !value.is_finite()) {
-                return Err(TGADomainError::InvalidOperation(format!(
-                    "LSQ spline resampling requires finite values in column '{}'",
-                    col
-                )));
+        let mut computed = Vec::with_capacity(columns.len());
+        for ((col, values), out_name) in y_old.iter().zip(out_names.iter()) {
+            let source_nature = self
+                .schema
+                .columns
+                .get(*col)
+                .map(|metadata| metadata.nature)
+                .unwrap_or(ColumnNature::Unknown);
+            let mut y_new = vec![None; n_points];
+            for run in &runs {
+                let run_len = run.len();
+                if run_len <= degree || n_internal_knots > run_len - degree - 1 {
+                    continue;
+                }
+                let x_segment = (run.start..run.end)
+                    .filter_map(|index| t_old[index])
+                    .collect::<Vec<_>>();
+                let y_segment = (run.start..run.end)
+                    .filter_map(|index| values[index])
+                    .collect::<Vec<_>>();
+                let x_segment_array = Array1::from_vec(x_segment.clone());
+                let y_segment_array = Array1::from_vec(y_segment);
+                let internal_knots = if n_internal_knots == 0 {
+                    Array1::<f64>::zeros(0)
+                } else {
+                    Array1::linspace(
+                        x_segment[0],
+                        x_segment[x_segment.len() - 1],
+                        n_internal_knots + 2,
+                    )
+                    .slice(s![1..n_internal_knots + 1])
+                    .to_owned()
+                };
+                let spline = make_lsq_univariate_spline(
+                    &x_segment_array,
+                    &y_segment_array,
+                    &internal_knots,
+                    degree,
+                    solver,
+                )
+                .map_err(|error| {
+                    contextual_backend_error(
+                        "lsq_spline_resample",
+                        col,
+                        format!(
+                            "spline fit failed on rows {run:?} (degree={degree}, internal_knots={n_internal_knots}, solver={solver_label}): {error:?}"
+                        ),
+                    )
+                })?;
+                let begin = t_new.partition_point(|value| *value < x_segment[0]);
+                let end = t_new.partition_point(|value| *value <= x_segment[x_segment.len() - 1]);
+                if begin < end {
+                    let grid_segment = Array1::from_vec(t_new[begin..end].to_vec());
+                    let fitted = spline.evaluate_batch_array(&grid_segment).to_vec();
+                    validate_backend_output("lsq_spline_resample", col, &fitted, end - begin)?;
+                    for (offset, value) in fitted.into_iter().enumerate() {
+                        y_new[begin + offset] = Some(value);
+                    }
+                }
             }
-            let y_old_arr = Array1::from_vec(y_old);
+            computed.push((*col, out_name.clone(), source_nature, y_new));
+        }
 
-            let spline =
-                make_lsq_univariate_spline(&t_old_arr, &y_old_arr, &internal_knots, degree, solver)
-                    .map_err(|error| {
-                        contextual_backend_error(
-                            "lsq_spline_resample",
-                            col,
-                            format!(
-                                "spline fit failed (degree={degree}, internal_knots={n_internal_knots}, solver={solver_label}): {error:?}"
-                            ),
-                        )
-                    })?;
+        for (_, out_name, _, values) in &computed {
+            let mut values = values.clone();
+            values.resize(n, None);
+            df = df
+                .with_column(Column::new(out_name.clone().into(), values))?
+                .clone();
+        }
+        let mut time_values = (0..n_points)
+            .map(|index| {
+                computed
+                    .iter()
+                    .any(|(_, _, _, values)| values[index].is_some())
+                    .then_some(t_new[index])
+            })
+            .collect::<Vec<_>>();
+        let time_coverage = filter_coverage(&t_old, &time_values, 0);
+        time_values.resize(n, None);
+        df = df
+            .with_column(Column::new(new_time_col.into(), time_values))?
+            .clone();
 
-            let y_new = spline.evaluate_batch_array(&t_new_arr).to_vec();
-            validate_backend_output("lsq_spline_resample", col, &y_new, n_points)?;
-            let y_series = Column::new(out_name.clone().into(), y_new);
-            let n_new = y_series.len();
-            let y_series = y_series.extend_constant(AnyValue::Null, n - n_new)?;
-            df = df.with_column(y_series)?.clone();
+        self.push_undo_snapshot();
+        for (col, out_name, source_nature, output_values) in computed {
             self.schema
-                .update_schema_for_numeric_transform(col, out_name);
-            self.record_column_transform(
+                .update_schema_for_numeric_transform(col, &out_name);
+            self.schema.bind_active_nature(source_nature, &out_name);
+            let source_values = y_old
+                .iter()
+                .find(|(source, _)| *source == col)
+                .map(|(_, values)| values.as_slice())
+                .unwrap_or(&[]);
+            self.record_column_transform_with_coverage(
                 col,
-                out_name,
+                &out_name,
                 ColumnTransformKind::LsqSplineResample {
                     time_col: time_col.to_string(),
                     new_time_col: new_time_col.to_string(),
@@ -1625,19 +2125,20 @@ impl TGADataset {
                 },
                 true,
                 None,
+                Some(filter_coverage(source_values, &output_values, 0)),
             );
         }
 
-        let time_column = Column::new(new_time_col.into(), t_new);
-        let n_new = time_column.len();
-        let time_column = time_column.extend_constant(AnyValue::Null, n - n_new)?;
-        df = df.with_column(time_column)?.clone();
         warn!(
             "LSQ spline resampling does not compute a direct filter-quality report because the output grid differs from the input and the frame is padded to preserve alignment"
         );
         self.schema
             .update_schema_for_numeric_transform(time_col, new_time_col);
-        self.record_column_transform(
+        self.schema.time = Some(new_time_col.to_string());
+        if let Some(metadata) = self.schema.columns.get_mut(new_time_col) {
+            metadata.nature = ColumnNature::Time;
+        }
+        self.record_column_transform_with_coverage(
             time_col,
             new_time_col,
             ColumnTransformKind::LsqSplineResample {
@@ -1650,6 +2151,7 @@ impl TGADataset {
             },
             true,
             None,
+            Some(time_coverage),
         );
         self.frame = df.lazy();
         self.log_operation(

@@ -6,6 +6,7 @@ use crate::Kinetics::experimental_kinetics::column_provenance::{
 use crate::Kinetics::experimental_kinetics::exp_engine_api::GoldenPipelineConfig;
 use crate::Kinetics::experimental_kinetics::experiment_series_main::ExperimentThermalMode;
 use crate::Kinetics::experimental_kinetics::math::ndarray_statistics::FilterQualityReport;
+use crate::gui::experimental_kinetics_gui::help_view::contextual_help_link;
 use crate::gui::experimental_kinetics_gui::model::PlotModel;
 use eframe::egui;
 use log::info;
@@ -81,7 +82,10 @@ impl GoldenPipelineDialogState {
             .resizable(true)
             .default_size([500.0, 600.0])
             .show(ctx, |ui| {
-                ui.heading("Golden Pipeline Configuration");
+                ui.horizontal(|ui| {
+                    ui.heading("Golden Pipeline Configuration");
+                    contextual_help_link(ui, "Golden Pipeline");
+                });
                 if let Ok(id) = model.get_experiment_by_selected_curve() {
                     if let Ok(experiment) = model.series.get_experiment_by_id(&id) {
                         if experiment.meta.resolved_thermal_mode() == ExperimentThermalMode::Isothermal {
@@ -106,7 +110,8 @@ impl GoldenPipelineDialogState {
                     // Time cuts
                     ui.collapsing("Time cuts", |ui| {
                         ui.horizontal(|ui| {
-                            ui.label("Cut before time (optional):");
+                            ui.label("Cut before time (optional):")
+                                .on_hover_text("Rows before this bound are removed before time is converted to hours. Enter the current source time unit.");
                             if let Some(ref mut val) = self.config.time_cut_before {
                                 ui.add(egui::DragValue::new(val).speed(0.1));
                             } else {
@@ -120,7 +125,8 @@ impl GoldenPipelineDialogState {
                             }
                         });
                         ui.horizontal(|ui| {
-                            ui.label("Cut after time (optional):");
+                            ui.label("Cut after time (optional):")
+                                .on_hover_text("Rows after this bound are removed before time is converted to hours. Enter the current source time unit.");
                             if let Some(ref mut val) = self.config.time_cut_after {
                                 ui.add(egui::DragValue::new(val).speed(0.1));
                             } else {
@@ -138,7 +144,8 @@ impl GoldenPipelineDialogState {
                     // Savitzky–Golay smoothing
                     ui.collapsing("Savitzky–Golay Smoothing", |ui| {
                         ui.horizontal(|ui| {
-                            ui.label("Window size:");
+                            ui.label("Window size:")
+                                .on_hover_text("Number of samples in the Savitzky-Golay window; it is not a duration in seconds.");
                             ui.add(
                                 egui::DragValue::new(&mut self.config.sav_gol_config.window_size)
                                     .speed(1)
@@ -162,7 +169,8 @@ impl GoldenPipelineDialogState {
                             );
                         });
                         ui.horizontal(|ui| {
-                            ui.label("Delta (step):");
+                            ui.label("Delta (step):")
+                                .on_hover_text("Sample spacing supplied to the derivative calculation. For ordinary smoothing (derivative order 0), leave the default unless the filter setup requires another spacing.");
                             ui.add(
                                 egui::DragValue::new(&mut self.config.sav_gol_config.delta)
                                     .speed(0.01),
@@ -183,7 +191,8 @@ impl GoldenPipelineDialogState {
                     // Spline resampling
                     ui.collapsing("Spline Resampling", |ui| {
                         ui.horizontal(|ui| {
-                            ui.label("Number of points:");
+                            ui.label("Number of points:")
+                                .on_hover_text("Number of rows in the generated common spline grid. This may be different from the source row count.");
                             ui.add(
                                 egui::DragValue::new(&mut self.config.spline_config.n_points)
                                     .speed(1)
@@ -215,8 +224,10 @@ impl GoldenPipelineDialogState {
                         ui.checkbox(
                             &mut self.config.save_to_new_experiment,
                             "Save to new experiment",
-                        );
-                        ui.checkbox(&mut self.config.del_old_experiment, "Delete old experiment");
+                        )
+                        .on_hover_text("Creates proceeded_<source ID> from the processed output columns and keeps the source unless Delete old experiment is explicitly enabled.");
+                        ui.checkbox(&mut self.config.del_old_experiment, "Delete old experiment")
+                            .on_hover_text("Only applies when Save to new experiment is enabled. Deletes the source only after the new processed experiment is committed successfully.");
                     });
                 });
 
@@ -320,5 +331,22 @@ impl GoldenPipelineDialogState {
                 }
             }
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::GoldenPipelineDialogState;
+
+    #[test]
+    fn deleting_source_experiment_is_opt_in_by_default_and_on_open() {
+        let mut dialog = GoldenPipelineDialogState::default();
+        assert!(!dialog.config.del_old_experiment);
+
+        dialog.config.del_old_experiment = true;
+        dialog.open();
+
+        assert!(dialog.config.save_to_new_experiment);
+        assert!(!dialog.config.del_old_experiment);
     }
 }

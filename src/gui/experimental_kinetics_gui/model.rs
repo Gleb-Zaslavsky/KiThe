@@ -99,6 +99,8 @@ pub struct PlotCurve {
     pub color: [u8; 3],
     pub selected: bool,
     pub points: Vec<[f64; 2]>,
+    /// Starts of contiguous point runs; gaps must not be rendered or hit-tested as lines.
+    pub segment_starts: Vec<usize>,
     pub x_name: String,
     pub y_name: String,
     pub ranges: Ranges,
@@ -177,16 +179,52 @@ impl PlotCurve {
             (dx * dx + dy * dy).sqrt()
         };
 
-        if self.points.len() == 1 {
-            let dx = (point[0] - self.points[0][0]) / x_span;
-            let dy = (point[1] - self.points[0][1]) / y_span;
-            return Some((dx * dx + dy * dy).sqrt());
+        let point_distance = |candidate: [f64; 2]| {
+            let dx = (point[0] - candidate[0]) / x_span;
+            let dy = (point[1] - candidate[1]) / y_span;
+            (dx * dx + dy * dy).sqrt()
+        };
+        let mut best = self
+            .points
+            .iter()
+            .map(|candidate| point_distance(*candidate))
+            .min_by(|a, b| a.total_cmp(b));
+        for (index, pair) in self.points.windows(2).enumerate() {
+            if self.segment_starts.binary_search(&(index + 1)).is_ok() {
+                continue;
+            }
+            let distance = point_to_segment_normalized(pair[0], pair[1], point);
+            best = Some(best.map_or(distance, |current| current.min(distance)));
+        }
+        best
+    }
+
+    /// Return line-ready slices, keeping the compact X/Y storage row-aligned.
+    pub fn point_segments(&self) -> Vec<&[[f64; 2]]> {
+        if self.points.is_empty() {
+            return Vec::new();
         }
 
-        self.points
-            .windows(2)
-            .map(|w| point_to_segment_normalized(w[0], w[1], point))
-            .min_by(|a, b| a.total_cmp(b))
+        let mut starts = self
+            .segment_starts
+            .iter()
+            .copied()
+            .filter(|start| *start < self.points.len())
+            .collect::<Vec<_>>();
+        starts.sort_unstable();
+        starts.dedup();
+        if starts.first() != Some(&0) {
+            starts.insert(0, 0);
+        }
+        starts
+            .iter()
+            .enumerate()
+            .map(|(index, start)| {
+                let end = starts.get(index + 1).copied().unwrap_or(self.points.len());
+                &self.points[*start..end]
+            })
+            .filter(|segment| !segment.is_empty())
+            .collect()
     }
 
     pub fn set_shown(&mut self, shown: bool) {
@@ -229,6 +267,7 @@ impl Default for PlotCurve {
 
             selected: false,
             points: Vec::new(),
+            segment_starts: Vec::new(),
             x_name: String::new(),
             y_name: String::new(),
             ranges: Ranges::default(),

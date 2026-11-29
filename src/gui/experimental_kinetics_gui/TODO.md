@@ -1,5 +1,39 @@
 # GUI: тестирование workflow, UX и клавиатурное управление
 
+## Коэффициенты: сценарий пользователя
+
+Цель: пройти от Fit Model отдельных опытов до графика k(T) и расчёта Аррениуса,
+не переписывая числа вручную и не добавляя в серию фиктивных экспериментов.
+Порядок реализации и контракт хранения: [доменный план](../../Kinetics/experimental_kinetics/TODO.md#коэффициенты-хранение-и-обработка-в-серии).
+
+1. [x] В Fit Model рядом с коэффициентами и R² добавить **Save fit result to series**.
+   Показать, для какого опыта, X/Y и диапазона выполнен расчёт. Кнопка принимает снимок
+   именно этого расчёта, а не текущие поля формы. После неудачной попытки нельзя сохранить
+   устаревший результат как новый; повторный клик не дублирует запись. Сообщение об успехе
+   отличает добавление в серию от записи документа на диск.
+2. [x] Добавить **Kinetic Methods → Coefficients Handling**. Показать записи, источник,
+   условия опыта, модель, коэффициенты с единицами и качество. Выбор записей явный:
+   при двух fit одного опыта пользователь решает, который включить. До расчёта показать
+   таблицу фактически используемых точек, пересчёт единиц и причины исключения записей.
+   Отсутствующую температуру или несовместимый параметр не подменять нулём.
+3. [x] В этом же окне строить график выбранного коэффициента от температуры или скорости
+   нагрева. Для Аррениуса показать исходный k(T), линеаризацию, Ea, A и R² с подписью
+   о логарифмической шкале регрессии. Расчёт и принятие результата в серию разделить.
+   Для первой версии переиспользовать отрисовку внутри окна, не меняя видимость, выбор
+   рабочих кривых и цель Quick Actions в главном окне.
+4. [x] **Базовый egui_kittest-маршрут.** Четыре синтетических изотермических опыта с известными
+   Ea и A, один с временем в часах. Выполнить Fit и сохранить коэффициенты; для одного
+   опыта сохранить альтернативный fit. Выбрать четыре нужные записи, проверить точки
+   графика и единицы, восстановление Ea/A в заданных допусках. Принять результат,
+   сохранить документ, открыть заново: в серии по-прежнему четыре опыта, альтернативный
+   fit доступен, у результата Аррениуса ровно четыре выбранных родительских ID.
+5. [x] Отдельные UX-регрессии: повторное принятие; новый неудачный Fit после успешного;
+   отсутствие подходящих коэффициентов; недостаток различных T; неизменность рабочих
+   графиков. При отказе выводить причину в системную строку и не менять каталог.
+6. [x] Добавить принятие результатов в Combined,
+   Kissinger и Sublimation с указанием области расчёта. Обновить RU/EN Help: как выбрать
+   коэффициент, прочесть единицы и R², отличить сохранение результата в серию от Save файла.
+
 ## Повторное GUI-ревью: план исправлений без изменения численных алгоритмов
 
 Область: основной KiThe, `src/gui/experimental_kinetics_gui/` и только необходимые
@@ -56,13 +90,13 @@
   `oneframeplot` настроенным на массу, выбрать температурную кривую и применить сплайн.
   Результат должен происходить из T; активная температура не может стать сплайном m.
   Повторить с обратным выбором, несколькими опытами и пользовательским именем выхода.
-- [ ] Убрать неявный `trim_null_edges` всего опыта после GUI Rolling mean.
+- [x] Убрать неявный `trim_null_edges` всего опыта после GUI Rolling mean.
   Новая колонка не должна удалять строки исходных t/T/m или других веток обработки.
   Для графика использовать штатное совместное выделение валидных X/Y; физическое
   удаление измерений оставить отдельным явным действием пользователя.
-- [ ] Не допускать арифметического переполнения при вычислении границ обрезки
-  `height - left - right`: полностью null-колонка и перекрывающиеся края должны
-  обрабатываться явно. Это защита программного контракта, не изменение фильтра.
+- [x] Не допускать underflow при вычислении границ обрезки `height - left - right`:
+  полностью null-колонка и непересекающиеся валидные диапазоны теперь дают ошибку до
+  History/undo/frame mutation. Golden Pipeline обрезает только свои resampled-колонки.
 - [ ] Регрессии Rolling mean: добавить новую колонку при наличии производной с краевыми
   null, resampled-колонки с длинным хвостом null и полностью null вспомогательной
   колонки. Проверять точную сохранность числа и значений исходных строк, соседних
@@ -129,9 +163,9 @@
 - [ ] В `Mathematics::finalize_success` не удалять все кривые опыта при отказе повторного
   построения одной кривой. Сохранять корректные соседние графики и UI-состояние;
   для действительно устаревших кривых использовать точечное обновление/инвалидацию.
-- [ ] Проверить общий post-commit контракт Math: если frame уже изменён, ошибка
-  визуализации не означает отмену фильтра; главное сообщение должно явно сообщать,
-  что данные сохранены и какая именно кривая не построена.
+- [x] Проверить post-commit контракт Math для фильтров и resampling: если frame уже
+  изменён, ошибка построения LOWESS/Spline/LSQ-графика теперь явно сообщает, что данные
+  сохранены и какая кривая не показана. Добавлен GUI regression на Spline.
 - [ ] Исправить Close в фильтрах, Settings и Create Synthetic Data: изменение флага
   кнопкой не должно перезаписываться прежним локальным `open` после `.show(...)`.
   Проверить также остальные окна с таким шаблоном. Кнопка Close, крестик и Escape
@@ -383,14 +417,14 @@ egui-приложение через `egui_kittest` и проверять как
 - [x] Проверить полный набор действий Column Manager и пояснить цель checkbox отдельно от клика
   по названию колонки.
 
-- [ ] Использовать Column Manager как инспектор данных и веток обработки, а не как spreadsheet:
+- [x] Использовать Column Manager как инспектор данных и веток обработки, а не как spreadsheet:
   не добавлять редактирование произвольных ячеек, формулы, pivot tables или каскадное изменение
   исходных данных.
 - [x] Перестроить предпросмотр так, чтобы значения разных колонок одного опыта относились
   к одной строке исходного DataFrame. Выбирать общие индексы строк, показывать исходный индекс и
   null показывать явно, а не пропускать независимо для каждой колонки. Для выбора строки теперь
   используется один frame collect; тест проверяет разные позиции null и сохранение alignment.
-- [ ] Не смешивать строки разных экспериментов в одной таблице по умолчанию. Сначала выбирать один
+- [x] Не смешивать строки разных экспериментов в одной таблице по умолчанию. Сначала выбирать один
   эксперимент; сравнение нескольких экспериментов сделать отдельным явным режимом с указанием,
   что временные сетки могут различаться.
 - [x] В режиме сравнения дать выбрать несколько опытов и полный набор колонок каждого опыта,
@@ -401,37 +435,45 @@ egui-приложение через `egui_kittest` и проверять как
   данных достаточно; показывать для каждого опыта свои исходные индексы и значения всех выбранных
   колонок. Не утверждать, что строки разных опытов соответствуют одному времени. Интерполяция на
   общую сетку, если понадобится, должна быть отдельной явно выбранной операцией.
-- [ ] Развести просмотр колонки и выбор цели операции: Details и группа checkbox должны явно
-  показывать, какая колонка будет переименована/удалена. Проверить групповые действия для нескольких
-  экспериментов и обеспечить детерминированный порядок либо единый предварительно проверенный batch.
+- [x] Развести просмотр колонки и выбор цели операции: Details выбирает колонку для инспекции,
+  checkbox — только для удаления; подтверждение показывает точные цели. Мутации ограничены одним
+  явно выбранным опытом, comparison mode read-only.
 - [x] Удаление эксперимента требует выбора колонок ровно из одного опыта; неоднозначный выбор
   отклоняется вместо выбора первого ID из HashMap. Атомарность групповых удалений и undo остаются.
 - [x] Показывать числа с адаптивным форматом, чтобы малые производные не отображались как `0.0000`.
-- [ ] Добавить копирование полных значений с заголовками и единицами, а не форматированного preview.
-- [ ] Различать успешные сообщения, предупреждения и ошибки визуально и по доступности; не красить
+- [x] Добавить копирование всех исходных значений выбранной числовой колонки в TSV с исходными
+  индексами, явными `null`, заголовком и единицей; выполнять материализацию только по запросу.
+- [x] Проверить формат TSV на null и единицах в доменном тесте; egui_kittest проверяет команду
+  копирования, обратную связь и отсутствие мутации данных.
+- [x] Различать успешные сообщения, предупреждения и ошибки визуально и по доступности; не красить
   все сообщения как ошибки.
-- [ ] В инспекторе отдельно показывать классификацию ColumnNature, активную привязку схемы,
+- [x] В инспекторе отдельно показывать классификацию ColumnNature, активную привязку схемы,
   выбранный GUI-источник расчёта и наличие колонки на графике. Выбор для просмотра не должен менять
   binding или источник вычислений.
-- [ ] Организовать детали выбранной колонки в компактные разделы Overview / Processing / Quality /
+- [x] Организовать детали выбранной колонки в компактные разделы Overview / Processing / Quality /
   History; сделать samples прокручиваемой и регулируемой областью, чтобы Quality/History оставались
   доступны в небольшом окне.
-- [ ] Добавить диагностику качества данных: число строк, null/NaN/inf, диапазон, а для времени также
-  дубликаты и нарушения порядка. Тяжёлые проверки запускать по запросу и кэшировать до изменения данных.
-- [ ] Добавить сравнение нескольких обработанных колонок: общий интервал, явная QualityReference,
+- [x] Добавить диагностику качества выбранной числовой колонки по запросу: число строк, null/NaN/inf
+  и конечный диапазон; для связанной колонки времени также считать дубликаты и убывающие пары,
+  показывая ограниченное число примеров. Однопроходный отчёт кэшировать по History/schema и
+  инвалидировать после мутации; покрыть domain и egui_kittest.
+- [x] Добавить сравнение нескольких обработанных колонок: общий интервал, явная QualityReference,
   метрики изменения сигнала отдельно от точности относительно эталона; не ранжировать фильтры
   автоматически.
-- [ ] Добавить команды показа выбранной колонки на графике и показа выбранного интервала, используя
+- [x] Добавить команды показа выбранной колонки на графике и показа выбранного интервала, используя
   существующий plot workflow и явно показывая выбранные X/Y.
-- [ ] Для реконструированных данных показывать preview общей X-сетки, диапазона, числа точек,
+- [x] Для реконструированных данных показывать preview общей X-сетки, диапазона, числа точек,
   моделей, параметров и R². Отмена evaluation не должна удалять сохранённые fit-модели.
-- [ ] Перед удалением предупреждать о роли колонки в schema, графиках и активных источниках;
-  не удалять потомков provenance каскадно.
-- [ ] Рассмотреть поиск, скрытие/закрепление колонок, копирование с заголовками и единицами и экспорт
-  выбранных колонок. Явно различать экспорт полного набора и видимого sample.
-- [ ] Не выполнять тяжёлую материализацию/диагностику каждый кадр egui; получать согласованный sample
+- [x] До подтверждения удаления показывать привязки схемы, затронутые оси графиков и активные
+  источники; перечислять provenance-потомков и явно сохранять их без каскадного удаления.
+- [x] egui_kittest проверяет предупреждения, отмену и подтверждение удаления; domain/UI проверка
+  подтверждает, что binding и график очищены, а производная колонка остаётся.
+- [ ] Добавить скрытие/закрепление колонок и решить, нужен ли в Column Manager отдельный экспорт
+  выбранных колонок. Поиск и копирование полной колонки с заголовком/единицей уже реализованы;
+  экспорт полного набора и видимого sample должен оставаться явно различимым.
+- [x] Не выполнять тяжёлую материализацию/диагностику каждый кадр egui; получать согласованный sample
   одним запросом на эксперимент и обновлять только после изменений данных.
-- [ ] Добавить egui_kittest-регрессии на соответствие sample исходным строкам при разных null,
+- [x] Добавить egui_kittest-регрессии на соответствие sample исходным строкам при разных null,
   формат малых значений, выбор цели операции, неоднозначное удаление эксперимента и доступность
   Quality/History при ограниченной высоте окна.
 - [x] Назначить `F1` открытие Column Manager без модификаторов; проверено, что обработчик уважает
@@ -442,6 +484,22 @@ egui-приложение через `egui_kittest` и проверять как
   или фокусе ввода. Клавиши видны в tooltip-ах меню и Column Manager.
 - [ ] Проверить поведение `F1` при повторном нажатии и после появления в приложении модальных окон;
   сейчас модальных окон в этом workflow нет, а повторное нажатие идемпотентно открывает то же окно.
+
+### Сравнение обработанных колонок
+
+- [x] Добавить вкладку сравнения для одного выбранного опыта: выбрать одну reference-колонку и
+  несколько кандидатных колонок. Не смешивать значения разных опытов и не интерполировать сетки.
+- [x] Рассчитывать метрики на единой complete-case маске строк, где reference и все выбранные
+  кандидаты не null; явно показывать число использованных точек. NaN/inf и недостаток данных дают
+  видимый отказ вместо молчаливого исключения.
+- [x] Разделить показатели сходства с reference (RMSE, нормированный RMSE, корреляция) и изменения
+  гладкости (отношения roughness по первым/вторым разностям). Уточнить текстом: reference — выбранное
+  сравнение, а не обязательно истинный сигнал; не строить автоматический рейтинг фильтров.
+- [x] Считать сравнение только по команде пользователя, кэшировать по опыту, History/schema,
+  reference и набору кандидатов; очищать/инвалидировать отчёт при изменении этих входов.
+- [x] Регрессии проверяют общую маску при null, несовместимые единицы, NaN/inf и недостаток точек;
+  egui_kittest проверяет явный reference, обе группы метрик, выбор кандидатов, инвалидирование отчёта
+  после изменения схемы и отсутствие мутаций до отдельного действия пользователя.
 # Production-Readiness Story-Test Gates
 
 These are end-to-end user-story gates, not isolated widget tests. Drive the real
@@ -720,3 +778,332 @@ state. Undo snapshots and transient plot/view state are intentionally excluded.
   fit results, pending reconstruction batches, and selection state on replacement.
 - [x] Add GUI regressions for the five cases, including direct Open and Discard
   transitions with a pending reconstruction batch.
+
+## Column Manager: Table Layout and Readability
+
+- [x] Start the manager at a screen-relative, large size while keeping it
+  constrained to the available viewport; retain normal user resizing.
+- [x] Give the sample table most of the vertical space by default, remove the
+  arbitrary fixed-height ceiling, and keep the details inspector independently
+  scrollable below it.
+- [x] Label the table as a sampled preview (currently up to 50 source rows) so
+  users do not mistake it for the complete experiment data.
+- [x] Improve scanning: use taller rows, right-aligned monospaced numeric
+  values, clearer source-row labeling, and concise column headers with the full
+  experiment/column identity available as a tooltip.
+- [x] Update egui_kittest expectations for the revised labels and verify that
+  the preview and column inspector remain usable at the larger layout.
+- [x] Add Find next/Find previous across the full selected numeric column, with
+  an explicit tolerance, no wrap-around, source-row navigation, and a visible
+  highlighted result. Keep search disabled in sampled comparison mode.
+- [x] Add deletion of the explicitly found row only: confirm the experiment,
+  source index, match column/value, remove the complete row across all columns,
+  record History and undo snapshot, then rebuild every live plot.
+- [x] Reject stale confirmation if the dataset History changed after the row
+  was found; test cancel, successful delete, undo, cross-column alignment, and
+  stale confirmation without deleting a different row.
+- [x] Add explicit replacement of the found numeric cell: finite-value input,
+  confirmation with experiment/column/source-row/current value, stale-target
+  checks, lazy single-cell update, History/Undo, and live-plot refresh.
+- [x] Test replacement cancellation, unchanged neighboring cells/columns,
+  undo, stale expected values, and invalid numeric inputs.
+
+## Column Manager: Paged Source-Row Inspection
+
+- [x] Add a lazy row-range preview API that preserves nulls, source row indices,
+  and cross-column row alignment without collecting the full frame.
+- [x] In single-experiment mode, add first/previous/next page navigation and
+  show the exact source-row range. Keep comparison mode as its existing sampled,
+  read-only comparison view.
+- [x] Cache only the active page and invalidate it when the experiment's
+  operation history or column schema changes; do not recompute the page on each
+  egui frame.
+- [x] Keep the preview page size bounded and label it as a page of original
+  source rows, distinct from the existing sampled comparison preview.
+- [x] Add domain tests for row-range boundaries, null preservation, empty pages,
+  and alignment; add egui_kittest for page navigation, last-page behavior, and
+  refresh after a data mutation.
+
+## Column Manager: Plot Selected Data
+
+- [x] Add an explicit X-column selector and **Show on plot** action to the
+  selected-column inspector. Use the selected column as Y and never alter
+  schema bindings or active mass/temperature calculation sources.
+- [x] Reuse an existing matching curve: reveal it when hidden and avoid
+  duplicates when it is already visible. For a new curve, sample through a
+  temporary experiment copy so persistent one-frame plot axes remain unchanged.
+- [x] Add egui_kittest coverage for plotting a non-active signal, preserving
+  existing curves, bindings, calculation sources, and plot-axis configuration;
+  verify repeating the command does not add a duplicate.
+- [x] Add source-row interval selection in the current page: click the first
+  row, then Shift-click the last row. Highlight all selected rows and clear the
+  interval when changing page, experiment, or comparison mode.
+- [x] Add **Zoom plot to interval**. It changes only the shared graph viewport,
+  uses finite X values from the selected source rows, and fits Y from visible
+  curves for the same experiment/X pair. It creates no curve and changes no
+  dataset, binding, or calculation source. Keep the selection bounded to the
+  current 100-row preview page to avoid loading arbitrary frame ranges.
+- [x] Add egui_kittest coverage proving the viewport narrows to the chosen rows
+  while dataset/schema and plot collection remain unchanged.
+
+## Column Manager: Safe Cross-Experiment Comparison
+
+- [x] Never align sampled rows by relative row index when experiments have
+  different time grids; that can place measurements from different times next
+  to each other and imply a false comparison.
+- [x] Permit the read-only side-by-side sample table only when every selected
+  experiment has a bound time column, the same time unit, a complete finite and
+  strictly increasing time vector, and exactly matching full time grids.
+- [x] Do not interpolate or modify source experiments implicitly. For different
+  grids, explain that the user must explicitly resample to a shared grid first
+  and suppress the misleading comparison table.
+- [x] Cache grid validation by selected experiment IDs and dataset signatures;
+  avoid scanning full time columns on every GUI frame.
+- [x] Add regression coverage for matching grids, different lengths, differing
+  interior points invisible to the 50-row preview, null/non-finite/non-monotone
+  time values, and time-unit mismatch; add egui_kittest coverage that rejects
+  display for incompatible grids.
+
+## P1: Scientific Signal Semantics and Stale Table Actions
+
+- [x] Keep Savitzky-Golay derivative outputs distinct from mass/temperature
+  signals: preserve the original role bindings, assign rate nature and a unit
+  derived from the input signal and bound time unit when representable, and use
+  Unknown metadata for unsupported/higher-order derivatives. Reject in-place
+  derivative output that would overwrite a semantically bound signal. Test
+  schema metadata, CSV-facing metadata, and that a subsequent conversion still
+  uses the original mass.
+- [x] Make Hampel `Drop` explicitly destructive in the GUI: precompute the exact
+  number of rows that will be removed, require confirmation stating that every
+  column in the experiment loses those rows, and execute against the experiment
+  captured when the dialog opened. After success, rebuild all live curves even
+  when the result uses a new column name. Test cancel, stale confirmation,
+  confirmed row count, cross-column deletion, and curve refresh.
+- [x] Replace History-length checks for Column Manager row/cell actions and
+  preview caches with the series data revision. Capture the revision at search
+  time, preserve it through confirmation, and recheck both revision and the
+  found column/value pair immediately before deletion. Test Undo followed by a
+  different operation that restores the old History length, plus stale search,
+  cache refresh, and cell replacement.
+
+## P2: Resampling Names, LOWESS Plot Mapping, and Inspector Semantics
+
+- [x] Make GUI spline resampling create a fresh X/Y pair by default. Repeated
+  runs with different parameters must not collide with prior outputs. Reject
+  any explicit output name that already exists, including the source Y name;
+  never let a resampling dialog silently replace source data or its active
+  binding. Cover both ordinary Spline and LSQ Spline with egui_kittest and
+  model-level regressions.
+- [x] Make LOWESS resolve and retain the exact experiment/X/input/output mapping
+  used for each selected column. Blank output names and explicitly entered
+  generated names must follow identical source-remapping behavior. Plot every
+  result against the LOWESS X column, including when that X differs from the
+  selected curve's current X. Cover multiple outputs and in-place LOWESS.
+- [x] Use one schema-role mapping for Column Manager Overview and delete-impact
+  warnings. Keep alpha labelled as dimensionless mass and eta as conversion,
+  and include all rate bindings. Test role labels and rate-column inspection.
+- [x] Make `Discard preview` clear only the evaluated reconstruction batch;
+  retain fitted sessions and fit results. Add an egui_kittest regression that
+  discards a preview and verifies the stored model remains available.
+
+## LSQ Spline: Resample Multiple Signals
+
+- [x] Let the user choose the source time/X column and one or more signal
+  columns instead of implicitly using only the selected curve's Y column.
+- [x] Fit each selected signal against the same input X and evaluate all of
+  them on one shared generated time grid. Generate a fresh output column per
+  signal and a single fresh output-time column; preserve every source column.
+- [x] Rebind only schema roles represented by selected signal columns; the new
+  time grid becomes the active time binding. Leave unselected signal bindings
+  unchanged. Continue to show each output against the shared generated grid.
+- [x] Seed X/Y defaults from the selected curve, allow multi-selection, retain
+  per-signal output names, and keep the signal list usable with many columns.
+- [x] Add GUI regressions for two signals on one grid, original-data retention,
+  selected-only binding updates, fresh names on repeated runs, and rejection of
+  conflicting names before mutation.
+
+## Math и цепочки обработки
+
+Опирается на [общий контракт ядра](../../Kinetics/experimental_kinetics/TODO.md#совместимость-фильтров-и-сеток).
+Пользователь выбирает операцию и сигнал, а не способ ручного удаления null.
+
+- [x] Показывать в Processing и Quality Column Manager покрытие каждого шага provenance:
+  использованные входные строки, краевые и внутренние пропуски, определённые выходы
+  и число удалённых строк. Проверить, что числовые quality-метрики остаются видимыми
+  рядом с диагностикой покрытия.
+- [ ] Во всех окнах Math предлагать результат предыдущего метода наравне с исходной
+  колонкой. Показывать опыт, Y, фактический X, имена выходов и действие над источниками.
+  Для resampled Y предлагать его X, а не сырое время только потому, что длина frame совпала.
+  Проверка GUI не должна блокировать цепочку, которую ядро умеет вычислить.
+- [ ] Rolling mean: оставить простой выбор одного Y и добавить несколько сигналов с общим
+  окном и отдельными выходными именами. По умолчанию время не менять: результат на правом
+  краю окна. Отдельно предложить создание времени среднего окна, явно показать новую
+  X-колонку и применяемую маску. Сглаживание времени не должно быть платой за возможность
+  затем обработать сглаженную массу или конверсию.
+- [ ] В результате операции показывать число пригодных точек и пропусков; при отказе
+  указать метод, колонки и причину (например, окно 11, самый длинный участок 7).
+  Не вызывать неявный trim/drop всего опыта, не заполнять разрывы и не переключать
+  bindings при ошибке. Обновить RU/EN Help и подсказки с примером композиции.
+- [x] egui_kittest: GUI-цепочка rolling mean → SG → LSQ для массы и температуры при
+  внутренних null. Проверены сохранность исходных `time`/`mass`/`temperature`, наличие
+  ожидаемых выходных колонок, штатные null на краях rolling/LSQ, разрывы на графиках и
+  сообщение об успешном LSQ.
+- [ ] Расширить GUI-матрицу: проверить Hampel/LOWESS после rolling без ручного trim,
+  отдельный фильтр на `t_lsq`, групповой rolling с обоими вариантами времени и отказ
+  при неподходящем окне без частичной записи. Проверять фактические X/Y кривых и изменение
+  только ожидаемых bindings.
+
+## Help, Guidance, and UI Clarity
+
+- [x] Make the Help reader usable from a packaged standalone executable:
+  embed the default English/Russian documents and workflow supplements at build
+  time, so opening Help does not depend on a `src/assets` directory or current
+  working directory. Keep explicit editing/saving behavior separate from the
+  bundled read-only default and report when a local override is being edited.
+- [x] Audit Help instructions against current UI workflows. In particular,
+  distinguish raw-file import, typed single-dataset import, opening a typed
+  series, and adding a series; remove obsolete control names and stale
+  descriptions of dialogs. Updated both languages, including the current Math,
+  Direct Problem, Test Options, Column Manager, Fit Model, and pipeline behavior.
+- [x] Verify Russian workflow Help text encoding. Add tests that
+  reject common mojibake markers and assert current control names in both
+  languages.
+- [x] Add contextual Help links from complex dialogs to the matching article,
+  preserving the form state and current Help language. Keep F1 assigned to
+  Column Manager; do not repurpose the shortcut globally. Formula Column, all
+  Math filters/resamplers, and all available Kinetic Method dialogs route
+  through a pending topic in `egui::Context`; a kittest verifies article,
+  language, and form-state preservation. F1 behavior has a separate GUI test.
+- [x] For each Math/Kinetic Method dialog, provide a concise visible method
+  summary: intended input (one experiment or series), applicable thermal regime,
+  whole curve versus selected interval, output behavior, and destructive side
+  effects. Keep essential warnings visible rather than tooltip-only.
+- [x] Make tooltips answer the local question: parameter meaning/unit, selected
+  source, whether the command creates/replaces a column or removes rows, and
+  whether existing bindings/data remain unchanged. Added parameter explanations
+  to Hampel, SG, LOWESS, spline, and LSQ controls; operation tooltips state the
+  data effect. Avoid duplicating long Help prose in tooltips.
+- [x] Show a pre-action summary for operations with ambiguous targets or
+  consequences, derived from the same resolved inputs used by execution (e.g.
+  experiment, X/Y, range, output column, binding changes, deleted row count).
+  Formula Column, ordinary Spline, and LSQ Spline show dynamic target/output
+  summaries; Hampel Drop captures the target and exact row count for
+  confirmation. Other Math/Kinetic dialogs expose their selected source,
+  parameters, and output behavior next to the action rather than relying on a
+  hidden default.
+- [x] Make disabled actions explain the missing prerequisite, and make
+  success/error feedback distinguish the data operation from optional plot
+  refresh failures. Column Manager's disabled mutation/search/compare controls
+  now explain why they are unavailable. Filter completion reports a committed
+  data change separately from a failed optional plot refresh; persistent system
+  messages remain the authoritative feedback channel.
+- [x] Review Column Manager selection semantics and Compare mode explanation:
+  identify inspector selection, deletion checkboxes, active calculation source,
+  and comparison alignment basis; explain that quality metrics describe signal
+  change and are not proof of closeness to an unknown true signal. The header
+  title opens details, separate checkboxes select bulk deletion, and Compare is
+  read-only with exact full-grid alignment; these contracts are exposed in UI
+  labels/tooltips and covered by comparison tests.
+- [x] Pilot the guidance contract on Formula Column, LSQ Spline, and
+  Hampel Drop. Add egui_kittest coverage that asserts visible guidance matches
+  actual output columns, bindings, and row changes for both successful and
+  rejected actions.
+- [x] Verify that contextual Help navigation does not reset operation-form
+  state. Test compact-window rendering and both Help-language paths with
+  egui_kittest.
+
+### Advanced Help Articles for High-Risk Workflows
+
+- [x] Expand Fit Model Help into a step-by-step contract for selecting the
+  experiment and X/Y columns, fitting, evaluating, reviewing, and committing a
+  reconstruction. Explain that Fit adds a fitted-Y column to the source
+  experiment, while Evaluate only creates a preview and Add reconstructed
+  experiment creates a separate experiment without changing the source.
+- [x] Explain the interaction of Limit fit range and Exclude missing interval
+  from fit, including that the latter excludes measured points from fitting
+  and selects gap-fill evaluation; distinguish fit-training bounds from
+  evaluation bounds, and document the shared X grid for multiple fitted Y
+  columns, R2 limitations, and preview discard behavior.
+- [x] Expand Golden Pipeline Help with the actual processing order, parameter
+  units, thermal-mode prerequisites, generated outputs, atomic failure
+  behavior, default source preservation, the explicit Delete old experiment
+  option, and the meaning and limitations of its SG quality report. Direct
+  users to individual Math operations when they need to inspect intermediate
+  results.
+- [x] Add an explicit contextual Help link in Column Manager and turn its
+  short Help entry into a practical guide to the table, inspector tabs,
+  samples, processing provenance, operation history, quality comparisons,
+  search/edit actions, row/column/experiment deletion, formula columns,
+  reconstruction previews, and read-only Compare alignment requirements.
+- [x] Clearly distinguish non-mutating inspection/search from edits that
+  affect a cell, whole row, column, or experiment; state downstream effects
+  such as plot/binding cleanup where relevant. Explain that quality metrics
+  describe signal change, not closeness to an unknown true signal.
+- [x] Add only concise local tooltips or visible summaries for high-risk
+  controls; keep full procedural explanations in Help instead of duplicating
+  long prose in the windows.
+- [x] Mirror the expanded guidance in English and Russian, preserving UTF-8.
+- [x] Add tests asserting the key contracts and terminology in both bundled
+  Help documents, plus egui_kittest coverage that the Column Manager Help link
+  opens the correct article without losing its current state.
+# Coefficients Handling: Generic Results Table
+
+## Ревизия коэффициентов в GUI
+
+- [x] **Fit Model: производные с null по краям.** Story: вычислить dη/dt → выбрать
+  X=η, Y=dη/dt → Fit → показать кривую → Save fit → открыть typed CSV. Не требовать
+  предварительного удаления строк. Показать число использованных пар и пропусков;
+  проверить, что исходные колонки и другие графики не укоротились и fitted-Y не сдвинут.
+- [x] **P1. Защита документа.** Flat coefficient CSV экспорт проходит через общий File Manager:
+  запись поверх активного typed CSV запрещена с учётом canonical path aliases; существующий
+  отдельный файл требует подтверждения и заменяется атомарно. Отмена/ошибка сохраняет прежнее
+  содержимое, а экспорт не меняет Save target. Покрыто unit- и egui_kittest проверками.
+- [x] **P1. Сопоставление стадий до Arrhenius.** Таблица показывает для каждого кандидата
+  опыт, модель, компонент/стадию, амплитуду, T, исходное и нормализованное k. Пользователь
+  выбирает не более одного rate-компонента на опыт и явно задаёт общую физическую метку;
+  разные имена и номера компонент допускаются без автоматического вывода по величине k.
+  Arrhenius-запись сохраняет выбор компонента каждого исходного fit, исходное значение и
+  единицу, нормализованное k и метку стадии. Проверены замена выбора в одном опыте,
+  перестановка компонент, проверка lineage, merge с переназначением ID и Save/Open.
+- [x] **P2. Принятие результата.** Обе кнопки Save fit принимают один снимок расчёта,
+  повторный клик не дублирует его; новый независимый fit можно сохранить. Для Combined,
+  Kissinger, Sublimation и Arrhenius не убирать готовую запись до успешной вставки.
+  Проверки: повторное нажатие после принятия не создаёт дубль; сохранение после merge,
+  ошибка вставки и успешный повтор покрыты unit/story-тестами для принятия результата.
+- [x] **P2. Sublimation: отличать fit от публикации кривой.** При повторном расчёте
+  на другом интервале конфликт с fitted_sublim_rate не должен выдавать старый график за
+  новый или скрывать успешный fit. Разделить статусы, дать явно опубликовать новую кривую
+  без перезаписи старой; тест проверяет отказ при конфликте имени, повторную публикацию
+  под новым именем и сохранение коэффициентов.
+- [x] **Повторный просмотр Arrhenius.** Show plot для архивной записи и после Open:
+  переключатель k(T) / ln(k) от 1/T, подписи опыта и стадии, N, диапазон T и ограничения
+  R². В заголовке брать исторические имена из сохранённых ссылок, а не показывать
+  «source unavailable» при известных источниках. Не создавать фиктивный опыт. egui_kittest
+  проверяет typed Save/Open, исторические имена, диапазон, стадию и переключение графика.
+- [x] **Каталог, таблица и Help.** Регулируемая высота архива, фильтр по опыту/модели/
+  параметру; объяснение недоступности Arrhenius у конкретной строки. Показать входы
+  Combined и пики Kissinger; RU/EN Help обновлён, раскрытие и детали записей проверены
+  egui_kittest.
+
+Доменные контракты: [план ядра](../../Kinetics/experimental_kinetics/TODO.md#ревизия-коэффициентов-открытые-задачи-ядра).
+
+This section supersedes the earlier DecExp-first checklist above. Isoconversional
+`Ea(alpha)` methods remain on their existing, separate result pipeline.
+
+The window presents all accepted typed calculation results; Arrhenius is one optional analysis, not the organizing model.
+
+- [x] Replace the DecExp-only archive with grouped generic parameter results; show source/series, conditions, method/model, range, stage, every coefficient, formula, solver, settings, diagnostics, and input columns.
+- [x] Preserve all named parameters without guessing their physical role; built-in exponential models assign explicit component/stage metadata to known amplitudes and rate constants.
+- [x] Keep multiple result records and ranges for the same experiment independent; derived Arrhenius selection is keyed by result, coefficient, and stage and rejects mixing different parameters.
+- [x] Keep Arrhenius optional and select only explicitly typed rate constants with compatible inverse-time units and known Kelvin conditions. Unknown custom parameters are not guessed to be rates.
+- [x] Export a flat coefficient CSV with one row per coefficient; full typed series CSV persists the complete catalogue, including stable experiment identities. Typed series metadata is format version 7.
+- [x] egui_kittest covers actual archived DecExp/Arrhenius, TwoExp/VarPro, and custom-formula LM/Gavin results, including typed coefficient roles, stages and fit intervals; domain fitting tests cover the built-in model family and custom VarPro execution.
+- [x] Exercise the isothermal GUI Arrhenius workflow from three generated raw files through DecExp fit, catalog selection, Ea/A calculation, save, and typed reopen.
+- [x] RU/EN Help explains the generic result catalog, rate-role filtering, independent experiment selection, unit normalization, Arrhenius use with isothermal series, and Save-to-series versus Save-to-file; Coefficients Handling links directly to that article.
+- [x] Check that the expanded result table exposes source, conditions, formula, solver, range, diagnostics and every coefficient with role, stage, value and unit.
+- [x] Document replacement clears pending/selected coefficient analyses for the previous series, preventing stale calculated results from being saved into the new document.
+- [x] Add explicit save-to-series actions for Kissinger and Sublimation; do not invent a Kissinger pre-exponential factor.
+- [x] Add GUI lifecycle tests that calculate, inspect the actual result record, save it to the series, and typed Save/Open for Combined, Kissinger, and Sublimation.
+- [ ] Add typed adapters for future methods when they produce outputs not represented by the current catalogue.
+
+Isoconversional methods (`Friedman`, `OFW`, `KAS`, `Vyazovkin`, etc.) remain on their existing `Ea(alpha)` pipeline and are outside this coefficients workflow.

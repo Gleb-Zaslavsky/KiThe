@@ -67,15 +67,18 @@
 ///
 use polars::error::{PolarsError, PolarsResult};
 
+use RustedSciThe::symbolic::symbolic_engine::Expr as SymbolicExpr;
 use polars::prelude::LazyFrame;
 use polars::prelude::*;
 use polars::series::Series;
 
 use crate::Kinetics::experimental_kinetics::column_provenance::{
-    ColumnProvenance, ColumnTransformKind, QualityReference, TransformQuality,
+    ColumnProvenance, ColumnTransformKind, QualityReference, QualityStatus, TransformCoverage,
+    TransformQuality,
 };
 use log::info;
 use std::collections::{HashMap, HashSet, VecDeque};
+use std::fmt::Write as FmtWrite;
 use std::io::Write;
 use std::path::Path;
 use std::sync::Arc;
@@ -136,6 +139,22 @@ pub enum TGADomainError {
     },
     InvalidFittingConfiguration {
         details: String,
+    },
+    InvalidFormula {
+        expression: String,
+        details: String,
+    },
+    FormulaEvaluationFailed {
+        expression: String,
+        row_index: usize,
+        x_value: f64,
+        result: f64,
+    },
+    FormulaEvaluationFailedForVariables {
+        expression: String,
+        row_index: usize,
+        variable_values: Vec<(String, f64)>,
+        result: f64,
     },
     ConversionRangeNotCovered {
         experiment_id: String,
@@ -264,6 +283,28 @@ impl std::fmt::Display for TGADomainError {
             Self::InvalidFittingConfiguration { details } => {
                 write!(f, "Invalid fitting configuration: {details}")
             }
+            Self::InvalidFormula {
+                expression,
+                details,
+            } => write!(f, "Invalid formula '{expression}': {details}"),
+            Self::FormulaEvaluationFailed {
+                expression,
+                row_index,
+                x_value,
+                result,
+            } => write!(
+                f,
+                "Formula '{expression}' produced non-finite value {result} at row {row_index} (x={x_value})"
+            ),
+            Self::FormulaEvaluationFailedForVariables {
+                expression,
+                row_index,
+                variable_values,
+                result,
+            } => write!(
+                f,
+                "Formula '{expression}' produced non-finite value {result} at row {row_index} with inputs {variable_values:?}"
+            ),
             Self::ConversionRangeNotCovered {
                 experiment_id,
                 requested_min,
@@ -820,6 +861,44 @@ impl Default for TGASchema {
 }
 
 impl TGASchema {
+    pub(crate) fn bind_active_nature(&mut self, nature: ColumnNature, name: &str) {
+        let binding = match nature {
+            ColumnNature::Time => &mut self.time,
+            ColumnNature::Temperature => &mut self.temperature,
+            ColumnNature::Mass => &mut self.mass,
+            ColumnNature::DimensionlessMass => &mut self.alpha,
+            ColumnNature::MassRate => &mut self.dm_dt,
+            ColumnNature::Conversion => &mut self.eta,
+            ColumnNature::ConversionRate => &mut self.deta_dt,
+            ColumnNature::DimensionlessMassRate => &mut self.dalpha_dt,
+            ColumnNature::TemperatureRate => &mut self.dT_dt,
+            ColumnNature::ActivationEnergy => &mut self.E,
+            ColumnNature::R2 => &mut self.R2,
+            ColumnNature::Concentration
+            | ColumnNature::Unknown
+            | ColumnNature::PredexFactor
+            | ColumnNature::FittedCurve => return,
+        };
+        *binding = Some(name.to_string());
+    }
+
+    pub(crate) fn has_binding_for_nature(nature: ColumnNature) -> bool {
+        matches!(
+            nature,
+            ColumnNature::Time
+                | ColumnNature::Temperature
+                | ColumnNature::Mass
+                | ColumnNature::DimensionlessMass
+                | ColumnNature::MassRate
+                | ColumnNature::Conversion
+                | ColumnNature::ConversionRate
+                | ColumnNature::DimensionlessMassRate
+                | ColumnNature::TemperatureRate
+                | ColumnNature::ActivationEnergy
+                | ColumnNature::R2
+        )
+    }
+
     fn get(&self, name: &str) -> Option<&ColumnMeta> {
         self.columns.get(name)
     }
@@ -1055,6 +1134,53 @@ impl TGASchema {
         if let Some(metadata) = self.columns.get_mut(output) {
             metadata.origin = ColumnOrigin::NumericDerived;
         }
+    }
+
+    /// Adds derivative metadata without moving the source signal's semantic binding.
+    /// A first derivative is bound to its matching rate role only when its source
+    /// nature is known; higher derivatives remain explicitly untyped.
+    pub fn add_derivative_column(&mut self, input: &str, output: &str, order: usize) {
+        let Some(source) = self.columns.get(input).cloned() else {
+            return;
+        };
+        let time_unit = self
+            .time
+            .as_deref()
+            .and_then(|name| self.columns.get(name))
+            .map(|metadata| metadata.unit);
+        let rate_metadata = if order == 1 {
+            let rate_nature = match source.nature {
+                ColumnNature::Mass => Some((ColumnNature::MassRate, &mut self.dm_dt)),
+                ColumnNature::Temperature => Some((ColumnNature::TemperatureRate, &mut self.dT_dt)),
+                ColumnNature::Conversion => Some((ColumnNature::ConversionRate, &mut self.deta_dt)),
+                ColumnNature::DimensionlessMass => {
+                    Some((ColumnNature::DimensionlessMassRate, &mut self.dalpha_dt))
+                }
+                _ => None,
+            };
+            rate_nature.map(|(nature, binding)| {
+                *binding = Some(output.to_string());
+                (
+                    nature,
+                    time_unit
+                        .and_then(|time_unit| source.unit.for_time_base(time_unit).ok())
+                        .unwrap_or(Unit::Unknown),
+                )
+            })
+        } else {
+            None
+        };
+
+        let mut provenance = source.provenance.clone();
+        provenance.rename_output(output);
+        let metadata = ColumnMeta::new(
+            output,
+            rate_metadata.map_or(Unit::Unknown, |(_, unit)| unit),
+            ColumnOrigin::NumericDerived,
+            rate_metadata.map_or(ColumnNature::Unknown, |(nature, _)| nature),
+            provenance,
+        );
+        self.columns.insert(output.to_string(), metadata);
     }
 
     pub fn drop_schema_record(&mut self, name: &str) {
@@ -1515,14 +1641,47 @@ impl TGADataset {
             crate::Kinetics::experimental_kinetics::math::ndarray_statistics::FilterQualityReport,
         >,
     ) {
+        self.record_column_transform_with_coverage(
+            source_column,
+            target_column,
+            kind,
+            reversible,
+            quality,
+            None,
+        );
+    }
+
+    pub(crate) fn record_column_transform_with_coverage(
+        &mut self,
+        source_column: &str,
+        target_column: &str,
+        kind: ColumnTransformKind,
+        reversible: bool,
+        quality: Option<
+            crate::Kinetics::experimental_kinetics::math::ndarray_statistics::FilterQualityReport,
+        >,
+        coverage: Option<TransformCoverage>,
+    ) {
         let operation_id = Some(self.history_of_operations.vector_of_operations.len());
         let input_columns = vec![source_column.to_string()];
         let quality = Some(match quality {
             Some(report) => TransformQuality::computed(report, QualityReference::PreviousStep),
-            None => TransformQuality::unavailable(
-                QualityReference::PreviousStep,
-                "quality metrics could not be computed for this transformation",
-            ),
+            None => match &kind {
+                ColumnTransformKind::SavitzkyGolay { deriv, .. } if *deriv > 0 => {
+                    TransformQuality {
+                        compared_to: QualityReference::PreviousStep,
+                        report: None,
+                        status: QualityStatus::NotApplicable(
+                            "derivative output is not directly comparable to its source signal"
+                                .to_string(),
+                        ),
+                    }
+                }
+                _ => TransformQuality::unavailable(
+                    QualityReference::PreviousStep,
+                    "quality metrics could not be computed for this transformation",
+                ),
+            },
         });
 
         if source_column == target_column {
@@ -1545,6 +1704,9 @@ impl TGADataset {
                 operation_id,
                 reversible,
             );
+            if let Some(step) = entry.provenance.steps.last_mut() {
+                step.coverage = coverage;
+            }
             return;
         }
 
@@ -1554,7 +1716,6 @@ impl TGADataset {
             .get(source_column)
             .map(|meta| meta.provenance.clone())
             .unwrap_or_else(|| ColumnProvenance::raw(source_column));
-        provenance.rename_output(target_column);
         provenance.push_step(
             input_columns,
             target_column.to_string(),
@@ -1563,6 +1724,9 @@ impl TGADataset {
             operation_id,
             reversible,
         );
+        if let Some(step) = provenance.steps.last_mut() {
+            step.coverage = coverage;
+        }
 
         if let Some(target_meta) = self.schema.columns.get_mut(target_column) {
             target_meta.provenance = provenance;
@@ -1894,6 +2058,343 @@ impl TGADataset {
             true,
         );
 
+        Ok(self)
+    }
+
+    /// Add a numeric column whose missing values remain aligned with source rows.
+    ///
+    /// This is used for derived curves evaluated where X exists while preserving
+    /// rows where the source coordinate itself is null.
+    pub fn add_optional_column_from_vec(
+        mut self,
+        name: &str,
+        unit: Unit,
+        nature: ColumnNature,
+        data: Vec<Option<f64>>,
+    ) -> Result<Self, TGADomainError> {
+        self.ensure_column_name_is_available(name)?;
+        let height = self.frame.clone().collect()?.height();
+        if data.len() != height {
+            return Err(TGADomainError::InvalidOperation(format!(
+                "Column '{}' length {} does not match dataset height {}",
+                name,
+                data.len(),
+                height
+            )));
+        }
+        if data
+            .iter()
+            .flatten()
+            .any(|value| !value.is_finite())
+        {
+            return Err(TGADomainError::InvalidColumnValues {
+                column: name.to_string(),
+                details: "derived values must be finite or null".to_string(),
+                indices: data
+                    .iter()
+                    .enumerate()
+                    .filter_map(|(index, value)| {
+                        value.filter(|value| !value.is_finite()).map(|_| index)
+                    })
+                    .collect(),
+            });
+        }
+
+        let series = Series::new(name.into(), data);
+        self.push_undo_snapshot();
+        self.frame = self.frame.with_column(lit(series));
+        self.schema.columns.insert(
+            name.to_string(),
+            ColumnMeta::new(
+                name.to_string(),
+                unit,
+                ColumnOrigin::NumericDerived,
+                nature,
+                ColumnProvenance::manual(
+                    name,
+                    "add_optional_column_from_vec",
+                    Some("row-aligned numeric data with missing values".to_string()),
+                ),
+            ),
+        );
+        self.log_operation(
+            "add_optional_column_from_vec",
+            AffectedColumns::Specific(vec![name.to_string()]),
+            None,
+            format!("Added row-aligned numeric column '{}'", name),
+            true,
+        );
+        Ok(self)
+    }
+
+    /// Evaluate a one-variable symbolic expression over a numeric source column
+    /// and append the result without changing any existing data or bindings.
+    pub fn add_formula_column(
+        self,
+        name: &str,
+        x_column: &str,
+        expression: &str,
+        unit: Unit,
+        nature: ColumnNature,
+    ) -> Result<Self, TGADomainError> {
+        self.add_formula_column_from_columns(
+            name,
+            &[("x".to_string(), x_column.to_string())],
+            expression,
+            unit,
+            nature,
+        )
+    }
+
+    /// Evaluate a symbolic expression over several source columns and append
+    /// the result only after every input and output row has been validated.
+    pub fn add_formula_column_from_columns(
+        mut self,
+        name: &str,
+        variable_columns: &[(String, String)],
+        expression: &str,
+        unit: Unit,
+        nature: ColumnNature,
+    ) -> Result<Self, TGADomainError> {
+        self.ensure_column_name_is_available(name)?;
+        if variable_columns.is_empty() {
+            return Err(TGADomainError::InvalidFormula {
+                expression: expression.trim().to_string(),
+                details: "declare at least one variable and bind it to a source column".to_string(),
+            });
+        }
+
+        let mut declared_names = Vec::with_capacity(variable_columns.len());
+        let mut source_columns = Vec::new();
+        for (variable, column) in variable_columns {
+            let variable = variable.trim();
+            if variable.is_empty() {
+                return Err(TGADomainError::InvalidFormula {
+                    expression: expression.trim().to_string(),
+                    details: "variable names cannot be empty".to_string(),
+                });
+            }
+            if declared_names.iter().any(|existing| existing == variable) {
+                return Err(TGADomainError::InvalidFormula {
+                    expression: expression.trim().to_string(),
+                    details: format!("variable '{variable}' is declared more than once"),
+                });
+            }
+            self.ensure_column_is_bindable(column)?;
+            declared_names.push(variable.to_string());
+            if !source_columns.contains(column) {
+                source_columns.push(column.clone());
+            }
+        }
+
+        let required_unit = match nature {
+            ColumnNature::Time if !unit.is_valid_time_binding_unit() => Some("s, min, or h"),
+            ColumnNature::Temperature if !unit.is_valid_temperature_binding_unit() => {
+                Some("K or C")
+            }
+            ColumnNature::Mass if !unit.is_valid_mass_binding_unit() => Some("mV, mg, or g"),
+            _ => None,
+        };
+        if let Some(expected) = required_unit {
+            return Err(TGADomainError::IncompatibleUnits {
+                operation: "formula column".to_string(),
+                expected: format!("{nature:?} output unit ({expected})"),
+                actual: unit,
+            });
+        }
+
+        let expression = expression.trim();
+        let parsed = SymbolicExpr::try_parse_expression(expression).map_err(|details| {
+            TGADomainError::InvalidFormula {
+                expression: expression.to_string(),
+                details,
+            }
+        })?;
+        let expression_variables = parsed.all_arguments_are_variables();
+        let undeclared = expression_variables
+            .iter()
+            .filter(|variable| !declared_names.iter().any(|declared| declared == *variable))
+            .cloned()
+            .collect::<Vec<_>>();
+        let unused = declared_names
+            .iter()
+            .filter(|declared| !expression_variables.contains(declared))
+            .cloned()
+            .collect::<Vec<_>>();
+        let constant_legacy_x = declared_names.len() == 1
+            && declared_names[0] == "x"
+            && expression_variables.is_empty();
+        if !constant_legacy_x && (!undeclared.is_empty() || !unused.is_empty()) {
+            return Err(TGADomainError::InvalidFormula {
+                expression: expression.to_string(),
+                details: format!(
+                    "formula variables do not match declared bindings; variables without bindings: [{}]; declared but unused: [{}]",
+                    undeclared.join(", "),
+                    unused.join(", ")
+                ),
+            });
+        }
+
+        let projection = source_columns
+            .iter()
+            .map(|column| col(column.as_str()))
+            .collect::<Vec<_>>();
+        let source = self.frame.clone().select(projection).collect()?;
+        let row_count = source.height();
+        if row_count == 0 {
+            return Err(TGADomainError::InsufficientData {
+                available: 0,
+                required: 1,
+            });
+        }
+
+        let mut materialized = Vec::with_capacity(source_columns.len());
+        for column_name in &source_columns {
+            let column = source.column(column_name)?;
+            let cast = column.cast(&DataType::Float64)?;
+            let values = cast.f64()?;
+            if values.len() != row_count {
+                return Err(TGADomainError::DatasetColumnLengthMismatch {
+                    column: column_name.clone(),
+                    expected: row_count,
+                    actual: values.len(),
+                });
+            }
+            let mut values_vec = Vec::with_capacity(row_count);
+            for row_index in 0..row_count {
+                let Some(value) = values.get(row_index) else {
+                    return Err(TGADomainError::InvalidColumnValues {
+                        column: column_name.clone(),
+                        details: "formula input contains a null value".to_string(),
+                        indices: vec![row_index],
+                    });
+                };
+                if !value.is_finite() {
+                    return Err(TGADomainError::InvalidColumnValues {
+                        column: column_name.clone(),
+                        details: "formula input contains a non-finite value".to_string(),
+                        indices: vec![row_index],
+                    });
+                }
+                values_vec.push(value);
+            }
+            materialized.push(values_vec);
+        }
+
+        let variable_indices = variable_columns
+            .iter()
+            .map(|(_, column)| {
+                source_columns
+                    .iter()
+                    .position(|source| source == column)
+                    .ok_or_else(|| TGADomainError::ColumnNotFound(column.clone()))
+            })
+            .collect::<Result<Vec<_>, _>>()?;
+        let variable_names = declared_names
+            .iter()
+            .map(String::as_str)
+            .collect::<Vec<_>>();
+        let evaluate = parsed.lambdify_borrowed_thread_safe(&variable_names);
+        let mut result = Vec::with_capacity(row_count);
+        let mut args = Vec::with_capacity(variable_columns.len());
+        for row_index in 0..row_count {
+            args.clear();
+            args.extend(
+                variable_indices
+                    .iter()
+                    .map(|column_index| materialized[*column_index][row_index]),
+            );
+            let y_value = evaluate(&args);
+            if !y_value.is_finite() {
+                if variable_columns.len() == 1 && variable_columns[0].0 == "x" {
+                    return Err(TGADomainError::FormulaEvaluationFailed {
+                        expression: expression.to_string(),
+                        row_index,
+                        x_value: args[0],
+                        result: y_value,
+                    });
+                }
+                let variable_values = declared_names
+                    .iter()
+                    .zip(&args)
+                    .map(|(variable, value)| (variable.clone(), *value))
+                    .collect();
+                return Err(TGADomainError::FormulaEvaluationFailedForVariables {
+                    expression: expression.to_string(),
+                    row_index,
+                    variable_values,
+                    result: y_value,
+                });
+            }
+            result.push(y_value);
+        }
+
+        self.push_undo_snapshot();
+        self.frame = self
+            .frame
+            .with_column(lit(Series::new(name.into(), result)));
+        let first_source = &variable_columns[0].1;
+        let mut provenance = self
+            .schema
+            .columns
+            .get(first_source)
+            .map(|meta| meta.provenance.clone())
+            .unwrap_or_else(|| ColumnProvenance::raw(first_source));
+        provenance.rename_output(name);
+        for (_, source_column) in variable_columns {
+            if let Some(meta) = self.schema.columns.get(source_column) {
+                for root in &meta.provenance.root_columns {
+                    if !provenance.root_columns.contains(root) {
+                        provenance.root_columns.push(root.clone());
+                    }
+                }
+            } else if !provenance.root_columns.contains(source_column) {
+                provenance.root_columns.push(source_column.clone());
+            }
+        }
+        let kind = if variable_columns.len() == 1 && variable_columns[0].0 == "x" {
+            ColumnTransformKind::Formula {
+                x_column: first_source.clone(),
+                expression: expression.to_string(),
+            }
+        } else {
+            ColumnTransformKind::FormulaFromColumns {
+                variable_columns: variable_columns.to_vec(),
+                expression: expression.to_string(),
+            }
+        };
+        provenance.push_step(
+            variable_columns
+                .iter()
+                .map(|(_, column)| column.clone())
+                .collect(),
+            name,
+            kind,
+            Some(TransformQuality::unavailable(
+                QualityReference::PreviousStep,
+                "formula-derived values are not a filtering quality comparison",
+            )),
+            Some(self.history_of_operations.vector_of_operations.len()),
+            true,
+        );
+        self.schema.columns.insert(
+            name.to_string(),
+            ColumnMeta::new(name, unit, ColumnOrigin::NumericDerived, nature, provenance),
+        );
+        self.log_operation(
+            "formula_column",
+            AffectedColumns::Specific(vec![name.to_string()]),
+            None,
+            format!(
+                "Created '{name}' from [{}] using {expression}",
+                variable_columns
+                    .iter()
+                    .map(|(variable, column)| format!("{variable}={column}"))
+                    .collect::<Vec<_>>()
+                    .join(", ")
+            ),
+            true,
+        );
         Ok(self)
     }
 
@@ -3059,7 +3560,254 @@ pub struct PreviewRows {
     pub columns: HashMap<String, Vec<Option<f64>>>,
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum RowSearchDirection {
+    Forward,
+    Backward,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct NumericRowMatch {
+    pub row_index: usize,
+    pub value: f64,
+}
+
+#[derive(Debug, Clone, PartialEq)]
+pub struct TimeOrderSummary {
+    pub duplicate_count: usize,
+    pub decreasing_count: usize,
+    pub duplicate_examples: Vec<TimeOrderViolation>,
+    pub decreasing_examples: Vec<TimeOrderViolation>,
+}
+
+#[derive(Debug, Clone, PartialEq)]
+pub struct ColumnDataQualityReport {
+    pub column: String,
+    pub row_count: usize,
+    pub finite_count: usize,
+    pub null_count: usize,
+    pub nan_count: usize,
+    pub infinite_count: usize,
+    pub finite_min: Option<f64>,
+    pub finite_max: Option<f64>,
+    pub time_order: Option<TimeOrderSummary>,
+}
+
+fn escape_tsv_field(value: &str) -> String {
+    if value.contains(['\t', '\n', '\r', '"']) {
+        format!("\"{}\"", value.replace('"', "\"\""))
+    } else {
+        value.to_string()
+    }
+}
+
 impl TGADataset {
+    /// Finds one finite numeric value in a column without materializing the full column.
+    /// Forward search returns the first match after `from_row`; backward search returns
+    /// the last match before it. With no starting row, search begins at the relevant end.
+    pub fn find_numeric_row(
+        &self,
+        column: &str,
+        target: f64,
+        tolerance: f64,
+        from_row: Option<usize>,
+        direction: RowSearchDirection,
+    ) -> PolarsResult<Option<NumericRowMatch>> {
+        if !target.is_finite() || !tolerance.is_finite() || tolerance < 0.0 {
+            return Err(PolarsError::ComputeError(
+                "Search target must be finite and tolerance must be finite and non-negative".into(),
+            ));
+        }
+        let from_row = from_row.map(u64::try_from).transpose().map_err(|_| {
+            PolarsError::ComputeError("Search row index exceeds UInt64 range".into())
+        })?;
+
+        let mut row_index_name = "__column_manager_source_row".to_string();
+        while self.schema.columns.contains_key(&row_index_name) {
+            row_index_name.push('_');
+        }
+
+        let row_index = col(&row_index_name).cast(DataType::UInt64);
+        let mut query = self
+            .frame
+            .clone()
+            .select([col(column)])
+            .with_row_index(row_index_name.clone(), None);
+        let matches_target = col(column)
+            .is_finite()
+            .and(col(column).gt_eq(lit(target - tolerance)))
+            .and(col(column).lt_eq(lit(target + tolerance)));
+        let row_index_u64 = row_index.clone();
+        let matches_from = match (direction, from_row) {
+            (RowSearchDirection::Forward, Some(index)) => row_index_u64.gt(lit(index)),
+            (RowSearchDirection::Backward, Some(index)) => row_index_u64.lt(lit(index)),
+            (_, None) => lit(true),
+        };
+        query = query.filter(matches_target.and(matches_from));
+
+        let (row_aggregate, value_aggregate) = match direction {
+            RowSearchDirection::Forward => (row_index.first(), col(column).first()),
+            RowSearchDirection::Backward => (row_index.last(), col(column).last()),
+        };
+        let result = query
+            .select([
+                row_aggregate.alias("source_row"),
+                value_aggregate.alias("matched_value"),
+            ])
+            .collect()?;
+        let rows = result.column("source_row")?.u64()?;
+        let values = result.column("matched_value")?.f64()?;
+        match (rows.get(0), values.get(0)) {
+            (Some(row_index), Some(value)) => Ok(Some(NumericRowMatch {
+                row_index: usize::try_from(row_index).map_err(|_| {
+                    PolarsError::ComputeError("Matched row index exceeds usize range".into())
+                })?,
+                value,
+            })),
+            _ => Ok(None),
+        }
+    }
+
+    /// Reads a bounded range of original rows without collecting the rest of the frame.
+    /// Nulls and row alignment are preserved for every requested column.
+    pub fn preview_rows_page(
+        &self,
+        columns: &[&str],
+        offset: usize,
+        limit: usize,
+    ) -> PolarsResult<PreviewRows> {
+        let offset = i64::try_from(offset).map_err(|_| {
+            PolarsError::ComputeError("Preview row offset exceeds the supported range".into())
+        })?;
+        let limit = u32::try_from(limit).map_err(|_| {
+            PolarsError::ComputeError("Preview page size exceeds the supported range".into())
+        })?;
+        let expressions: Vec<_> = columns.iter().map(|name| col(*name)).collect();
+        let df = self
+            .frame
+            .clone()
+            .select(expressions)
+            .slice(offset, limit)
+            .collect()?;
+        let row_indices = (0..df.height())
+            .map(|index| offset as usize + index)
+            .collect();
+        let mut page = HashMap::with_capacity(columns.len());
+        for name in columns {
+            let series = df.column(name)?.f64()?;
+            page.insert(
+                (*name).to_string(),
+                (0..df.height()).map(|row| series.get(row)).collect(),
+            );
+        }
+        Ok(PreviewRows {
+            row_indices,
+            columns: page,
+        })
+    }
+
+    /// Exports one complete numeric column as TSV, preserving null rows and source indices.
+    pub fn numeric_column_tsv(&self, column: &str) -> PolarsResult<(String, usize)> {
+        let metadata = self
+            .schema
+            .columns
+            .get(column)
+            .ok_or_else(|| PolarsError::ColumnNotFound(column.to_string().into()))?;
+        let frame = self.frame.clone().select([col(column)]).collect()?;
+        let values = frame.column(column)?.f64()?;
+        let mut output = String::with_capacity(frame.height().saturating_mul(24));
+        let escaped_name = escape_tsv_field(column);
+        let _ = writeln!(output, "source_row\t{escaped_name} [{:?}]", metadata.unit);
+        for row in 0..frame.height() {
+            let value = values
+                .get(row)
+                .map(|value| value.to_string())
+                .unwrap_or_else(|| "null".to_string());
+            let _ = writeln!(output, "{row}\t{value}");
+        }
+        Ok((output, frame.height()))
+    }
+
+    /// Scans one numeric column once and returns compact diagnostics without retaining all bad rows.
+    pub fn numeric_column_diagnostics(
+        &self,
+        column: &str,
+    ) -> PolarsResult<ColumnDataQualityReport> {
+        const MAX_ORDER_EXAMPLES: usize = 3;
+
+        let frame = self.frame.clone().select([col(column)]).collect()?;
+        let values = frame.column(column)?.f64()?;
+        let is_time_column = self.schema.time.as_deref() == Some(column);
+        let mut finite_count = 0usize;
+        let mut null_count = 0usize;
+        let mut nan_count = 0usize;
+        let mut infinite_count = 0usize;
+        let mut finite_min: Option<f64> = None;
+        let mut finite_max: Option<f64> = None;
+        let mut previous_time: Option<(usize, f64)> = None;
+        let mut time_order = is_time_column.then_some(TimeOrderSummary {
+            duplicate_count: 0,
+            decreasing_count: 0,
+            duplicate_examples: Vec::new(),
+            decreasing_examples: Vec::new(),
+        });
+
+        for (row, value) in values.iter().enumerate() {
+            let Some(value) = value else {
+                null_count = null_count.saturating_add(1);
+                continue;
+            };
+            if value.is_nan() {
+                nan_count = nan_count.saturating_add(1);
+                continue;
+            }
+            if !value.is_finite() {
+                infinite_count = infinite_count.saturating_add(1);
+                continue;
+            }
+
+            finite_count = finite_count.saturating_add(1);
+            finite_min = Some(finite_min.map_or(value, |current| current.min(value)));
+            finite_max = Some(finite_max.map_or(value, |current| current.max(value)));
+
+            if let (Some((_, previous)), Some(summary)) = (previous_time, time_order.as_mut()) {
+                let examples = if value == previous {
+                    summary.duplicate_count = summary.duplicate_count.saturating_add(1);
+                    Some(&mut summary.duplicate_examples)
+                } else if value < previous {
+                    summary.decreasing_count = summary.decreasing_count.saturating_add(1);
+                    Some(&mut summary.decreasing_examples)
+                } else {
+                    None
+                };
+                if let Some(examples) = examples {
+                    if examples.len() < MAX_ORDER_EXAMPLES {
+                        examples.push(TimeOrderViolation {
+                            index: row,
+                            previous,
+                            current: value,
+                        });
+                    }
+                }
+            }
+            if is_time_column {
+                previous_time = Some((row, value));
+            }
+        }
+
+        Ok(ColumnDataQualityReport {
+            column: column.to_string(),
+            row_count: frame.height(),
+            finite_count,
+            null_count,
+            nan_count,
+            infinite_count,
+            finite_min,
+            finite_max,
+            time_order,
+        })
+    }
+
     /// Samples the same source rows from every requested column for display.
     pub fn preview_rows(&self, columns: &[&str], max_rows: usize) -> PolarsResult<PreviewRows> {
         let expressions: Vec<_> = columns.iter().map(|name| col(*name)).collect();
@@ -3081,6 +3829,29 @@ impl TGADataset {
             row_indices,
             columns: sampled,
         })
+    }
+
+    /// Collects one numeric column while preserving null rows and source order.
+    /// Unlike a table preview, this does not allocate a parallel row-index vector.
+    pub fn numeric_column_values_with_nulls(&self, column: &str) -> PolarsResult<Vec<Option<f64>>> {
+        let frame = self.frame.clone().select([col(column)]).collect()?;
+        let values = frame.column(column)?.f64()?;
+        Ok((0..frame.height()).map(|row| values.get(row)).collect())
+    }
+
+    /// Reads one numeric cell without materializing the remaining column or frame.
+    pub fn numeric_value_at_row(&self, column: &str, row: usize) -> PolarsResult<Option<f64>> {
+        let offset = i64::try_from(row).map_err(|_| {
+            PolarsError::ComputeError("Numeric cell row exceeds the supported range".into())
+        })?;
+        let frame = self
+            .frame
+            .clone()
+            .select([col(column)])
+            .slice(offset, 1)
+            .collect()?;
+        let values = frame.column(column)?.f64()?;
+        Ok(values.get(0))
     }
 
     /// Преобразование данных в численный формат для дальнейшей обработки

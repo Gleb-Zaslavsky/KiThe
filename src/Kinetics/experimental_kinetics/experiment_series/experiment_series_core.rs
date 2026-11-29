@@ -11,7 +11,9 @@ impl TGASeries {
             experiments: Vec::new(),
             exp_map: HashMap::new(),
             data_revision: 0,
+            document_revision: 0,
             calibration_snapshot: None,
+            analysis_results: Default::default(),
         }
     }
 
@@ -24,9 +26,11 @@ impl TGASeries {
     pub fn push_from_file_with_meta(
         &mut self,
         path: &Path,
-        meta: ExperimentMeta,
+        mut meta: ExperimentMeta,
     ) -> Result<(), TGADomainError> {
         let mut exp = TGAExperiment::from_csv_universal(path)?;
+        // The import form is reused between files; every raw-file import is a new source.
+        meta.identity = uuid::Uuid::new_v4().to_string();
         exp.meta = meta;
         self.push(exp)
     }
@@ -87,6 +91,16 @@ impl TGASeries {
 
     pub fn push(&mut self, exp: TGAExperiment) -> Result<(), TGADomainError> {
         self.ensure_experiment_id_is_available(&exp.meta.id, None)?;
+        if self
+            .experiments
+            .iter()
+            .any(|existing| existing.meta.identity == exp.meta.identity)
+        {
+            return Err(TGADomainError::InvalidOperation(format!(
+                "Experiment identity '{}' already exists in this series",
+                exp.meta.identity
+            )));
+        }
         let index = self.experiments.len();
         let id = exp.meta.id.clone();
         self.experiments.push(exp);

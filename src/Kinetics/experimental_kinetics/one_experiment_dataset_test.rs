@@ -152,6 +152,365 @@ pub mod tests {
     }
 
     #[test]
+    fn preview_rows_page_preserves_source_indices_nulls_and_alignment() {
+        let mut dataset = ds_from_csv(&make_csv(5, 151));
+        dataset.frame = df!(
+            "time" => [0.0, 1.0, 2.0, 3.0, 4.0],
+            "mass" => [Some(10.0), None, Some(8.0), Some(7.0), Some(6.0)],
+            "temperature" => [Some(300.0), Some(301.0), None, Some(303.0), Some(304.0)]
+        )
+        .unwrap()
+        .lazy();
+
+        let page = dataset
+            .preview_rows_page(&["time", "mass", "temperature"], 1, 3)
+            .unwrap();
+
+        assert_eq!(page.row_indices, vec![1, 2, 3]);
+        assert_eq!(page.columns["time"], vec![Some(1.0), Some(2.0), Some(3.0)]);
+        assert_eq!(page.columns["mass"], vec![None, Some(8.0), Some(7.0)]);
+        assert_eq!(
+            page.columns["temperature"],
+            vec![Some(301.0), None, Some(303.0)]
+        );
+    }
+
+    #[test]
+    fn preview_rows_page_handles_end_and_empty_ranges() {
+        let csv = make_csv(3, 152);
+        let dataset = ds_from_csv(&csv);
+
+        let past_end = dataset.preview_rows_page(&["time", "mass"], 10, 5).unwrap();
+        assert!(past_end.row_indices.is_empty());
+        assert!(past_end.columns["time"].is_empty());
+        assert!(past_end.columns["mass"].is_empty());
+
+        let empty = dataset.preview_rows_page(&["time", "mass"], 1, 0).unwrap();
+        assert_eq!(empty.row_indices, Vec::<usize>::new());
+        assert!(empty.columns["time"].is_empty());
+        assert!(empty.columns["mass"].is_empty());
+    }
+
+    #[test]
+    fn numeric_search_walks_forward_and_backward_without_wrapping() {
+        let csv = make_csv(5, 153);
+        let mut dataset = ds_from_csv(&csv);
+        dataset.frame = df!(
+            "time" => [0.0, 1.0, 2.0, 3.0, 4.0],
+            "mass" => [10.0, 4.0, 10.05, 10.2, 10.0]
+        )
+        .unwrap()
+        .lazy();
+
+        let first = dataset
+            .find_numeric_row("mass", 10.0, 0.1, None, RowSearchDirection::Forward)
+            .unwrap()
+            .unwrap();
+        assert_eq!(
+            first,
+            NumericRowMatch {
+                row_index: 0,
+                value: 10.0
+            }
+        );
+
+        let next = dataset
+            .find_numeric_row(
+                "mass",
+                10.0,
+                0.1,
+                Some(first.row_index),
+                RowSearchDirection::Forward,
+            )
+            .unwrap()
+            .unwrap();
+        assert_eq!(
+            next,
+            NumericRowMatch {
+                row_index: 2,
+                value: 10.05
+            }
+        );
+
+        let previous = dataset
+            .find_numeric_row("mass", 10.0, 0.1, Some(4), RowSearchDirection::Backward)
+            .unwrap()
+            .unwrap();
+        assert_eq!(
+            previous,
+            NumericRowMatch {
+                row_index: 2,
+                value: 10.05
+            }
+        );
+
+        assert!(
+            dataset
+                .find_numeric_row("mass", 10.0, 0.1, Some(0), RowSearchDirection::Backward,)
+                .unwrap()
+                .is_none()
+        );
+        assert!(
+            dataset
+                .find_numeric_row("mass", 10.0, 0.1, Some(4), RowSearchDirection::Forward,)
+                .unwrap()
+                .is_none()
+        );
+    }
+
+    #[test]
+    fn numeric_search_rejects_invalid_parameters_and_ignores_nulls() {
+        let csv = make_csv(4, 154);
+        let mut dataset = ds_from_csv(&csv);
+        dataset.frame = df!(
+            "time" => [0.0, 1.0, 2.0, 3.0],
+            "mass" => [None, Some(10.05), Some(f64::NAN), Some(9.0)]
+        )
+        .unwrap()
+        .lazy();
+
+        let found = dataset
+            .find_numeric_row("mass", 10.0, 0.1, None, RowSearchDirection::Forward)
+            .unwrap()
+            .unwrap();
+        assert_eq!(found.row_index, 1);
+        assert_eq!(found.value, 10.05);
+        assert!(
+            dataset
+                .find_numeric_row(
+                    "mass",
+                    f64::INFINITY,
+                    0.1,
+                    None,
+                    RowSearchDirection::Forward
+                )
+                .is_err()
+        );
+        assert!(
+            dataset
+                .find_numeric_row("mass", 10.0, -0.1, None, RowSearchDirection::Forward)
+                .is_err()
+        );
+    }
+
+    #[test]
+    fn deleting_source_rows_keeps_columns_aligned_and_can_be_undone() {
+        let csv = make_csv(5, 155);
+        let mut dataset = ds_from_csv(&csv);
+        dataset.frame = df!(
+            "time" => [0.0, 1.0, 2.0, 3.0, 4.0],
+            "mass" => [Some(10.0), None, Some(8.0), Some(7.0), Some(6.0)],
+            "temperature" => [Some(300.0), Some(301.0), None, Some(303.0), Some(304.0)]
+        )
+        .unwrap()
+        .lazy();
+        let original_history_len = dataset.history_of_operations.vector_of_operations.len();
+
+        dataset.delete_rows_by_index(&[3, 1]).unwrap();
+        let reduced = dataset.frame.clone().collect().unwrap();
+        assert_eq!(reduced.height(), 3);
+        assert_eq!(
+            reduced
+                .column("time")
+                .unwrap()
+                .f64()
+                .unwrap()
+                .into_no_null_iter()
+                .collect::<Vec<_>>(),
+            vec![0.0, 2.0, 4.0]
+        );
+        assert_eq!(
+            reduced
+                .column("mass")
+                .unwrap()
+                .f64()
+                .unwrap()
+                .iter()
+                .collect::<Vec<_>>(),
+            vec![Some(10.0), Some(8.0), Some(6.0)]
+        );
+        assert_eq!(
+            reduced
+                .column("temperature")
+                .unwrap()
+                .f64()
+                .unwrap()
+                .iter()
+                .collect::<Vec<_>>(),
+            vec![Some(300.0), None, Some(304.0)]
+        );
+        assert!(
+            dataset
+                .history_of_operations
+                .feed_text()
+                .contains("delete_rows_by_index")
+        );
+        assert_eq!(dataset.undo_depth(), 1);
+
+        dataset.undo_last().unwrap();
+        assert_eq!(dataset.frame.clone().collect().unwrap().height(), 5);
+        assert!(dataset.history_of_operations.vector_of_operations.len() > original_history_len);
+    }
+
+    #[test]
+    fn invalid_row_deletion_is_rejected_without_changing_frame_or_history() {
+        let csv = make_csv(3, 156);
+        let mut dataset = ds_from_csv(&csv);
+        let original_history_len = dataset.history_of_operations.vector_of_operations.len();
+
+        assert!(dataset.delete_rows_by_index(&[]).is_err());
+        assert!(dataset.delete_rows_by_index(&[1, 1]).is_err());
+        assert!(dataset.delete_rows_by_index(&[3]).is_err());
+
+        assert_eq!(dataset.frame.clone().collect().unwrap().height(), 3);
+        assert_eq!(
+            dataset.history_of_operations.vector_of_operations.len(),
+            original_history_len
+        );
+        assert_eq!(dataset.undo_depth(), 0);
+    }
+
+    #[test]
+    fn replacing_one_numeric_cell_preserves_other_values_and_can_be_undone() {
+        let csv = make_csv(4, 157);
+        let mut dataset = ds_from_csv(&csv);
+        dataset.frame = df!(
+            "time" => [0.0, 1.0, 2.0, 3.0],
+            "mass" => [Some(10.0), Some(9.0), None, Some(7.0)],
+            "temperature" => [300.0, 301.0, 302.0, 303.0]
+        )
+        .unwrap()
+        .lazy();
+
+        dataset
+            .replace_numeric_cell_at_row("mass", 1, 9.0, 8.5)
+            .unwrap();
+        let updated = dataset.frame.clone().collect().unwrap();
+        assert_eq!(
+            updated
+                .column("mass")
+                .unwrap()
+                .f64()
+                .unwrap()
+                .iter()
+                .collect::<Vec<_>>(),
+            vec![Some(10.0), Some(8.5), None, Some(7.0)]
+        );
+        assert_eq!(
+            updated
+                .column("temperature")
+                .unwrap()
+                .f64()
+                .unwrap()
+                .into_no_null_iter()
+                .collect::<Vec<_>>(),
+            vec![300.0, 301.0, 302.0, 303.0]
+        );
+        assert!(
+            dataset
+                .history_of_operations
+                .feed_text()
+                .contains("replace_numeric_cell_at_row")
+        );
+        assert_eq!(dataset.undo_depth(), 1);
+
+        dataset.undo_last().unwrap();
+        let restored = dataset.frame.clone().collect().unwrap();
+        assert_eq!(
+            restored
+                .column("mass")
+                .unwrap()
+                .f64()
+                .unwrap()
+                .iter()
+                .collect::<Vec<_>>(),
+            vec![Some(10.0), Some(9.0), None, Some(7.0)]
+        );
+    }
+
+    #[test]
+    fn cell_replacement_rejects_stale_values_and_invalid_targets_without_mutation() {
+        let csv = make_csv(3, 158);
+        let mut dataset = ds_from_csv(&csv);
+        let original_history_len = dataset.history_of_operations.vector_of_operations.len();
+
+        assert!(
+            dataset
+                .replace_numeric_cell_at_row("mass", 1, 999.0, 8.0)
+                .is_err()
+        );
+        assert!(
+            dataset
+                .replace_numeric_cell_at_row("mass", 3, 10.0, 8.0)
+                .is_err()
+        );
+        assert!(
+            dataset
+                .replace_numeric_cell_at_row("mass", 1, 10.0, f64::NAN)
+                .is_err()
+        );
+
+        assert_eq!(dataset.frame.clone().collect().unwrap().height(), 3);
+        assert_eq!(
+            dataset.history_of_operations.vector_of_operations.len(),
+            original_history_len
+        );
+        assert_eq!(dataset.undo_depth(), 0);
+    }
+
+    #[test]
+    fn full_column_tsv_preserves_source_rows_nulls_and_units() {
+        let mut dataset = ds_from_csv(&make_csv(3, 159));
+        dataset.frame = df!(
+            "time" => [0.0, 1.0, 2.0],
+            "mass" => [Some(10.0), None, Some(8.25)],
+            "temperature" => [300.0, 301.0, 302.0]
+        )
+        .unwrap()
+        .lazy();
+        dataset.schema.columns.get_mut("mass").unwrap().unit = Unit::Milligram;
+
+        let (tsv, row_count) = dataset.numeric_column_tsv("mass").unwrap();
+
+        assert_eq!(row_count, 3);
+        assert_eq!(
+            tsv,
+            "source_row\tmass [Milligram]\n0\t10\n1\tnull\n2\t8.25\n"
+        );
+        assert!(dataset.numeric_column_tsv("missing").is_err());
+    }
+
+    #[test]
+    fn numeric_column_diagnostics_count_invalid_values_and_time_order_issues() {
+        let mut dataset = ds_from_csv(&make_csv(7, 160));
+        dataset.frame = df!(
+            "time" => [Some(0.0), Some(1.0), Some(1.0), Some(0.5), Some(f64::NAN), Some(f64::INFINITY), None],
+            "mass" => [10.0, 9.0, 8.0, 7.0, 6.0, 5.0, 4.0]
+        )
+        .unwrap()
+        .lazy();
+
+        let report = dataset.numeric_column_diagnostics("time").unwrap();
+        assert_eq!(report.row_count, 7);
+        assert_eq!(report.finite_count, 4);
+        assert_eq!(report.null_count, 1);
+        assert_eq!(report.nan_count, 1);
+        assert_eq!(report.infinite_count, 1);
+        assert_eq!(report.finite_min, Some(0.0));
+        assert_eq!(report.finite_max, Some(1.0));
+        let order = report.time_order.unwrap();
+        assert_eq!(order.duplicate_count, 1);
+        assert_eq!(order.decreasing_count, 1);
+        assert_eq!(order.duplicate_examples[0].index, 2);
+        assert_eq!(order.decreasing_examples[0].index, 3);
+
+        let mass_report = dataset.numeric_column_diagnostics("mass").unwrap();
+        assert!(mass_report.time_order.is_none());
+        assert_eq!(mass_report.finite_min, Some(4.0));
+        assert_eq!(mass_report.finite_max, Some(10.0));
+    }
+
+    #[test]
     fn domain_error_context_keeps_typed_source() {
         let error = TGADomainError::NoConvergence {
             method: "test solver".into(),
@@ -531,6 +890,33 @@ pub mod tests {
         let y = ds.get_y_as_vec().unwrap();
         assert_eq!(x.len(), y.len());
         assert!(x.iter().all(|&t| t < 5.0 || t > 50.0));
+    }
+
+    #[test]
+    fn vector_getters_reject_nulls_instead_of_compacting_rows() {
+        let csv = make_csv(40, 7101);
+        let mut ds = ds_from_csv(&csv)
+            .set_oneframeplot_x("time")
+            .unwrap()
+            .set_oneframeplot_y("mass")
+            .unwrap();
+        let mut frame = ds.frame.clone().collect().unwrap();
+        let mut mass = frame
+            .column("mass")
+            .unwrap()
+            .f64()
+            .unwrap()
+            .iter()
+            .collect::<Vec<_>>();
+        mass[7] = None;
+        frame
+            .with_column(Series::new("mass".into(), mass).into())
+            .unwrap();
+        ds.frame = frame.lazy();
+
+        assert!(ds.get_mass().is_err());
+        assert!(ds.get_y_as_vec().is_err());
+        assert_eq!(ds.frame.clone().collect().unwrap().height(), 40);
     }
 
     #[test]
@@ -1597,6 +1983,57 @@ pub mod tests {
     }
 
     #[test]
+    fn optional_numeric_column_keeps_nulls_row_aligned_and_is_undoable() {
+        let csv = make_csv(3, 719);
+        let ds = ds_from_csv(&csv);
+        let updated = ds
+            .add_optional_column_from_vec(
+                "fit_signal",
+                Unit::Milligram,
+                ColumnNature::FittedCurve,
+                vec![Some(1.0), None, Some(3.0)],
+            )
+            .unwrap();
+        assert_eq!(
+            updated.numeric_column_values_with_nulls("fit_signal").unwrap(),
+            vec![Some(1.0), None, Some(3.0)]
+        );
+        assert_eq!(updated.frame.clone().collect().unwrap().height(), 3);
+        assert!(updated
+            .history_of_operations
+            .feed_text()
+            .contains("add_optional_column_from_vec"));
+
+        let mut restored = updated;
+        restored.undo_last().unwrap();
+        assert!(!restored.schema.columns.contains_key("fit_signal"));
+        assert_eq!(restored.frame.collect().unwrap().height(), 3);
+    }
+
+    #[test]
+    fn optional_numeric_column_rejects_length_mismatch_and_non_finite_values() {
+        let csv = make_csv(3, 720);
+        let ds = ds_from_csv(&csv);
+        assert!(ds
+            .clone()
+            .add_optional_column_from_vec(
+                "bad_length",
+                Unit::Dimensionless,
+                ColumnNature::FittedCurve,
+                vec![Some(1.0), Some(2.0)],
+            )
+            .is_err());
+        assert!(ds
+            .add_optional_column_from_vec(
+                "bad_value",
+                Unit::Dimensionless,
+                ColumnNature::FittedCurve,
+                vec![Some(1.0), Some(f64::INFINITY), None],
+            )
+            .is_err());
+    }
+
+    #[test]
     fn csv_with_units_accepts_partial_primary_bindings() {
         let csv = tempfile::NamedTempFile::new().unwrap();
         std::fs::write(
@@ -2651,5 +3088,253 @@ pub mod tests {
         );
         assert_eq!(dataset.undo_depth(), undo_depth);
         assert!(dataset.schema.mass.is_some());
+    }
+
+    #[test]
+    fn formula_column_evaluates_x_and_preserves_existing_bindings() {
+        let csv = make_csv(12, 2028);
+        let dataset = ds_from_csv(&csv);
+        let mut result = dataset
+            .add_formula_column(
+                "twice_time",
+                "time",
+                "2*x + 1",
+                Unit::Second,
+                ColumnNature::Unknown,
+            )
+            .unwrap();
+
+        let values = result.materialize("time", &["twice_time"]).unwrap().columns["twice_time"]
+            .as_ref()
+            .clone();
+        assert_eq!(values[0], 1.0);
+        assert_eq!(values[1], 1.2);
+        assert_eq!(result.schema.time.as_deref(), Some("time"));
+        assert_eq!(result.schema.mass.as_deref(), Some("mass"));
+        assert_eq!(result.schema.columns["twice_time"].unit, Unit::Second);
+        assert_eq!(
+            result.schema.columns["twice_time"].nature,
+            ColumnNature::Unknown
+        );
+        assert!(
+            result
+                .column_provenance_text("twice_time")
+                .is_some_and(|text| text.contains("formula(x=time, y=2*x + 1)"))
+        );
+        assert_eq!(
+            result
+                .history_of_operations
+                .vector_of_operations
+                .last()
+                .unwrap()
+                .operation_name,
+            "formula_column"
+        );
+        result.undo_last().unwrap();
+        assert!(!result.schema.columns.contains_key("twice_time"));
+        assert_eq!(result.schema.mass.as_deref(), Some("mass"));
+    }
+
+    #[test]
+    fn invalid_formula_returns_typed_error_without_mutating_dataset() {
+        let csv = make_csv(12, 2029);
+        let dataset = ds_from_csv(&csv);
+        let undo_depth = dataset.undo_depth();
+        let error = match dataset.clone().add_formula_column(
+            "bad_formula",
+            "time",
+            "x + (",
+            Unit::Unknown,
+            ColumnNature::Unknown,
+        ) {
+            Ok(_) => panic!("invalid formula unexpectedly succeeded"),
+            Err(error) => error,
+        };
+
+        assert!(matches!(error, TGADomainError::InvalidFormula { .. }));
+        assert_eq!(dataset.undo_depth(), undo_depth);
+        assert!(!dataset.schema.columns.contains_key("bad_formula"));
+    }
+
+    #[test]
+    fn formula_column_rejects_incompatible_role_unit() {
+        let csv = make_csv(12, 2031);
+        let dataset = ds_from_csv(&csv);
+        let error = match dataset.clone().add_formula_column(
+            "mislabelled_mass",
+            "time",
+            "x",
+            Unit::Second,
+            ColumnNature::Mass,
+        ) {
+            Ok(_) => panic!("incompatible mass unit unexpectedly succeeded"),
+            Err(error) => error,
+        };
+
+        assert!(matches!(error, TGADomainError::IncompatibleUnits { .. }));
+        assert!(!dataset.schema.columns.contains_key("mislabelled_mass"));
+    }
+
+    #[test]
+    fn non_finite_formula_result_returns_typed_error_without_mutating_dataset() {
+        let csv = make_csv(12, 2030);
+        let dataset = ds_from_csv(&csv);
+        let error = match dataset.clone().add_formula_column(
+            "reciprocal_time",
+            "time",
+            "1/x",
+            Unit::PerSecond,
+            ColumnNature::Unknown,
+        ) {
+            Ok(_) => panic!("non-finite formula unexpectedly succeeded"),
+            Err(error) => error,
+        };
+
+        assert!(matches!(
+            error,
+            TGADomainError::FormulaEvaluationFailed {
+                row_index: 0,
+                x_value: 0.0,
+                ..
+            }
+        ));
+        assert!(!dataset.schema.columns.contains_key("reciprocal_time"));
+    }
+
+    #[test]
+    fn multi_column_formula_evaluates_and_records_every_source() {
+        let dataset = TGADataset::create_from_synthetic_data(&VirtualTGA {
+            time: vec![0.0, 1.0, 2.0],
+            temperature: vec![300.0, 301.0, 302.0],
+            mass: vec![10.0, 9.0, 8.0],
+        })
+        .unwrap();
+        let mut result = dataset
+            .add_formula_column_from_columns(
+                "combined",
+                &[("t".into(), "time".into()), ("m".into(), "mass".into())],
+                "t + 2*m",
+                Unit::Dimensionless,
+                ColumnNature::Unknown,
+            )
+            .unwrap();
+
+        assert_eq!(
+            result
+                .column_as_array1("combined")
+                .unwrap()
+                .as_slice()
+                .unwrap(),
+            &[20.0, 19.0, 18.0]
+        );
+        let provenance = result.column_provenance_text("combined").unwrap();
+        assert!(provenance.contains("formula(inputs=[t=time, m=mass], y=t + 2*m)"));
+        assert!(provenance.contains("time"));
+        assert!(provenance.contains("mass"));
+        assert_eq!(result.schema.mass.as_deref(), Some("mass"));
+        assert_eq!(
+            result
+                .history_of_operations
+                .vector_of_operations
+                .last()
+                .unwrap()
+                .description,
+            "Created 'combined' from [t=time, m=mass] using t + 2*m"
+        );
+
+        result.undo_last().unwrap();
+        assert!(!result.schema.columns.contains_key("combined"));
+    }
+
+    #[test]
+    fn multi_column_formula_rejects_undeclared_and_duplicate_variables_atomically() {
+        let dataset = TGADataset::create_from_synthetic_data(&VirtualTGA {
+            time: vec![0.0, 1.0],
+            temperature: vec![300.0, 301.0],
+            mass: vec![10.0, 9.0],
+        })
+        .unwrap();
+        let undo_depth = dataset.undo_depth();
+
+        let mismatch = dataset
+            .clone()
+            .add_formula_column_from_columns(
+                "bad_formula",
+                &[("t".into(), "time".into())],
+                "t + m",
+                Unit::Unknown,
+                ColumnNature::Unknown,
+            )
+            .unwrap_err();
+        assert!(matches!(mismatch, TGADomainError::InvalidFormula { .. }));
+
+        let duplicate = dataset
+            .clone()
+            .add_formula_column_from_columns(
+                "bad_formula",
+                &[("t".into(), "time".into()), ("t".into(), "mass".into())],
+                "t + 1",
+                Unit::Unknown,
+                ColumnNature::Unknown,
+            )
+            .unwrap_err();
+        assert!(matches!(duplicate, TGADomainError::InvalidFormula { .. }));
+        assert_eq!(dataset.undo_depth(), undo_depth);
+        assert!(!dataset.schema.columns.contains_key("bad_formula"));
+    }
+
+    #[test]
+    fn multi_column_formula_rejects_null_inputs_and_non_finite_results_without_mutation() {
+        let mut dataset = TGADataset::create_from_synthetic_data(&VirtualTGA {
+            time: vec![0.0, 1.0, 2.0],
+            temperature: vec![300.0, 301.0, 302.0],
+            mass: vec![10.0, 9.0, 8.0],
+        })
+        .unwrap();
+        dataset.frame = df!(
+            "time" => [0.0, 1.0, 2.0],
+            "temperature" => [300.0, 301.0, 302.0],
+            "mass" => [Some(10.0), None, Some(8.0)]
+        )
+        .unwrap()
+        .lazy();
+        let inputs = [("t".into(), "time".into()), ("m".into(), "mass".into())];
+        let null_error = dataset
+            .clone()
+            .add_formula_column_from_columns(
+                "combined",
+                &inputs,
+                "t + m",
+                Unit::Unknown,
+                ColumnNature::Unknown,
+            )
+            .unwrap_err();
+        assert!(matches!(
+            null_error,
+            TGADomainError::InvalidColumnValues { .. }
+        ));
+
+        dataset.frame = df!(
+            "time" => [0.0, 1.0, 2.0],
+            "temperature" => [300.0, 301.0, 302.0],
+            "mass" => [10.0, 9.0, 8.0]
+        )
+        .unwrap()
+        .lazy();
+        let non_finite_error = dataset
+            .clone()
+            .add_formula_column_from_columns(
+                "combined",
+                &[("t".into(), "time".into())],
+                "1/t",
+                Unit::Unknown,
+                ColumnNature::Unknown,
+            )
+            .unwrap_err();
+        assert!(matches!(
+            non_finite_error,
+            TGADomainError::FormulaEvaluationFailedForVariables { .. }
+        ));
+        assert!(!dataset.schema.columns.contains_key("combined"));
     }
 }

@@ -76,9 +76,25 @@ use std::time::Instant;
 use tabled::builder::Builder;
 use tabled::settings::Style;
 
+fn adjacent_finite_differences(values: &[Option<f64>]) -> Vec<f64> {
+    values
+        .windows(2)
+        .filter_map(|pair| match pair {
+            [Some(left), Some(right)] if left.is_finite() && right.is_finite() => {
+                Some(right - left)
+            }
+            _ => None,
+        })
+        .collect()
+}
+
 impl TGADataset {
     //================================================================
     // GETTERS
+
+    fn collect_bound_column_without_nulls(&self, column: &str) -> Result<Vec<f64>, TGADomainError> {
+        Ok(self.column_as_array1(column)?.to_vec())
+    }
 
     /// Получение значений времени
     pub fn get_time(&self) -> Result<Vec<f64>, TGADomainError> {
@@ -87,15 +103,7 @@ impl TGADataset {
             .time
             .as_ref()
             .ok_or(TGADomainError::TimeNotBound)?;
-        println!("\n column: {} ", time_col);
-        let df = self
-            .frame
-            .clone()
-            .collect()
-            .map_err(TGADomainError::PolarsError)?;
-        let series = df.column(&time_col).map_err(TGADomainError::PolarsError)?;
-        let f64_series = series.f64().map_err(TGADomainError::PolarsError)?;
-        Ok(f64_series.into_no_null_iter().collect())
+        self.collect_bound_column_without_nulls(time_col)
     }
 
     /// Получение значений массы
@@ -105,15 +113,7 @@ impl TGADataset {
             .mass
             .as_ref()
             .ok_or(TGADomainError::MassNotBound)?;
-        println!("\n column: {} ", mass_col);
-        let df = self
-            .frame
-            .clone()
-            .collect()
-            .map_err(TGADomainError::PolarsError)?;
-        let series = df.column(&mass_col).map_err(TGADomainError::PolarsError)?;
-        let f64_series = series.f64().map_err(TGADomainError::PolarsError)?;
-        Ok(f64_series.into_no_null_iter().collect())
+        self.collect_bound_column_without_nulls(mass_col)
     }
 
     /// Получение значений температуры
@@ -123,28 +123,12 @@ impl TGADataset {
             .temperature
             .as_ref()
             .ok_or(TGADomainError::TemperatureNotBound)?;
-        println!("\n column: {} ", temp_col);
-        let df = self
-            .frame
-            .clone()
-            .collect()
-            .map_err(TGADomainError::PolarsError)?;
-        let series = df.column(&temp_col).map_err(TGADomainError::PolarsError)?;
-        let f64_series = series.f64().map_err(TGADomainError::PolarsError)?;
-        Ok(f64_series.into_no_null_iter().collect())
+        self.collect_bound_column_without_nulls(temp_col)
     }
 
     /// Получение значений указанной колонки
     pub fn get_column(&self, name: &str) -> Result<Vec<f64>, TGADomainError> {
-        println!("\n column: {} ", name);
-        let df = self
-            .frame
-            .clone()
-            .collect()
-            .map_err(TGADomainError::PolarsError)?;
-        let series = df.column(name).map_err(TGADomainError::PolarsError)?;
-        let f64_series = series.f64().map_err(TGADomainError::PolarsError)?;
-        Ok(f64_series.into_no_null_iter().collect())
+        self.collect_bound_column_without_nulls(name)
     }
     /// Получение значений производной температуры
     pub fn get_dT_dt(&self) -> Result<Vec<f64>, TGADomainError> {
@@ -153,15 +137,7 @@ impl TGADataset {
             .dT_dt
             .as_ref()
             .ok_or(TGADomainError::DtDtNotFound)?;
-        println!("\n column: {} ", dT_dt_col);
-        let df = self
-            .frame
-            .clone()
-            .collect()
-            .map_err(TGADomainError::PolarsError)?;
-        let series = df.column(&dT_dt_col).map_err(TGADomainError::PolarsError)?;
-        let f64_series = series.f64().map_err(TGADomainError::PolarsError)?;
-        Ok(f64_series.into_no_null_iter().collect())
+        self.collect_bound_column_without_nulls(dT_dt_col)
     }
     /// Получение значений производной массы
     pub fn get_dm_dt(&self) -> Result<Vec<f64>, TGADomainError> {
@@ -170,15 +146,7 @@ impl TGADataset {
             .dm_dt
             .as_ref()
             .ok_or(TGADomainError::DmDtNotFound)?;
-        println!("\n column: {} ", dm_dt_col);
-        let df = self
-            .frame
-            .clone()
-            .collect()
-            .map_err(TGADomainError::PolarsError)?;
-        let series = df.column(&dm_dt_col).map_err(TGADomainError::PolarsError)?;
-        let f64_series = series.f64().map_err(TGADomainError::PolarsError)?;
-        Ok(f64_series.into_no_null_iter().collect())
+        self.collect_bound_column_without_nulls(dm_dt_col)
     }
     /// Получение значений безразмерной массы
     pub fn get_alpha(&self) -> Result<Vec<f64>, TGADomainError> {
@@ -187,15 +155,7 @@ impl TGADataset {
             .alpha
             .as_ref()
             .ok_or(TGADomainError::AlphaNotFound)?;
-        println!("\n column: {} ", alpha_col);
-        let df = self
-            .frame
-            .clone()
-            .collect()
-            .map_err(TGADomainError::PolarsError)?;
-        let series = df.column(&alpha_col).map_err(TGADomainError::PolarsError)?;
-        let f64_series = series.f64().map_err(TGADomainError::PolarsError)?;
-        Ok(f64_series.into_no_null_iter().collect())
+        self.collect_bound_column_without_nulls(alpha_col)
     }
     /// Получение значений производной безразмерной массы
     pub fn get_dalpha_dt(&self) -> Result<Vec<f64>, TGADomainError> {
@@ -204,17 +164,7 @@ impl TGADataset {
             .dalpha_dt
             .as_ref()
             .ok_or(TGADomainError::DalphaDtNotFound)?;
-        println!("\n column: {} ", dalpha_dt_col);
-        let df = self
-            .frame
-            .clone()
-            .collect()
-            .map_err(TGADomainError::PolarsError)?;
-        let series = df
-            .column(&dalpha_dt_col)
-            .map_err(TGADomainError::PolarsError)?;
-        let f64_series = series.f64().map_err(TGADomainError::PolarsError)?;
-        Ok(f64_series.into_no_null_iter().collect())
+        self.collect_bound_column_without_nulls(dalpha_dt_col)
     }
 
     /// Получение значений степени превращения
@@ -224,15 +174,7 @@ impl TGADataset {
             .eta
             .as_ref()
             .ok_or(TGADomainError::EtaNotFound)?;
-        println!("\n column: {} ", eta_col);
-        let df = self
-            .frame
-            .clone()
-            .collect()
-            .map_err(TGADomainError::PolarsError)?;
-        let series = df.column(&eta_col).map_err(TGADomainError::PolarsError)?;
-        let f64_series = series.f64().map_err(TGADomainError::PolarsError)?;
-        Ok(f64_series.into_no_null_iter().collect())
+        self.collect_bound_column_without_nulls(eta_col)
     }
     /// Получение значений производной степени превращения
     pub fn get_deta_dt(&self) -> Result<Vec<f64>, TGADomainError> {
@@ -241,17 +183,7 @@ impl TGADataset {
             .deta_dt
             .as_ref()
             .ok_or(TGADomainError::DetaDtNotFound)?;
-        println!("\n column: {} ", deta_dt_col);
-        let df = self
-            .frame
-            .clone()
-            .collect()
-            .map_err(TGADomainError::PolarsError)?;
-        let series = df
-            .column(&deta_dt_col)
-            .map_err(TGADomainError::PolarsError)?;
-        let f64_series = series.f64().map_err(TGADomainError::PolarsError)?;
-        Ok(f64_series.into_no_null_iter().collect())
+        self.collect_bound_column_without_nulls(deta_dt_col)
     }
 
     //================================================================
@@ -287,6 +219,144 @@ impl TGADataset {
         let mut dataset = self;
         dataset.filter_rows_inplace(predicate);
         dataset
+    }
+
+    /// Deletes complete rows by their current zero-based row indices.
+    /// The frame remains lazy; the operation is undoable through the normal snapshot stack.
+    pub fn delete_rows_by_index(&mut self, row_indices: &[usize]) -> Result<(), TGADomainError> {
+        if row_indices.is_empty() {
+            return Err(TGADomainError::InvalidOperation(
+                "No source rows were selected for deletion".to_string(),
+            ));
+        }
+
+        let mut indices = row_indices.to_vec();
+        indices.sort_unstable();
+        if indices.windows(2).any(|pair| pair[0] == pair[1]) {
+            return Err(TGADomainError::InvalidOperation(
+                "A source row index was selected more than once".to_string(),
+            ));
+        }
+
+        let row_count_frame = self
+            .frame
+            .clone()
+            .select([len().cast(DataType::UInt64).alias("row_count")])
+            .collect()?;
+        let row_count = row_count_frame
+            .column("row_count")?
+            .u64()?
+            .get(0)
+            .ok_or_else(|| {
+                TGADomainError::InvalidOperation(
+                    "Could not determine the source row count".to_string(),
+                )
+            })?;
+        let invalid_indices = indices
+            .iter()
+            .filter_map(|index| {
+                u64::try_from(*index)
+                    .ok()
+                    .filter(|index| *index >= row_count)
+                    .map(|_| *index)
+            })
+            .collect::<Vec<_>>();
+        if indices.iter().any(|index| u64::try_from(*index).is_err()) || !invalid_indices.is_empty()
+        {
+            return Err(TGADomainError::OutOfRange);
+        }
+
+        let mut row_index_name = "__deleted_source_row_index".to_string();
+        while self.schema.columns.contains_key(&row_index_name) {
+            row_index_name.push('_');
+        }
+        let row_index = col(&row_index_name).cast(DataType::UInt64);
+        let keep_row = indices.iter().try_fold(lit(true), |predicate, index| {
+            let index = u64::try_from(*index).map_err(|_| TGADomainError::OutOfRange)?;
+            Ok::<_, TGADomainError>(predicate.and(row_index.clone().neq(lit(index))))
+        })?;
+        let frame = self
+            .frame
+            .clone()
+            .with_row_index(row_index_name.clone(), None)
+            .filter(keep_row)
+            .drop(cols([row_index_name.as_str()]));
+
+        self.push_undo_snapshot();
+        self.log_operation(
+            "delete_rows_by_index",
+            AffectedColumns::All,
+            None,
+            format!("Deleted {} source row(s): {:?}", indices.len(), indices),
+            false,
+        );
+        self.frame = frame;
+        Ok(())
+    }
+
+    /// Replaces one numeric cell at a source-row index without materializing the frame.
+    /// The expected value guards against applying a stale search result to another cell.
+    pub fn replace_numeric_cell_at_row(
+        &mut self,
+        column: &str,
+        row_index: usize,
+        expected_value: f64,
+        replacement_value: f64,
+    ) -> Result<(), TGADomainError> {
+        if !expected_value.is_finite() || !replacement_value.is_finite() {
+            return Err(TGADomainError::InvalidOperation(
+                "Cell values must be finite numbers".to_string(),
+            ));
+        }
+        if !self.schema.columns.contains_key(column) {
+            return Err(TGADomainError::ColumnNotFound(column.to_string()));
+        }
+
+        let row_index_u64 = u64::try_from(row_index).map_err(|_| TGADomainError::OutOfRange)?;
+        let mut row_index_name = "__replace_source_row_index".to_string();
+        while self.schema.columns.contains_key(&row_index_name) {
+            row_index_name.push('_');
+        }
+        let row_index_expr = col(&row_index_name).cast(DataType::UInt64);
+        let current_cell = self
+            .frame
+            .clone()
+            .with_row_index(row_index_name.clone(), None)
+            .filter(row_index_expr.clone().eq(lit(row_index_u64)))
+            .select([col(column).first().alias("current_value")])
+            .collect()?;
+        let current_value = current_cell
+            .column("current_value")?
+            .f64()?
+            .get(0)
+            .ok_or(TGADomainError::OutOfRange)?;
+        if !current_value.is_finite() || current_value.to_bits() != expected_value.to_bits() {
+            return Err(TGADomainError::InvalidOperation(format!(
+                "Cell '{column}' at source row {row_index} no longer contains the searched value"
+            )));
+        }
+
+        let replacement_expr = when(row_index_expr.eq(lit(row_index_u64)))
+            .then(lit(replacement_value))
+            .otherwise(col(column))
+            .alias(column);
+        let frame = self
+            .frame
+            .clone()
+            .with_row_index(row_index_name.clone(), None)
+            .with_column(replacement_expr.clone())
+            .drop(cols([row_index_name.as_str()]));
+
+        self.push_undo_snapshot();
+        self.log_operation(
+            "replace_numeric_cell_at_row",
+            AffectedColumns::Specific(vec![column.to_string()]),
+            Some(replacement_expr),
+            format!("Replaced {column}[{row_index}] from {expected_value} to {replacement_value}",),
+            false,
+        );
+        self.frame = frame;
+        Ok(())
     }
 
     pub(crate) fn filter_rows_inplace(&mut self, predicate: Expr) {
@@ -468,10 +538,19 @@ impl TGADataset {
             right = right.max(r);
         }
 
+        if left.saturating_add(right) >= df.height() && df.height() > 0 {
+            return Err(TGADomainError::InvalidOperation(format!(
+                "Cannot trim null edges: no rows remain ({} leading + {} trailing null rows in a frame of {})",
+                left,
+                right,
+                df.height()
+            )));
+        }
+
         self.push_undo_snapshot();
         self.frame = self
             .frame
-            .slice(left as i64, (df.height() - left - right) as u32);
+            .slice(left as i64, df.height().saturating_sub(left + right) as u32);
 
         self.log_operation(
             "trim_null_edges",
@@ -516,14 +595,24 @@ impl TGADataset {
             right = right.max(r);
         }
 
+        if left.saturating_add(right) >= df.height() && df.height() > 0 {
+            return Err(TGADomainError::InvalidOperation(format!(
+                "Cannot trim null edges for columns {:?}: no rows remain ({} leading + {} trailing null rows in a frame of {})",
+                cols_to_trim,
+                left,
+                right,
+                df.height()
+            )));
+        }
+
         self.push_undo_snapshot();
         self.frame = self
             .frame
-            .slice(left as i64, (df.height() - left - right) as u32);
+            .slice(left as i64, df.height().saturating_sub(left + right) as u32);
 
         self.log_operation(
             "trim_null_edges_for_columns",
-            AffectedColumns::Specific(cols_to_trim.iter().map(|s| s.to_string()).collect()),
+            AffectedColumns::All,
             None,
             format!(
                 "Trimmed {} null rows from left, {} from right for {} columns",
@@ -2036,17 +2125,25 @@ impl TGADataset {
                 column: col.to_string(),
                 actual_type,
             })?;
-            // Nulls can be expected at derivative/resampling edges; summarize
-            // the observed values while rejecting non-finite numeric samples.
-            let values: Vec<f64> = s.into_no_null_iter().collect();
+            // Nulls can be expected at derivative/resampling edges. Preserve
+            // their positions for local differences so gaps are never bridged.
+            let optional_values: Vec<Option<f64>> = s.iter().collect();
+            let values: Vec<f64> = optional_values.iter().flatten().copied().collect();
             if values.is_empty() {
                 return Err(TGADomainError::EmptyColumn(col.to_string()));
             }
-            if values.iter().any(|value| !value.is_finite()) {
+            let non_finite_indices = optional_values
+                .iter()
+                .enumerate()
+                .filter_map(|(index, value)| {
+                    value.filter(|value| !value.is_finite()).map(|_| index)
+                })
+                .collect::<Vec<_>>();
+            if !non_finite_indices.is_empty() {
                 return Err(TGADomainError::InvalidColumnValues {
                     column: col.to_string(),
                     details: "statistics require finite values".into(),
-                    indices: Vec::new(),
+                    indices: non_finite_indices,
                 });
             }
 
@@ -2055,13 +2152,20 @@ impl TGADataset {
                 / values.len() as f64)
                 .sqrt();
 
-            let diffs: Vec<f64> = values.windows(2).map(|w| w[1] - w[0]).collect();
-            let noise = diffs.iter().map(|v| v.powi(2)).sum::<f64>().sqrt() / diffs.len() as f64;
+            let diffs = adjacent_finite_differences(&optional_values);
+            let noise = if diffs.is_empty() {
+                0.0
+            } else {
+                diffs.iter().map(|value| value.powi(2)).sum::<f64>().sqrt()
+                    / diffs.len() as f64
+            };
 
             println!(
-                "Column '{}': n={}, mean={:.4}, std={:.4}, diff_noise={:.4}",
+                "Column '{}': n={}, missing={}, adjacent_pairs={}, mean={:.4}, std={:.4}, diff_noise={:.4}",
                 col,
                 values.len(),
+                optional_values.len() - values.len(),
+                diffs.len(),
                 mean,
                 std,
                 noise
@@ -2183,6 +2287,71 @@ impl TGADataset {
     }
 }
 
+#[cfg(test)]
+mod nullable_statistics_tests {
+    use super::{adjacent_finite_differences, column_stats};
+    use polars::prelude::*;
+
+    #[test]
+    fn difference_statistic_does_not_bridge_null_gaps() {
+        let differences = adjacent_finite_differences(&[
+            Some(0.0),
+            Some(1.0),
+            None,
+            Some(100.0),
+            Some(101.0),
+        ]);
+
+        assert_eq!(differences, vec![1.0, 1.0]);
+    }
+
+    #[test]
+    fn column_stats_reports_missing_values_instead_of_hiding_them() {
+        let frame = DataFrame::new(
+            5,
+            vec![
+                Series::new(
+                    "signal".into(),
+                    vec![Some(1.0), None, Some(3.0), None, Some(5.0)],
+                )
+                .into(),
+            ],
+        )
+        .unwrap();
+
+        let stats = column_stats(&frame, "signal").unwrap();
+
+        assert_eq!(stats.valid_count, 3);
+        assert_eq!(stats.missing_count, 2);
+        assert_eq!(stats.mean, 3.0);
+        assert_eq!(stats.min, 1.0);
+        assert_eq!(stats.max, 5.0);
+    }
+
+    #[test]
+    fn column_stats_rejects_empty_and_non_finite_samples_explicitly() {
+        let all_null = DataFrame::new(
+            2,
+            vec![Series::new("signal".into(), vec![None::<f64>; 2]).into()],
+        )
+        .unwrap();
+        assert!(matches!(
+            column_stats(&all_null, "signal"),
+            Err(crate::Kinetics::experimental_kinetics::one_experiment_dataset::TGADomainError::EmptyColumn(name)) if name == "signal"
+        ));
+
+        let non_finite = DataFrame::new(
+            3,
+            vec![Series::new("signal".into(), vec![Some(1.0), Some(f64::NAN), Some(3.0)]).into()],
+        )
+        .unwrap();
+        assert!(matches!(
+            column_stats(&non_finite, "signal"),
+            Err(crate::Kinetics::experimental_kinetics::one_experiment_dataset::TGADomainError::InvalidColumnValues { indices, .. }) if indices == vec![1]
+        ));
+    }
+}
+
 #[derive(Debug, Clone)]
 pub struct ColumnStats {
     pub mean: f64,
@@ -2190,6 +2359,10 @@ pub struct ColumnStats {
     pub mad: f64,
     pub min: f64,
     pub max: f64,
+    /// Number of finite, present values used in the summary.
+    pub valid_count: usize,
+    /// Number of null rows omitted from the univariate summary.
+    pub missing_count: usize,
 }
 //use crate::Kinetics::experimental_kinetics::math::exp_kinetics_smooth_filter::extract_f64_column;
 /// Статистика по колонке
@@ -2201,16 +2374,25 @@ pub fn column_stats(df: &DataFrame, col: &str) -> Result<ColumnStats, TGADomainE
         actual_type,
     })?;
 
-    let values: Vec<f64> = s.into_no_null_iter().collect();
-    if values.is_empty() {
-        return Err(TGADomainError::EmptyColumn(col.into()));
-    }
-    if values.iter().any(|value| !value.is_finite()) {
+    let optional_values: Vec<Option<f64>> = s.iter().collect();
+    let invalid_indices = optional_values
+        .iter()
+        .enumerate()
+        .filter_map(|(index, value)| {
+            value.filter(|value| !value.is_finite()).map(|_| index)
+        })
+        .collect::<Vec<_>>();
+    if !invalid_indices.is_empty() {
         return Err(TGADomainError::InvalidColumnValues {
             column: col.into(),
             details: "statistics require finite values".into(),
-            indices: Vec::new(),
+            indices: invalid_indices,
         });
+    }
+    let missing_count = optional_values.len() - optional_values.iter().flatten().count();
+    let values: Vec<f64> = optional_values.into_iter().flatten().collect();
+    if values.is_empty() {
+        return Err(TGADomainError::EmptyColumn(col.into()));
     }
 
     let mean = values.iter().sum::<f64>() / values.len() as f64;
@@ -2227,6 +2409,8 @@ pub fn column_stats(df: &DataFrame, col: &str) -> Result<ColumnStats, TGADomainE
         mad,
         min: *sorted.first().unwrap(),
         max: *sorted.last().unwrap(),
+        valid_count: values.len(),
+        missing_count,
     })
 }
 

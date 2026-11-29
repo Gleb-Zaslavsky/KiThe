@@ -16,10 +16,6 @@ impl DataSource for SampledColumns {
     fn column_names(&self) -> Vec<String> {
         SampledColumns::column_names(self)
     }
-
-    fn len(&self) -> usize {
-        SampledColumns::len(self)
-    }
 }
 
 #[derive(Default)]
@@ -58,7 +54,11 @@ impl KiThePlotWindowState {
         }
 
         let source = model.create_data_for_plot_window()?;
-        if source.column_names().len() < 2 || source.len() == 0 {
+        let column_names = source.column_names();
+        let has_samples = column_names
+            .iter()
+            .any(|name| source.column(name).is_some_and(|values| !values.is_empty()));
+        if column_names.len() < 2 || !has_samples {
             return Err(TGAGUIError::BindingError(
                 "Not enough sampled columns to open plot redactor".to_string(),
             ));
@@ -141,6 +141,23 @@ mod tests {
         ExperimentMeta, ExperimentThermalMode,
     };
     use crate::Kinetics::experimental_kinetics::testing_mod::VirtualTGA;
+    use kithe_plot::controller::PlotController;
+
+    #[test]
+    fn editor_accepts_columns_with_different_lengths() {
+        let source = SampledColumns::new(
+            vec![vec![0.0, 1.0, 2.0, 3.0], vec![10.0, 20.0]],
+            vec!["time".into(), "short_mass".into()],
+        );
+        let mut controller = PlotController::new();
+        controller
+            .load_from_data_source(&source)
+            .expect("ragged columns should load into KiThePlot");
+
+        assert_eq!(controller.column_len("time"), Some(4));
+        assert_eq!(controller.column_len("short_mass"), Some(2));
+        assert_eq!(controller.data_summary().unwrap().max_column_len, 4);
+    }
 
     #[test]
     fn reopening_editor_preserves_the_existing_runtime_session() {

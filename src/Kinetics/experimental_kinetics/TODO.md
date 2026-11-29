@@ -1,5 +1,100 @@
 # TODO по experimental_kinetics
 
+## Coefficient Architecture: Current Status
+
+The original numbered coefficient plan below is superseded where it assumes a dedicated
+`CurveFit` result variant. The implementation now uses one generic `ParameterSet` record
+for single-experiment fits and multi-experiment methods; Arrhenius remains a derived
+analysis record, not the organizing data model.
+
+- [x] Add a typed result catalog to `TGASeries`, with stable result IDs and parent links.
+- [x] Store immutable fit snapshots: experiment/source IDs, X/Y and units, conditions,
+  formula, solver, training/excluded ranges, tolerance/iteration settings, diagnostics,
+  and every named coefficient. No frame or runtime model is duplicated.
+- [x] Persist and merge the catalog in typed series CSV v7; preserve lineage and reject
+  malformed links atomically. Catalog edits participate in the document revision.
+- [x] Render a generic grouped coefficient table and export flat one-row-per-coefficient CSV.
+- [x] Support multiple fits/ranges from one experiment and multiple coefficients per result.
+- [x] Run optional Arrhenius analysis only on explicitly typed rate coefficients with
+  compatible time units and Kelvin conditions; preserve selected result lineage.
+- [x] Store Combined kinetic analysis outputs (`m`, `n`, `Ea`) as one parameter set linked
+  to all source experiments.
+- [x] Add typed adapters for Kissinger (Ea only) and Sublimation (Ea and k0), preserving
+  the actual source experiments, settings, fit range, units, and diagnostics.
+- [x] Give each experiment an immutable identity distinct from its renameable display ID;
+  preserve it in typed-series CSV, create a fresh identity for every raw-file import, and
+  store identity plus calculation-time ID snapshots in coefficient-result source references.
+- [x] Add GUI lifecycle tests that calculate, inspect the generated record, save it to the
+  series, then Save/Open the typed document for Combined, Kissinger, and Sublimation.
+
+## Ревизия коэффициентов: открытые задачи ядра
+
+Критерии ниже уточняют границы уже реализованного каталога. Не переносить сюда изоконверсионные кривые Ea(η).
+
+- [x] **Fit производной без удаления измерений.** В `math/fitting.rs` путь подготовки X/Y
+  отклоняет первую строку с `null`, даже если это штатный край центральной разности.
+  Для обучения формировать пары из одной строки выбранных X и Y по общей маске валидности;
+  хранить соответствие исходным строкам. Не дублировать соседнюю производную, не обрезать
+  саму колонку η/α и не вызывать `drop_nulls` на всём опыте. Не превращать NaN/inf в
+  штатные пропуски. Применять границы Fit и исключённый интервал к реальным значениям X.
+  При публикации fitted-Y сохранить высоту frame и позиции строк: на пропущенных строках
+  оставить null, не выдавать восстановление за наблюдение. Явный Evaluate остаётся отдельным.
+- [x] **Регрессии выравнивания.** Получить `deta_dt` штатным дифференцированием; при N
+  исходных строках проверить N−2 пары с правильными η, коэффициенты относительно fit
+  по тем же парам вручную, обе границы и длину выходной колонки. Проверить несовпадающие
+  позиции null в X/Y, постороннюю колонку с null, ограничение диапазона и недостаток
+  пригодных пар (содержательный отказ без изменений). Отдельно проверить убывающую α:
+  ограничение возрастающего X в Fit/reconstruction не связано с null; не сортировать X
+  отдельно от Y и не менять порядок исходного frame.
+- [x] **P1. Снимок при Fit, не при Save.** Fit-session теперь хранит неизменяемые identity
+  и display-ID источника, единицы X/Y, температурные условия, диапазоны, solver и начальное
+  приближение. Обе кнопки сохранения используют этот снимок, а не текущее состояние серии.
+  GUI-регрессия: после Fit исходный опыт переименовывается, его ID повторно используется
+  другим опытом с другой температурой и меняется единица времени; сохранённая запись и
+  typed CSV round-trip по-прежнему содержат исходную identity, ID, секунды и условия расчёта.
+- [x] **P1. Целостность ссылок при merge.** При коллизии ID переназначать не только
+  `parent_result_ids`, но и `ArrheniusFitRecord.parent_fit_ids`, и каждый
+  `ArrheniusPoint.fit_result_id`. Проверить согласованность всех ссылок после импорта
+  двух каталогов с одинаковыми result-N и повторного Save/Open; ошибочный merge атомарен.
+- [x] **P1. Идентичность стадии.** У TwoExp/ThreeExp перестановка экспонент не меняет сумму.
+  Сохранять в каждой точке Arrhenius родительский fit, выбранный коэффициент и компоненту;
+  проверить серию с переставленными компонентами. Не считать один и тот же индекс доказательством
+  одной физической стадии и не назначать стадии автоматически по величине k.
+  Arrhenius records now preserve a per-fit component mapping (name, stage, source value/unit)
+  and validate it against each typed parent coefficient. GUI explicitly assigns the common
+  physical-stage label, permits component-name/index changes across fits, and stores the
+  normalized rate alongside source values. Mapping IDs are remapped during catalog merge and
+  survive typed-series CSV Save/Open; no stage is inferred from k magnitude.
+- [x] **P2. Диагностика Arrhenius.** Различать две температуры (нет остаточных степеней
+  свободы), постоянный ln(k) (R² не определён) и обычный fit. Хранить ln(A); отличать
+  непредставимое A, в том числе округление exp к нулю, от корректного положительного A.
+  Records now persist residual degrees of freedom, typed R² status, ln(A), and representable/underflow/overflow status for A; GUI and flat CSV preserve the distinction.
+- [x] **P2. Воспроизводимость.** Fit records сохраняют фактически переданное backend'у
+  начальное приближение (включая преобразованный guess VarPro); Combined сохраняет все
+  границы, число шагов сетки и уточнения; Kissinger сохраняет фактические пары β/T_peak,
+  привязанные к исходным опытам. GUI-тесты проверяют значения до и после typed CSV round-trip.
+- [x] **P2. Выдача ID после импорта.** После merge каталога со свободными result-N следующий
+  insert должен сразу получить свободный ID. Проверить пустой каталог назначения и разреженные ID.
+  Explicit `result-N` inserts and merges now advance the catalog counter; sparse-ID regression tests cover both.
+
+GUI-команды и сквозные проверки: [план GUI](../../gui/experimental_kinetics_gui/TODO.md#ревизия-коэффициентов-в-gui).
+
+## Coefficient Work: Superseded Plan
+
+The earlier DecExp-first checklist below this heading was replaced by the generic result
+catalogue design. Its unchecked items are historical and must not be read as current work.
+Isoconversional `Ea(alpha)` results continue through their separate existing pipeline and
+are explicitly outside coefficient-catalogue scope.
+
+- [x] Generic typed catalogue, snapshots, multi-coefficient records, Arrhenius analysis,
+  grouped GUI table, flat coefficient CSV, and typed-series Save/Open persistence.
+- [x] Combined, Kissinger, and Sublimation adapters; preserve only parameters actually
+  calculated by each method.
+- [x] Stable source identity distinct from display ID; persist identity and calculation-time
+  source-label snapshot.
+- [x] Complete GUI Calculate → inspect record → Save to series → typed Save/Open tests for
+  Combined, Kissinger, and Sublimation.
+
 ## Уже сделано
 - [x] Убран `unused_doc_comments` у макро-обвязок в `experiment_series_main.rs`
 - [x] Добавлен `experiment_series_core.rs` как отдельный дом для ядра `TGASeries`
@@ -175,9 +270,11 @@
 - [x] Валидировать параметры фильтров до backend-вызова: ограничения SG окна/порядка,
       число точек/узлов, LOWESS `frac`/config и минимальную длину данных.
 - [x] Явно определить и regression-тестами закрепить поведение краёв и `null`:
-      rolling mean сохраняет строки и выдаёт null для неполного окна; стандартный Hampel
-      требует null-free input, null-safe Hampel сохраняет null; SG/LOWESS/splines отвергают
-      null; SG использует nearest-value padding, Hampel копирует края.
+      rolling mean сохраняет строки и выдаёт null для неполного окна; Hampel, SG,
+      LOWESS и сплайны принимают null как границу независимых участков. SG использует
+      nearest-value padding внутри каждого участка; Hampel сохраняет края и пропуски,
+      а стратегия Drop удаляет только обнаруженные строки. NaN/Inf отклоняются как
+      некорректные значения, а не трактуются как штатные пропуски.
 - [x] Зафиксировать contract resampling: выбранные ряды оцениваются на общей сетке;
       frame сохраняет исходную высоту и дополняет resampled ряды хвостовыми null;
       единицы и природа переносятся, origin становится `NumericDerived`, активные bindings
@@ -189,6 +286,114 @@
       поведения, а не тест соответствия версий.
 - [ ] Решить судьбу локального `LSQSplines2.rs`: удалить, подключить или явно пометить
       как архивную/экспериментальную реализацию.
+
+## Совместимость фильтров и сеток
+
+Цель: любой фильтр или сглаживатель может принять результат любого другого, в том числе
+свой собственный, если выполнены математические предпосылки. Тип предыдущей операции
+не является условием допуска. Предыдущие замечания о запрете `null` описывали старое
+поведение и заменены текущим контрактом ниже. План GUI: [Math и цепочки обработки](../../gui/experimental_kinetics_gui/TODO.md#math-и-цепочки-обработки).
+
+- [ ] Завершить инвентаризацию всех входов в preprocessing: rolling mean, Hampel (включая
+  preview/Drop), SG (включая производную), LOWESS, обычные и LSQ-сплайны, EWM и прочие
+  действующие варианты. Для каждого указать входные оси, требования к сетке и размеру
+  участка, поведение границ и пропусков, выходную сетку и влияние на строки. Проверить
+  прямой API, пакетные обёртки, GUI и Golden Pipeline: контракт не должен зависеть от точки входа.
+  Реализованные null-aware пути: rolling mean, Hampel и его Drop preflight, SG, оба
+  LOWESS API, обычный/LSQ spline и `resample_all_columns`; полный аудит GUI и Golden Pipeline
+  ещё не завершён.
+- [x] Общая подготовка входов для segmented LOWESS и spline/resampling: использовать только
+  выбранные X/Y, строить общую complete-case маску и сохранять исходные индексы участков.
+  Для multi-Y расчёта валидность определяется пересечением X и всех выбранных Y; посторонние
+  колонки не влияют на результат, независимое уплотнение векторов не используется.
+- [ ] Расширить общую подготовку входов на все preprocessing entry points, проверить
+  принадлежность X и Y одной сетке, получать совместную маску и непрерывные диапазоны
+  исходных индексов.
+  Для общего результата по нескольким Y использовать пересечение по X и всем выбранным Y;
+  независимые операции не должны терять строки из-за посторонней колонки. Не уплотнять
+  векторы независимо. Число строк и число непустых значений сами по себе не доказывают выравнивания.
+- [ ] Дополнить диагностику разных причин отсутствия данных: краевые `null`, внутренние
+  разрывы, хвост заполнения после resampling и нечисловые значения. Уже реализовано:
+  null-разрывы разделяют сегменты и не склеиваются; NaN/Inf отклоняются typed-ошибкой;
+  `HampelStrategy::ReplaceWithNaN` записывает null. Не определено, как находить длительный
+  перерыв записи, когда в frame вообще нет строки. Проверены отдельно Golden Pipeline:
+  его trim теперь ориентируется только на создаваемые resampled-колонки, а не на сторонний
+  null-bearing столбец; GUI-интеграционные цепочки всё ещё требуют отдельного gate.
+- [x] Операции на прежней сетке возвращают результат на исходных позициях. Rolling mean
+  сохраняет полное trailing-окно; SG, Hampel и LOWESS обрабатывают пригодные участки
+  независимо и не используют соседей через разрыв. Hampel Drop и read-only preflight
+  используют одинаковую сегментацию и маску удаления. Недостающие значения остаются null.
+- [x] Обычные и LSQ-сплайны обучаются только на пригодных непрерывных участках и используют
+  общую выходную X-сетку для выбранных сигналов. Внутри разрыва или вне поддержки сегментов
+  выходные X/Y остаются null; исходные колонки сохраняются. Продолжение spline → SG покрыто тестом.
+- [x] Проверки длины окна и пригодности участков выполняются до фильтрации; LOWESS и SG
+  возвращают ошибку, если ни один сегмент не подходит. Обычный spline требует минимум две
+  точки в сегменте, LSQ проверяет степень и число внутренних узлов для каждого сегмента;
+  если ни один сегмент не пригоден, ошибка возникает до публикации колонок и undo snapshot.
+- [ ] Проверить монотонность X для LOWESS на каждом участке; сейчас этот случай не включён
+  в общий preflight.
+- [x] Если ни один непустой сегмент Hampel не достигает длины окна, возвращать typed error до
+  snapshot и записи результата. Короткие сегменты рядом с пригодными остаются без изменений
+  и отражаются в warn-логе.
+- [x] Защитить `trim_null_edges` и `trim_null_edges_for_columns` от непересекающихся валидных
+  диапазонов: отказ происходит до History/undo/frame mutation. Целевой trim срезает строки
+  frame целиком, поэтому History отмечает `AffectedColumns::All`.
+- [x] В Golden Pipeline выбирать края только по его resampled time/signal-колонкам; null
+  вспомогательных и ранее созданных веток не определяют число сохраняемых строк.
+- [ ] Дополнительно проверить отказные сценарии и транзакционность frame/schema/History/undo
+  для всех preprocessing API, не только segmented путей.
+- [x] Передавать сведения о покрытии в provenance преобразования: число исходных и
+  определённых строк, пропуски на краях и внутри, удалённые строки. Отчёт показывается
+  в Processing и Quality Column Manager. Метрики считаются по согласованным парам;
+  first/second differences строятся отдельно внутри непрерывных участков, без перехода
+  через null-разрыв. Для плотного ряда остаётся один сегмент и не выполняется повторный
+  collect/materialize всего frame ради этой диагностики.
+- [x] Доменная матрица переходов «метод → метод»: 6×6 комбинаций Rolling, Hampel Replace,
+  SG, LOWESS, spline и LSQ spline, для mass и temperature. Включены повторное применение,
+  переходы в обе стороны между исходной и resampled сетками, внутренние разрывы с разными
+  масками сигналов. Тест проверяет численные диапазоны известного синтетического сигнала,
+  материализацию по актуальной X, монотонность сетки, позиции/сохранение null-данных,
+  высоту frame, неизменность сырой колонки и наличие coverage в provenance.
+- [x] **P1: не применять Hampel Drop к данным на смешанных сетках.** После resampling
+  строки frame могут представлять разные X для исходных и производных колонок; удаление
+  строки по маске одной Y удаляет несвязанное измерение остальных колонок. Запретить Drop
+  при обнаружении resampling provenance или null в активной X; предложить ReplaceWithMedian,
+  ReplaceWithNaN либо отдельный эксперимент на одной сетке. Проверить aligned и resampled
+  случаи. Регрессии подтверждают отказ до изменения frame/History/undo; обычный aligned Drop
+  сохраняет прежнее поведение.
+- [x] **P1: формировать выходной список Golden Pipeline явно.** Разность списка колонок до/после
+  не определяет результат при перезаписи, а trim сейчас может включать входные сигналы вместо
+  spline-выходов. Trim и Save as New используют реальные имена LSQ-выходов и производных на
+  общей сетке. Регрессии с leading null исходной температуры проверяют, что сетка не режется
+  по исходной колонке, а в новый опыт не попадают исходные `alpha`/`eta` и температура.
+- [x] **P2: интерактивные графики не соединяют точки через null-разрыв.** Доменная выборка
+  хранит начала непрерывных сегментов, сохраняя совместное соответствие X/Y; renderer рисует
+  каждый сегмент отдельно, а hit-testing не считает отсутствующий промежуток частью линии.
+  Проверены разрыв внутри ряда, несколько сегментов и сохранение сегментации при downsampling.
+- [ ] **P2: завершить аудит остальных потребителей nullable-колонок.** `get_*` и выбранные оси
+  отклоняют null через строгий materialize-контракт вместо сжатия вектора; статистика сообщает
+  число использованных/пропущенных значений, а производная статистика не соединяет участки
+  через gap. Отдельно проверить длинный и короткий пути Plot Editor: X/Y должны сохранять
+  row alignment и одинаковые разрывы. Не подменять это общим запретом null или независимым
+  компактированием колонок.
+- [ ] **P2: единый контракт проверки сеток для Column Manager Compare.** Одинаковая единица
+  не подтверждает одинаковый X; сравнивать только согласованные пары или явно ресемплировать
+  на выбранную сетку. Ручной Compare и provenance должны пользоваться одним segmented quality
+  расчётом и не считать разности через gaps.
+- [ ] **P2: уточнить семантику coverage.** Развести доступные строки общей маски, реально
+  обработанные алгоритмом samples, определённые точки новой сетки и padding frame. Для
+  multi-Y учитывать пересечение X и всех выбранных Y; считать NaN/Inf невалидными или явно
+  отклонять их до формирования отчёта. `TransformCoverage` теперь считает finite-точки и
+  отдельно сообщает число NaN/Inf; отдельный regression и JSON roundtrip добавлены. Семантику
+  общей маски, алгоритмически обработанных точек и padding ещё нужно согласовать.
+- [x] **P2: не переименовывать исторический provenance шаг при создании ветки.** При
+  `mass -> rolling_mass -> sg_mass` копировать историю без изменения output предыдущего шага
+  и добавлять новый шаг для `sg_mass`; регрессия проверяет вход/выход каждого шага.
+- [x] **P2: проверить typed CSV roundtrip nullable данных.** Тестирует rolling-колонку с
+      ожидаемым ведущим null, произвольную колонку с пропусками внутри, полностью null-колонку,
+      высоту frame, точные позиции значений/null и восстановление provenance после открытия.
+- [x] Усилить quality-регрессию на известном сигнале: требовать уменьшение roughness при
+      удалении известной высокочастотной составляющей, а не только конечность чисел.
 
 ## P2: GUI и синхронизация состояния
 
@@ -930,3 +1135,72 @@ independent numerical reference before changing the algorithm.
   filtering/quality reports, common-grid construction, long operation chains,
   and undo snapshots; retain the in-memory design unless measurements show a
   real bottleneck.
+
+## Custom Fit Models
+
+- [x] Add a custom-formula option to `Kinetic Methods -> Fit Model` without
+  changing the built-in `FittingModelName` workflows.
+- [x] Let users enter an expression, explicitly list fitted parameter names,
+  and provide one finite initial guess per parameter. Use `Expr::try_parse_expression`
+  for GUI input; never send an unchecked string through the panic-based parser.
+- [x] Expose LM and Gavin as selectable backends for custom expressions. Keep
+  built-in model backend defaults unchanged (exponential built-ins use VarPro;
+  other built-ins use LM).
+- [x] Support custom VarPro only through an explicit separable-model form:
+  nonlinear parameter names/initial guesses plus named linear coefficients
+  and one basis expression per coefficient. Do not imply that arbitrary
+  formulas can be fitted by VarPro.
+- [x] Validate formula variables against the independent variable and declared
+  parameters, reject duplicate/empty parameter names and non-finite guesses,
+  and report parser/backend errors through the existing typed domain/UI path.
+- [x] Preserve custom model name, formula, selected solver, coefficients and
+  R2 in fit results/provenance; keep fitted-column creation, plotting,
+  evaluation previews and reconstruction sessions working for custom fits.
+- [x] Add domain tests for custom LM/Gavin fits, explicit VarPro decomposition,
+  accurate parameter recovery and reusable fitted-model evaluation. Add failure
+  tests for malformed expressions, undeclared/missing variables, bad initial
+  guesses, unsupported VarPro structure and backend errors.
+- [x] Add egui_kittest coverage for custom-model controls, a successful fit
+  creating/displaying the fitted column with coefficients and R2, and invalid
+  formula feedback without a panic or dataset mutation.
+
+## Formula Columns
+
+- [x] Extend Column Manager formula columns from one input to multiple numeric
+  inputs. Keep the existing one-variable workflow available and make the mode
+  explicit in the same window.
+- [x] Let users add/remove variable rows and bind each entered variable name to
+  one source column in the selected experiment. Require an explicit output name;
+  retain the existing output unit/nature controls and never replace or rebind
+  existing columns implicitly.
+- [x] Parse with `Expr::try_parse_expression`, compare the formula's variable set
+  exactly against the declared names before constructing the RST lambdify
+  closure, and report missing/unused/duplicate declarations instead of allowing
+  a backend panic.
+- [x] Materialize each distinct input column once, verify aligned lengths and
+  numeric finite non-null inputs, evaluate rows fallibly, and publish the new
+  column only after every result is finite. Preserve atomicity, undo, History,
+  and all schema bindings on failure.
+- [x] Record every source column and variable-to-column mapping in provenance
+  and the operation description.
+- [x] Add domain regression tests for multi-column evaluation, duplicate or
+  invalid variable names, formula/declaration mismatch, missing/non-finite
+  source values, non-finite results, provenance, undo, and no mutation on error.
+- [x] Add egui_kittest coverage for entering multiple bindings and a formula,
+  successful output creation, and a mismatched formula that produces a visible
+  error without changing the experiment.
+# Coefficient Catalogue: General Model
+
+The catalogue is the canonical home for accepted parameter-estimation results, not a DecExp/Arrhenius-only feature. One calculation has one typed result record and any number of named coefficients. A record may refer to one experiment or a series of experiments; a single experiment may have multiple independent fits, stages, or alternative processing branches.
+
+- [x] Represent every coefficient with its symbol, optional typed role/stage, value, and unit; preserve unknown/custom roles visibly.
+- [x] Store result-level provenance once: method/model/formula, solver/settings, axes/units, ranges, diagnostics, conditions, and stable source experiment IDs.
+- [x] Support multi-coefficient results and multiple independent result records for one experiment/range family; never merge by matching coefficient names.
+- [x] Clear pending analysis results and coefficient selections when the GUI replaces the active document.
+- [x] Build generic grouped catalogue rows and a separate flat CSV export, with Arrhenius as an optional explicit consumer.
+- [x] Persist the complete catalogue and lineage in typed-series CSV v7, including immutable experiment identities; round-trip and malformed-lineage atomicity are tested.
+- [x] Cover representative multi-parameter, multi-source Combined, alternative-fit, generic TwoExp component, and Arrhenius workflows in domain/GUI tests.
+- [x] Add typed records for Kissinger (Ea only) and Sublimation (Ea and k0), preserving source IDs, conditions/range, and diagnostics.
+- [ ] Review future kinetic methods for new coefficient outputs and add typed adapters only when their semantics are established.
+
+Isoconversional `Ea(alpha)` methods remain on their existing result-experiment pipeline and are outside this coefficient-catalogue work.

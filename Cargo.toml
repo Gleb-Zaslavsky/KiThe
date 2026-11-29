@@ -1,6 +1,6 @@
 [package]
 name = "KiThe"
-version = "0.3.20"
+version = "0.3.21"
 edition = "2024"
 author = "Gleb Zaslavsky"
 license = "MIT"
@@ -62,6 +62,7 @@ tabled = "0.22.0"
 strum = "0.28.0"
 strum_macros = "0.28.0"
 serde_json = "1.0.154"
+uuid = { version = "1", features = ["v4"] }
 sha2 = "0.11.1"
 loc = "0.5.0"
 RustedSciThe = "0.5.2"   
@@ -100,7 +101,7 @@ bspline = "1.1.0"
 
 
 lstsq = "0.8.0"
-KiThePlot = "0.9.0"
+KiThePlot = "0.10.0"
 
 [build-dependencies]
 winres = "0.1"

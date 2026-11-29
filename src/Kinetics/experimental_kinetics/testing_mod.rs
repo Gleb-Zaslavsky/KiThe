@@ -290,6 +290,7 @@ impl VirtualTGA {
                 mass,
             },
             meta: ExperimentMeta {
+                identity: uuid::Uuid::new_v4().to_string(),
                 id: format!("T = {:.1} K", temperature),
                 heating_rate: None,
                 isothermal_temperature: Some(temperature),
@@ -334,6 +335,7 @@ impl VirtualTGA {
                 mass,
             },
             meta: ExperimentMeta {
+                identity: uuid::Uuid::new_v4().to_string(),
                 id: format!("β = {:.1} K/min", beta_min),
                 heating_rate: Some(beta_min),
                 isothermal_temperature: None,
@@ -908,12 +910,17 @@ pub mod tests_afvanced_config {
                     conversion.first(),
                     conversion.last()
                 );
-                let deta_dt = e.dataset.get_deta_dt()?;
-                println!(
-                    "\n deta_dt: from {:?} to {:?}",
-                    deta_dt.first(),
-                    deta_dt.last()
-                );
+                let rates = e
+                    .dataset
+                    .materialize("time", &["deta_dt"])
+                    .map_err(TGADomainError::PolarsError)?;
+                if let Some(deta_dt) = rates.columns.get("deta_dt") {
+                    println!(
+                        "\n deta_dt: from {:?} to {:?}",
+                        deta_dt.first(),
+                        deta_dt.last()
+                    );
+                }
                 Ok(e)
             })?;
         }
@@ -1418,6 +1425,43 @@ mod tests2 {
     use crate::Kinetics::experimental_kinetics::one_experiment_dataset_test::tests::{
         ds_from_csv, make_csv,
     };
+    use polars::prelude::{IntoLazy, NamedFrom, Series};
+
+    #[test]
+    fn sample_columns_preserves_breaks_at_nulls_instead_of_bridging_them() {
+        let csv = make_csv(10, 42);
+        let mut ds = ds_from_csv(&csv);
+        let mut frame = ds.frame.clone().collect().unwrap();
+        let mut mass = frame
+            .column("mass")
+            .unwrap()
+            .f64()
+            .unwrap()
+            .iter()
+            .collect::<Vec<_>>();
+        mass[3..5].fill(None);
+        mass[7] = None;
+        frame
+            .with_column(Series::new("mass".into(), mass).into())
+            .unwrap();
+        ds.frame = frame.lazy();
+
+        let series = ds.sample_columns("time", &["mass"], None, 20).unwrap();
+
+        assert_eq!(series.len(), 1);
+        assert_eq!(series[0].segment_starts, [0, 3, 5]);
+        assert_eq!(series[0].x.len(), series[0].y.len());
+        let expected_x = [0.0, 0.1, 0.2, 0.5, 0.6, 0.8, 0.9];
+        assert!(
+            series[0]
+                .x
+                .iter()
+                .zip(expected_x)
+                .all(|(actual, expected)| (actual - expected).abs() < 1e-12)
+        );
+        assert_eq!(series[0].y.len(), 7);
+    }
+
     #[test]
     fn sample_columns_respects_max_points() {
         let csv = make_csv(100_000, 42);
@@ -1428,6 +1472,7 @@ mod tests2 {
         assert_eq!(series.len(), 1);
         assert!(series[0].x.len() <= 2000);
         assert_eq!(series[0].x.len(), series[0].y.len());
+        assert_eq!(series[0].segment_starts, [0]);
     }
     #[test]
     fn sample_columns_respects_max_points2() {

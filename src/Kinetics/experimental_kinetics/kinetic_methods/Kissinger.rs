@@ -72,6 +72,14 @@ impl KissingerSolver {
     /// Returns an [`IsoLayerResult`] with `eta = NaN` (the Kissinger method
     /// does not resolve Eₐ as a function of conversion).
     pub fn solve(grid: &ConversionGrid) -> Result<IsoLayerResult, TGADomainError> {
+        Self::solve_with_peaks(grid).map(|(result, _)| result)
+    }
+
+    /// Solve the regression and return the exact peak observations used.
+    /// Peaks correspond to `grid.meta` in row order for reproducible provenance.
+    pub fn solve_with_peaks(
+        grid: &ConversionGrid,
+    ) -> Result<(IsoLayerResult, Vec<ReactionPeak>), TGADomainError> {
         let r = 8.314462618;
 
         let peaks = extract_reaction_peaks(grid);
@@ -94,12 +102,15 @@ impl KissingerSolver {
 
         let ea = -reg.slope * r;
 
-        Ok(IsoLayerResult {
-            eta: f64::NAN,
-            ea,
-            k: None,
-            regression: reg,
-        })
+        Ok((
+            IsoLayerResult {
+                eta: f64::NAN,
+                ea,
+                k: None,
+                regression: reg,
+            },
+            peaks,
+        ))
     }
 }
 
@@ -109,6 +120,17 @@ impl KissingerSolver {
 /// [`KissingerSolver::solve`].  Requires at least 2 experiments with
 /// distinct heating rates and non-empty conversion-rate columns.
 pub struct Kissinger;
+
+impl Kissinger {
+    /// Compute Kissinger and retain the peak used for each input experiment.
+    pub fn compute_with_peaks(
+        data: &KineticDataView,
+    ) -> Result<(IsoLayerResult, Vec<ReactionPeak>), TGADomainError> {
+        require_nonisothermal(data)?;
+        let grid = ConversionGridBuilder::new().build_nonisothermal(data)?;
+        KissingerSolver::solve_with_peaks(&grid)
+    }
+}
 
 impl KineticMethod for Kissinger {
     type Output = IsoLayerResult;
@@ -135,12 +157,7 @@ impl KineticMethod for Kissinger {
     /// Builds the grid, extracts peaks, runs the Kissinger regression, and
     /// wraps the single result in an [`IsoconversionalResult`].
     fn compute(&self, data: &KineticDataView) -> Result<Self::Output, TGADomainError> {
-        require_nonisothermal(data)?;
-        let grid = ConversionGridBuilder::new().build_nonisothermal(data)?;
-
-        let layer = KissingerSolver::solve(&grid)?;
-
-        Ok(layer)
+        Self::compute_with_peaks(data).map(|(result, _)| result)
     }
 }
 

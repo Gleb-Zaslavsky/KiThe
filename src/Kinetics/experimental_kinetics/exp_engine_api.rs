@@ -4,7 +4,6 @@ use crate::Kinetics::experimental_kinetics::one_experiment_dataset::{
 use RustedSciThe::numerical::data_processing::LSQSplines::SolverKind;
 use RustedSciThe::numerical::data_processing::splines::SplineKind;
 use log::{info, warn};
-use std::time::Instant;
 #[derive(Clone, Debug)]
 pub struct ViewRange {
     pub t_min: f64,
@@ -17,6 +16,8 @@ pub struct PlotSeries {
     pub name_y: String,
     pub x: Vec<f64>,
     pub y: Vec<f64>,
+    /// Indices into `x`/`y` where a new contiguous run begins; the first is 0.
+    pub segment_starts: Vec<usize>,
 }
 
 /// Reduce plotted samples while retaining local minima and maxima from each bucket.
@@ -206,15 +207,7 @@ impl TGADataset {
     /// Получение значений для заданной оси в виде вектора
     pub fn get_axis_as_vec(&self, axis: XY) -> Result<Vec<f64>, TGADomainError> {
         let selected = self.oneframeplot_axis_name(axis)?;
-        println!("\n column: {} ", selected);
-        let df = self
-            .frame
-            .clone()
-            .collect()
-            .map_err(TGADomainError::PolarsError)?;
-        let series = df.column(&selected).map_err(TGADomainError::PolarsError)?;
-        let f64_series = series.f64().map_err(TGADomainError::PolarsError)?;
-        Ok(f64_series.into_no_null_iter().collect())
+        Ok(self.column_as_array1(&selected)?.to_vec())
     }
     /// returns full x column as Vec
     /// Получение значений оси x в виде вектора
@@ -258,6 +251,7 @@ impl TGADataset {
         let series = PlotSeries {
             name_x: x_col.to_string(),
             name_y: y_col.to_string(),
+            segment_starts: if x.is_empty() { Vec::new() } else { vec![0] },
             x,
             y,
         };
@@ -676,33 +670,60 @@ impl TGADataset {
             let time = df.column(time_col)?.f64()?;
             let s = df.column(col)?.f64()?;
 
-            let mut points: Vec<(f64, f64)> = (0..row_count)
-                .filter_map(|i| {
-                    let t = time.get(i)?;
-                    if !range
-                        .as_ref()
-                        .map_or(true, |r| t >= r.t_min && t <= r.t_max)
-                    {
-                        return None;
-                    }
+            let mut segments = Vec::<Vec<(f64, f64)>>::new();
+            let mut current = Vec::new();
+            for i in 0..row_count {
+                let pair = time.get(i).zip(s.get(i)).filter(|(t, y)| {
+                    t.is_finite()
+                        && y.is_finite()
+                        && range
+                            .as_ref()
+                            .is_none_or(|r| *t >= r.t_min && *t <= r.t_max)
+                });
+                if let Some(pair) = pair {
+                    current.push(pair);
+                } else if !current.is_empty() {
+                    segments.push(std::mem::take(&mut current));
+                }
+            }
+            if !current.is_empty() {
+                segments.push(current);
+            }
 
-                    let y = s.get(i)?;
-                    Some((t, y))
-                })
-                .collect();
-
-            if points.is_empty() {
+            if segments.is_empty() {
                 continue;
             }
 
-            points = downsample_min_max(points, max_points);
-            let (x, y): (Vec<f64>, Vec<f64>) = points.into_iter().unzip();
+            // Allocate the point budget across contiguous runs. If there are more
+            // runs than the requested budget, retain one sample per run rather
+            // than drawing a misleading line across a missing-data gap.
+            let budget = max_points.max(segments.len());
+            let mut remaining_budget = budget;
+            let mut x = Vec::new();
+            let mut y = Vec::new();
+            let mut segment_starts = Vec::with_capacity(segments.len());
+            let segment_count = segments.len();
+            for (index, segment) in segments.into_iter().enumerate() {
+                let remaining_segments = segment_count - index;
+                let segment_budget = (remaining_budget / remaining_segments).max(1);
+                let sampled = downsample_min_max(segment, segment_budget);
+                if sampled.is_empty() {
+                    continue;
+                }
+                segment_starts.push(x.len());
+                remaining_budget = remaining_budget.saturating_sub(sampled.len());
+                for (time, value) in sampled {
+                    x.push(time);
+                    y.push(value);
+                }
+            }
 
             out.push(PlotSeries {
                 name_x: time_col.to_string(),
                 name_y: col.to_string(),
                 x,
                 y,
+                segment_starts,
             });
         }
 
@@ -745,6 +766,10 @@ impl TGADataset {
     //============================================================================
     // the following methods are intended to be used in a chained manner for convenient data manipulation
 
+    /// Apply the preprocessing pipeline and return only columns aligned to its
+    /// LSQ-resampled grid, including rates derived on that grid. The returned
+    /// names are the safe source set for Save as New; original-grid `alpha` and
+    /// `eta` are deliberately excluded.
     pub fn apply_golden_pipeline(
         mut self,
         config: GoldenPipelineConfig,
@@ -822,8 +847,6 @@ impl TGADataset {
         let n_internal_points = config.spline_config.n_internal_points;
         let degree = config.spline_config.degree;
 
-        let initial_list_columns = ds.list_of_columns();
-
         let temp_col = temperature_col;
 
         let ds = ds.calibrate_mass(k, b, &mass_col)?; // calibration
@@ -851,18 +874,26 @@ impl TGADataset {
             ds = ds.celsius_to_kelvin()?;
             resample_columns.push(temp_col);
         }
-        ds = ds
-            .lsq_spline_resample_columns_as(
-                &time_col,
-                "time_splined",
-                &resample_columns,
-                &vec![None; resample_columns.len()],
-                n_points,
-                degree,
-                n_internal_points,
-                SolverKind::Banded,
-            )?
-            .trim_null_edges()?;
+        let mut aligned_output_columns = resample_columns
+            .iter()
+            .map(|column| format!("lsq_spline_{column}"))
+            .collect::<Vec<_>>();
+        aligned_output_columns.push("time_splined".to_string());
+        ds = ds.lsq_spline_resample_columns_as(
+            &time_col,
+            "time_splined",
+            &resample_columns,
+            &vec![None; resample_columns.len()],
+            n_points,
+            degree,
+            n_internal_points,
+            SolverKind::Banded,
+        )?;
+        let trim_columns = aligned_output_columns
+            .iter()
+            .map(String::as_str)
+            .collect::<Vec<_>>();
+        ds = ds.trim_null_edges_for_columns(&trim_columns)?;
         if isothermal_temperature.is_none() {
             ds = ds.derive_temperature_rate("dT/dt")?;
         }
@@ -887,13 +918,14 @@ impl TGADataset {
                 return Err(err);
             }
         }
-        let modifed_list_of_columns = ds.list_of_columns();
-        let start = Instant::now();
-        let new_columns = modifed_list_of_columns
-            .into_iter()
-            .filter(|col| !initial_list_columns.contains(col))
+        let mut new_columns = aligned_output_columns
+            .iter()
+            .cloned()
             .collect::<Vec<_>>();
-        info!("collcted new columns in {} ms", start.elapsed().as_millis());
+        if isothermal_temperature.is_none() {
+            new_columns.push("dT/dt".to_string());
+        }
+        new_columns.extend(["dalpha_dt".to_string(), "deta_dt".to_string()]);
         println!("\n new columns added by golden pipeline: {:?}", new_columns);
         Ok((ds, new_columns))
     }
@@ -999,7 +1031,7 @@ impl Default for GoldenPipelineConfig {
             isothermal_temperature: None,
             spline_config: SplineConfig::default(),
             save_to_new_experiment: true,
-            del_old_experiment: true,
+            del_old_experiment: false,
         }
     }
 }

@@ -282,6 +282,62 @@ impl FittingModelName {
     }
 }
 
+/// Backend choices supported for a user-supplied ordinary formula.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum CustomFitBackend {
+    LM,
+    Gavin,
+}
+
+/// One separable VarPro basis term. `parameter_name` is the nonlinear
+/// parameter used by the basis; `coefficient_name` labels its solved linear
+/// amplitude in the reported result.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct CustomVarProBasis {
+    pub coefficient_name: String,
+    pub parameter_name: String,
+    pub expression: String,
+}
+
+/// User-defined fit shape. VarPro is intentionally a separate representation:
+/// its basis must be supplied explicitly rather than inferred from an arbitrary
+/// formula.
+#[derive(Clone, Debug, PartialEq)]
+pub enum CustomFitDefinition {
+    Formula {
+        equation: String,
+        parameters: Vec<String>,
+        backend: CustomFitBackend,
+    },
+    VarPro {
+        nonlinear_parameters: Vec<String>,
+        basis: Vec<CustomVarProBasis>,
+    },
+}
+
+impl CustomFitDefinition {
+    pub fn display_name(&self) -> &'static str {
+        match self {
+            Self::Formula { .. } => "Custom formula",
+            Self::VarPro { .. } => "Custom separable VarPro",
+        }
+    }
+
+    pub fn method_name(&self) -> &'static str {
+        match self {
+            Self::Formula {
+                backend: CustomFitBackend::LM,
+                ..
+            } => "LM",
+            Self::Formula {
+                backend: CustomFitBackend::Gavin,
+                ..
+            } => "GAVIN",
+            Self::VarPro { .. } => "VARPRO",
+        }
+    }
+}
+
 /// Result of a kinetic fit.
 #[derive(Clone, Debug, Default)]
 pub struct Fit {
@@ -293,6 +349,8 @@ pub struct Fit {
     pub y_data: Vec<f64>,
     /// Optional initial guess.
     pub initial_guess: Option<Vec<f64>>,
+    /// Effective initial guess passed to the backend by the last `fit` call.
+    pub initial_guess_used: Option<Vec<f64>>,
     /// Target tolerance.
     pub tolerance: f64,
     /// Maximum iterations.
@@ -313,6 +371,10 @@ pub struct FitColumnRequest {
     pub y_col: String,
     pub output_col: Option<String>,
     pub kinetic_model: FittingModelName,
+    /// Optional user-defined model. When present, this takes precedence over
+    /// `kinetic_model`; the latter remains the selected built-in for API
+    /// compatibility and is not used to describe the custom result.
+    pub custom_model: Option<CustomFitDefinition>,
     pub initial_guess: Option<Vec<f64>>,
     pub tolerance: f64,
     pub max_iter: usize,
@@ -335,6 +397,7 @@ impl FitColumnRequest {
             y_col: y_col.into(),
             output_col: None,
             kinetic_model,
+            custom_model: None,
             initial_guess: None,
             tolerance: 1e-6,
             max_iter: 300,
@@ -345,6 +408,11 @@ impl FitColumnRequest {
 
     pub fn with_output_col(mut self, output_col: impl Into<String>) -> Self {
         self.output_col = Some(output_col.into());
+        self
+    }
+
+    pub fn with_custom_model(mut self, model: CustomFitDefinition) -> Self {
+        self.custom_model = Some(model);
         self
     }
 
@@ -382,8 +450,14 @@ pub struct FitColumnResult {
     pub y_col: String,
     pub output_col: String,
     pub kinetic_model: FittingModelName,
+    /// User-facing model label and expression, kept independently of the
+    /// built-in enum so custom fits retain truthful provenance and UI output.
+    pub model_name: String,
+    pub equation: String,
     pub method: String,
     pub coefficients: Vec<(String, f64)>,
+    /// Effective initial parameters passed to the backend, including model defaults.
+    pub initial_guess: Vec<f64>,
     pub r2: f64,
     pub tolerance: f64,
     pub max_iter: usize,
@@ -394,18 +468,26 @@ pub struct FitColumnResult {
 pub struct FitColumnSession {
     pub result: FitColumnResult,
     pub fitted_model: FittedModel,
+    /// Immutable source metadata captured when Fit was calculated.
+    pub source_experiment_identity: String,
+    pub source_experiment_id_snapshot: String,
+    pub source_isothermal_temperature: Option<f64>,
+    pub source_heating_rate: Option<f64>,
     pub training_range: (f64, f64),
     pub excluded_range: Option<(f64, f64)>,
     pub left_rmse: Option<f64>,
     pub right_rmse: Option<f64>,
     pub source_history_len: usize,
-    x_unit: Unit,
+    pub x_unit: Unit,
     x_nature: ColumnNature,
     source_x: Vec<f64>,
     source_y: Vec<f64>,
+    source_x_aligned: Vec<Option<f64>>,
+    /// Number of source rows omitted from fitting because X or Y was null.
+    pub skipped_null_rows: usize,
     pub training_x: Vec<f64>,
     pub training_y: Vec<f64>,
-    y_unit: Unit,
+    pub y_unit: Unit,
     y_nature: ColumnNature,
 }
 
@@ -687,6 +769,7 @@ impl Fit {
             x_data: Vec::new(),
             y_data: Vec::new(),
             initial_guess: None,
+            initial_guess_used: None,
             tolerance: 1e-6,
             max_iter: 300,
             fitted_model: None,
@@ -725,6 +808,7 @@ impl Fit {
         self.validate()?;
 
         let initial_guess = self.effective_initial_guess();
+        self.initial_guess_used = Some(initial_guess.clone());
         let method = self.kinetic_model.preferred_method();
 
         let universal = match method {
@@ -995,6 +1079,406 @@ impl Fit {
     }
 }
 
+struct FitExecution {
+    model: FittedModel,
+    coefficients: Vec<(String, f64)>,
+    r2: f64,
+    model_name: String,
+    equation: String,
+    method: String,
+    initial_guess: Vec<f64>,
+}
+
+fn execute_fit_request(
+    request: &FitColumnRequest,
+    x: Vec<f64>,
+    y: Vec<f64>,
+) -> Result<FitExecution, TGADomainError> {
+    if let Some(custom) = &request.custom_model {
+        return execute_custom_fit(custom, request.initial_guess.as_deref(), request, x, y);
+    }
+
+    let fit = Fit::new(request.kinetic_model)
+        .with_data(x, y)
+        .with_tolerance(request.tolerance)
+        .with_max_iterations(request.max_iter);
+    let fit = if let Some(guess) = request.initial_guess.clone() {
+        fit.with_initial_guess(guess)
+    } else {
+        fit
+    }
+    .fit()
+    .map_err(|err| {
+        fitting_error_to_domain(err, request.kinetic_model.display_name()).with_context(
+            format!(
+                "fit {} using X='{}' and Y='{}'",
+                request.kinetic_model.display_name(),
+                request.x_col,
+                request.y_col
+            ),
+            Some(&request.experiment_id),
+            Some(&request.y_col),
+        )
+    })?;
+
+    Ok(FitExecution {
+        model: fit.fitted_model.clone().ok_or_else(|| {
+            TGADomainError::InvalidOperation(
+                "Fitting completed without a reusable evaluation model".to_string(),
+            )
+        })?,
+        coefficients: ordered_coefficients(request.kinetic_model, &fit),
+        r2: fit.r_squared(),
+        model_name: request.kinetic_model.display_name(),
+        equation: request.kinetic_model.equation_str(),
+        method: format!("{:?}", request.kinetic_model.preferred_method()),
+        initial_guess: fit.initial_guess_used.clone().unwrap_or_default(),
+    })
+}
+
+fn execute_custom_fit(
+    definition: &CustomFitDefinition,
+    initial_guess: Option<&[f64]>,
+    request: &FitColumnRequest,
+    x: Vec<f64>,
+    y: Vec<f64>,
+) -> Result<FitExecution, TGADomainError> {
+    let invalid = |message: String| {
+        TGADomainError::InvalidFittingConfiguration { details: message }.with_context(
+            format!(
+                "fit custom model using X='{}' and Y='{}'",
+                request.x_col, request.y_col
+            ),
+            Some(&request.experiment_id),
+            Some(&request.y_col),
+        )
+    };
+    let parse = |text: &str, label: &str| {
+        Expr::try_parse_expression(text)
+            .map_err(|error| invalid(format!("Cannot parse {label}: {error}")))
+    };
+
+    let (universal, model_name, equation, initial_guess_used) = match definition {
+        CustomFitDefinition::Formula {
+            equation,
+            parameters,
+            backend,
+        } => {
+            let equation_expr = parse(equation, "custom formula")?;
+            validate_parameter_names(parameters, "fitted").map_err(&invalid)?;
+            validate_expression_variables(&equation_expr, "x", parameters).map_err(&invalid)?;
+            validate_parameters_used(&equation_expr, parameters).map_err(&invalid)?;
+            let guess =
+                validate_custom_guess(initial_guess, parameters.len()).map_err(|error| {
+                    error.with_context(
+                        "validate custom-fit initial guess",
+                        Some(&request.experiment_id),
+                        Some(&request.y_col),
+                    )
+                })?;
+            let mut builder = UniversalFitting::new()
+                .with_data(x, y)
+                .with_equation(equation_expr)
+                .with_arg("x")
+                .with_unknowns(parameters.clone())
+                .with_initial_guess(guess.clone())
+                .with_tolerance(request.tolerance)
+                .with_max_iterations(request.max_iter);
+            builder = builder.with_method(match backend {
+                CustomFitBackend::LM => Method::LM,
+                CustomFitBackend::Gavin => Method::GAVIN,
+            });
+            (
+                builder.build().map_err(|error| {
+                    TGADomainError::NoConvergence {
+                        method: definition.method_name().to_string(),
+                        details: error.to_string(),
+                    }
+                    .with_context(
+                        "solve custom fitting model",
+                        Some(&request.experiment_id),
+                        Some(&request.y_col),
+                    )
+                })?,
+                definition.display_name().to_string(),
+                equation.trim().to_string(),
+                guess,
+            )
+        }
+        CustomFitDefinition::VarPro {
+            nonlinear_parameters,
+            basis,
+        } => {
+            validate_parameter_names(nonlinear_parameters, "nonlinear").map_err(&invalid)?;
+            if basis.is_empty() {
+                return Err(invalid(
+                    "VarPro requires at least one basis function".to_string(),
+                ));
+            }
+            let guess = validate_custom_guess(initial_guess, nonlinear_parameters.len()).map_err(
+                |error| {
+                    error.with_context(
+                        "validate custom VarPro initial guess",
+                        Some(&request.experiment_id),
+                        Some(&request.y_col),
+                    )
+                },
+            )?;
+            let mut coefficient_names = HashSet::new();
+            let mut used_parameters = HashSet::new();
+            let mut builder = UniversalFitting::new()
+                .with_method(Method::VARPRO)
+                .with_data(x, y)
+                .with_arg("x")
+                .with_parameters(nonlinear_parameters.clone())
+                .with_initial_guess(guess.clone())
+                .with_tolerance(request.tolerance)
+                .with_max_iterations(request.max_iter);
+            let mut equation_parts = Vec::with_capacity(basis.len());
+            for term in basis {
+                let coefficient = term.coefficient_name.trim();
+                let parameter = term.parameter_name.trim();
+                if coefficient.is_empty() || !coefficient_names.insert(coefficient.to_string()) {
+                    return Err(invalid(format!(
+                        "VarPro coefficient names must be non-empty and unique (got '{coefficient}')"
+                    )));
+                }
+                validate_parameter_names(&[coefficient.to_string()], "coefficient")
+                    .map_err(&invalid)?;
+                if nonlinear_parameters
+                    .iter()
+                    .any(|name| name.trim() == coefficient)
+                {
+                    return Err(invalid(format!(
+                        "VarPro coefficient '{coefficient}' conflicts with a nonlinear parameter name"
+                    )));
+                }
+                if !nonlinear_parameters.iter().any(|name| name == parameter) {
+                    return Err(invalid(format!(
+                        "VarPro basis '{}' refers to undeclared nonlinear parameter '{parameter}'",
+                        term.expression
+                    )));
+                }
+                let expression = parse(&term.expression, "VarPro basis expression")?;
+                validate_expression_variables(&expression, "x", nonlinear_parameters)
+                    .map_err(&invalid)?;
+                if !expression
+                    .all_arguments_are_variables()
+                    .iter()
+                    .any(|name| name == parameter)
+                {
+                    return Err(invalid(format!(
+                        "VarPro basis expression '{}' must use parameter '{parameter}'",
+                        term.expression
+                    )));
+                }
+                used_parameters.insert(parameter.to_string());
+                builder = builder.with_basis_expr(parameter.to_string(), expression);
+                equation_parts.push(format!("{}*({})", coefficient, term.expression));
+            }
+            if let Some(unused) = nonlinear_parameters
+                .iter()
+                .map(|name| name.trim())
+                .find(|name| !used_parameters.contains(*name))
+            {
+                return Err(invalid(format!(
+                    "Declared nonlinear parameter '{unused}' is not used by any VarPro basis"
+                )));
+            }
+            let result = builder.build().map_err(|error| {
+                TGADomainError::NoConvergence {
+                    method: "VARPRO".to_string(),
+                    details: error.to_string(),
+                }
+                .with_context(
+                    "solve custom separable fitting model",
+                    Some(&request.experiment_id),
+                    Some(&request.y_col),
+                )
+            })?;
+            (
+                result,
+                definition.display_name().to_string(),
+                equation_parts.join(" + "),
+                guess,
+            )
+        }
+    };
+
+    let (model, coefficients, r2) = match &universal {
+        UniversalFittingResult::LM(result) => (
+            universal.fitted_model().clone(),
+            ordered_custom_coefficients(result.solution_map(), None),
+            universal
+                .r_squared()
+                .ok_or_else(|| invalid("Fitting backend did not return R2".to_string()))?,
+        ),
+        UniversalFittingResult::GAVIN(result) => (
+            universal.fitted_model().clone(),
+            result
+                .fit
+                .parameters
+                .iter()
+                .copied()
+                .enumerate()
+                .map(|(index, value)| {
+                    (
+                        result
+                            .parameter_names
+                            .get(index)
+                            .cloned()
+                            .unwrap_or_else(|| format!("p{index}")),
+                        value,
+                    )
+                })
+                .collect(),
+            universal
+                .r_squared()
+                .ok_or_else(|| invalid("Fitting backend did not return R2".to_string()))?,
+        ),
+        UniversalFittingResult::VARPRO(result) => {
+            let names = match definition {
+                CustomFitDefinition::VarPro { basis, .. } => basis
+                    .iter()
+                    .map(|term| term.coefficient_name.clone())
+                    .collect::<Vec<_>>(),
+                _ => Vec::new(),
+            };
+            (
+                universal.fitted_model().clone(),
+                ordered_custom_coefficients(result.solution_map(), Some(&names)),
+                universal
+                    .r_squared()
+                    .ok_or_else(|| invalid("VarPro backend did not return R2".to_string()))?,
+            )
+        }
+    };
+    if !r2.is_finite() || coefficients.iter().any(|(_, value)| !value.is_finite()) {
+        return Err(invalid(
+            "Fitting backend returned non-finite results".to_string(),
+        ));
+    }
+
+    Ok(FitExecution {
+        model,
+        coefficients,
+        r2,
+        model_name,
+        equation,
+        method: definition.method_name().to_string(),
+        initial_guess: initial_guess_used,
+    })
+}
+
+fn validate_parameter_names(parameters: &[String], label: &str) -> Result<(), String> {
+    if parameters.is_empty() {
+        return Err(format!("At least one {label} parameter is required"));
+    }
+    let mut seen = HashSet::new();
+    for name in parameters {
+        let name = name.trim();
+        let mut chars = name.chars();
+        let valid_identifier = chars
+            .next()
+            .is_some_and(|first| first == '_' || first.is_ascii_alphabetic())
+            && chars.all(|ch| ch == '_' || ch.is_ascii_alphanumeric());
+        if name.is_empty() || name == "x" || !valid_identifier || !seen.insert(name.to_string()) {
+            return Err(format!(
+                "{label} parameter names must be valid unique identifiers different from 'x' (got '{name}')"
+            ));
+        }
+    }
+    Ok(())
+}
+
+fn validate_expression_variables(
+    expression: &Expr,
+    arg: &str,
+    parameters: &[String],
+) -> Result<(), String> {
+    let allowed = parameters
+        .iter()
+        .map(|name| name.trim())
+        .chain(std::iter::once(arg))
+        .collect::<HashSet<_>>();
+    if let Some(unknown) = expression
+        .all_arguments_are_variables()
+        .into_iter()
+        .find(|name| !allowed.contains(name.as_str()))
+    {
+        return Err(format!(
+            "Expression contains undeclared variable '{unknown}'"
+        ));
+    }
+    Ok(())
+}
+
+fn validate_parameters_used(expression: &Expr, parameters: &[String]) -> Result<(), String> {
+    let variables = expression.all_arguments_are_variables();
+    if let Some(unused) = parameters
+        .iter()
+        .map(|name| name.trim())
+        .find(|name| !variables.iter().any(|variable| variable == name))
+    {
+        return Err(format!(
+            "Declared parameter '{unused}' is not used by the expression"
+        ));
+    }
+    Ok(())
+}
+
+fn validate_custom_guess(
+    initial_guess: Option<&[f64]>,
+    required: usize,
+) -> Result<Vec<f64>, TGADomainError> {
+    let Some(guess) = initial_guess else {
+        return Err(TGADomainError::InvalidFittingConfiguration {
+            details: "Custom fitting requires an initial guess for every fitted parameter"
+                .to_string(),
+        });
+    };
+    if guess.len() != required {
+        return Err(TGADomainError::InvalidFittingConfiguration {
+            details: format!(
+                "Initial guess has {} values; {required} are required",
+                guess.len()
+            ),
+        });
+    }
+    if let Some((index, value)) = guess
+        .iter()
+        .copied()
+        .enumerate()
+        .find(|(_, value)| !value.is_finite())
+    {
+        return Err(TGADomainError::InvalidFittingConfiguration {
+            details: format!("Initial guess at index {index} is not finite: {value}"),
+        });
+    }
+    Ok(guess.to_vec())
+}
+
+fn ordered_custom_coefficients(
+    map: Option<HashMap<String, f64>>,
+    preferred_names: Option<&[String]>,
+) -> Vec<(String, f64)> {
+    let Some(mut map) = map else {
+        return Vec::new();
+    };
+    let mut ordered = Vec::new();
+    if let Some(names) = preferred_names {
+        for (index, name) in names.iter().enumerate() {
+            if let Some(value) = map.remove(&format!("c{index}")) {
+                ordered.push((name.clone(), value));
+            }
+        }
+    }
+    let mut remaining = map.into_iter().collect::<Vec<_>>();
+    remaining.sort_by(|left, right| left.0.cmp(&right.0));
+    ordered.extend(remaining);
+    ordered
+}
+
 impl TGASeries {
     /// Fit one Y column without changing the source experiment.
     ///
@@ -1007,7 +1491,7 @@ impl TGASeries {
         let output_col = request
             .output_col
             .clone()
-            .unwrap_or_else(|| default_fit_output_name(request.kinetic_model, &request.y_col));
+            .unwrap_or_else(|| default_request_output_name(&request, &request.y_col));
         if output_col.trim().is_empty() {
             return Err(TGADomainError::InvalidOperation(
                 "Fit output name cannot be empty".to_string(),
@@ -1015,6 +1499,10 @@ impl TGASeries {
         }
         let exp = self.get_experiment_by_id(&request.experiment_id)?;
         let source_history_len = exp.dataset.history_of_operations.vector_of_operations.len();
+        let source_experiment_identity = exp.meta.identity.clone();
+        let source_experiment_id_snapshot = exp.meta.id.clone();
+        let source_isothermal_temperature = exp.meta.isothermal_temperature;
+        let source_heating_rate = exp.meta.heating_rate;
         let x_meta = exp
             .dataset
             .schema
@@ -1032,12 +1520,42 @@ impl TGASeries {
                 "Reconstruction output cannot overwrite the X column".to_string(),
             ));
         }
-        let (source_x, source_y, _) = materialize_fit_columns(exp, &request.x_col, &request.y_col)?;
-        if source_x.windows(2).any(|pair| pair[1] <= pair[0]) {
+        let (mut source_x, mut source_y, source_x_aligned, skipped_null_rows) =
+            materialize_fit_columns_for_fit(exp, &request.x_col, &request.y_col)?;
+        let required_points = request_required_observations(&request);
+        if source_x.len() < required_points {
+            return Err(TGADomainError::InsufficientData {
+                available: source_x.len(),
+                required: required_points,
+            }
+            .with_context(
+                format!(
+                    "fit {} using X='{}' and Y='{}'",
+                    request_model_name(&request),
+                    request.x_col,
+                    request.y_col
+                ),
+                Some(&request.experiment_id),
+                Some(&request.y_col),
+            ));
+        }
+        let direction = monotonic_direction(&source_x).ok_or_else(|| {
+            TGADomainError::InvalidOperation(format!(
+                "X column '{}' must be monotonic over rows with valid X/Y pairs",
+                request.x_col
+            ))
+        })?;
+        if direction == 0 {
             return Err(TGADomainError::InvalidOperation(format!(
-                "X column '{}' must be strictly increasing before fitting",
+                "X column '{}' has no variation over valid X/Y pairs",
                 request.x_col
             )));
+        }
+        // Fit backends consume ascending X. Reversing paired vectors preserves
+        // row correspondence and supports naturally decreasing conversion data.
+        if direction < 0 {
+            source_x.reverse();
+            source_y.reverse();
         }
         let source_min = source_x
             .first()
@@ -1094,7 +1612,6 @@ impl TGASeries {
             training_x.push(x);
             training_y.push(y);
         }
-        let required_points = request.kinetic_model.vec_of_params().len().max(2);
         if training_x.len() < required_points {
             return Err(TGADomainError::InsufficientData {
                 available: training_x.len(),
@@ -1103,7 +1620,7 @@ impl TGASeries {
             .with_context(
                 format!(
                     "fit {} using X='{}' and Y='{}'",
-                    request.kinetic_model.display_name(),
+                    request_model_name(&request),
                     request.x_col,
                     request.y_col
                 ),
@@ -1118,60 +1635,49 @@ impl TGASeries {
             ));
         }
 
-        let mut fit = Fit::new(request.kinetic_model)
-            .with_data(training_x.clone(), training_y.clone())
-            .with_tolerance(request.tolerance)
-            .with_max_iterations(request.max_iter);
-        if let Some(guess) = request.initial_guess.clone() {
-            fit = fit.with_initial_guess(guess);
-        }
-        let fit = fit.fit().map_err(|err| {
-            fitting_error_to_domain(err, request.kinetic_model.display_name()).with_context(
-                format!(
-                    "fit {} using X='{}' and Y='{}'",
-                    request.kinetic_model.display_name(),
-                    request.x_col,
-                    request.y_col
-                ),
-                Some(&request.experiment_id),
-                Some(&request.y_col),
-            )
-        })?;
+        let fit = execute_fit_request(&request, training_x.clone(), training_y.clone())?;
+        let left_rmse = request
+            .excluded_range
+            .map(|_| model_rmse(&fit.model, &left_x, &left_y))
+            .transpose()?;
+        let right_rmse = request
+            .excluded_range
+            .map(|_| model_rmse(&fit.model, &right_x, &right_y))
+            .transpose()?;
         let result = FitColumnResult {
             experiment_id: request.experiment_id,
             x_col: request.x_col,
             y_col: request.y_col,
             output_col,
             kinetic_model: request.kinetic_model,
-            method: format!("{:?}", request.kinetic_model.preferred_method()),
-            coefficients: ordered_coefficients(request.kinetic_model, &fit),
-            r2: fit.r_squared(),
+            model_name: fit.model_name,
+            equation: fit.equation,
+            method: fit.method,
+            coefficients: fit.coefficients,
+            initial_guess: fit.initial_guess,
+            r2: fit.r2,
             tolerance: request.tolerance,
             max_iter: request.max_iter,
         };
-        let model = fit.fitted_model.clone().ok_or_else(|| {
-            TGADomainError::InvalidOperation(
-                "Fitting completed without a reusable evaluation model".to_string(),
-            )
-        })?;
+        let model = fit.model;
         Ok(FitColumnSession {
             result,
-            fitted_model: model,
+            fitted_model: model.clone(),
+            source_experiment_identity,
+            source_experiment_id_snapshot,
+            source_isothermal_temperature,
+            source_heating_rate,
             training_range,
             excluded_range: request.excluded_range,
-            left_rmse: request
-                .excluded_range
-                .map(|_| model_rmse(&fit, &left_x, &left_y))
-                .transpose()?,
-            right_rmse: request
-                .excluded_range
-                .map(|_| model_rmse(&fit, &right_x, &right_y))
-                .transpose()?,
+            left_rmse,
+            right_rmse,
             source_history_len,
             x_unit: x_meta.unit,
             x_nature: x_meta.nature,
             source_x,
             source_y,
+            source_x_aligned,
+            skipped_null_rows,
             training_x,
             training_y,
             y_unit: y_meta.unit,
@@ -1191,41 +1697,67 @@ impl TGASeries {
         let output_col = request
             .output_col
             .clone()
-            .unwrap_or_else(|| default_fit_output_name(request.kinetic_model, &request.y_col));
+            .unwrap_or_else(|| default_request_output_name(&request, &request.y_col));
         let experiment = self.get_experiment_by_id(&request.experiment_id)?;
         experiment
             .dataset
             .ensure_column_name_is_available(&output_col)?;
 
         let mut session = self.fit_column_for_evaluation(request)?;
+        let valid_source_x = session
+            .source_x_aligned
+            .iter()
+            .flatten()
+            .copied()
+            .collect::<Vec<_>>();
         let evaluated = session
             .fitted_model
-            .evaluate_at(&session.source_x)
+            .evaluate_at(&valid_source_x)
             .map_err(|err| {
                 TGADomainError::InvalidOperation(format!(
                     "Could not evaluate fitted curve for publication: {err}"
                 ))
             })?;
-        let fitted_y = evaluated
+        let fitted_values = evaluated
             .values
             .column(0)
             .iter()
             .copied()
             .collect::<Vec<_>>();
-        if fitted_y.len() != session.source_x.len()
-            || fitted_y.iter().any(|value| !value.is_finite())
+        if fitted_values.len() != valid_source_x.len()
+            || fitted_values.iter().any(|value| !value.is_finite())
         {
             return Err(TGADomainError::InvalidOperation(
-                "Fit produced non-finite values or an output length different from its source X"
+                "Fit produced non-finite values or an output length different from valid source X"
                     .to_string(),
             ));
         }
+        let mut fitted_values = fitted_values.into_iter();
+        let mut aligned_fitted_y = Vec::with_capacity(session.source_x_aligned.len());
+        for x in &session.source_x_aligned {
+            if x.is_some() {
+                let value = fitted_values.next().ok_or_else(|| {
+                    TGADomainError::InvalidOperation(
+                        "Fit predictions could not be aligned to source rows".to_string(),
+                    )
+                })?;
+                aligned_fitted_y.push(Some(value));
+            } else {
+                aligned_fitted_y.push(None);
+            }
+        }
+        if fitted_values.next().is_some() {
+            return Err(TGADomainError::InvalidOperation(
+                "Fit predictions could not be aligned to source rows".to_string(),
+            ));
+        }
+        let fitted_y = aligned_fitted_y;
 
         let result = session.result.clone();
         let experiment_id = result.experiment_id.clone();
         let y_unit = session.y_unit;
         self.try_transform_by_id(&experiment_id, move |experiment| {
-            let dataset = experiment.dataset.add_column_from_vec(
+            let dataset = experiment.dataset.add_optional_column_from_vec(
                 &result.output_col,
                 y_unit,
                 ColumnNature::FittedCurve,
@@ -1514,6 +2046,7 @@ impl TGASeries {
         );
         let mut meta = source.meta;
         meta.id = new_id;
+        meta.identity = uuid::Uuid::new_v4().to_string();
         meta.comment = Some(format!(
             "Reconstructed from {}. {}",
             batch.source_experiment_id,
@@ -1532,88 +2065,8 @@ impl TGASeries {
         &mut self,
         request: FitColumnRequest,
     ) -> Result<FitColumnResult, TGADomainError> {
-        let output_col = request
-            .output_col
-            .clone()
-            .unwrap_or_else(|| default_fit_output_name(request.kinetic_model, &request.y_col));
-
-        let (x_data, y_data, y_unit) = self.try_apply_by_id(&request.experiment_id, |exp| {
-            exp.dataset.ensure_column_name_is_available(&output_col)?;
-            materialize_fit_columns(exp, &request.x_col, &request.y_col)
-        })?;
-        let expected_fit_len = x_data.len();
-
-        let mut fit = Fit::new(request.kinetic_model)
-            .with_data(x_data, y_data)
-            .with_tolerance(request.tolerance)
-            .with_max_iterations(request.max_iter);
-        if let Some(initial_guess) = request.initial_guess.clone() {
-            fit = fit.with_initial_guess(initial_guess);
-        }
-
-        let fit = fit.fit().map_err(|err| {
-            fitting_error_to_domain(err, request.kinetic_model.display_name()).with_context(
-                "fit selected model",
-                Some(&request.experiment_id),
-                Some(&request.y_col),
-            )
-        })?;
-        let fitted_y = fit.evaluate_solution().map_err(|err| {
-            fitting_error_to_domain(err, request.kinetic_model.display_name()).with_context(
-                format!(
-                    "evaluate {} using X='{}' and Y='{}'",
-                    request.kinetic_model.display_name(),
-                    request.x_col,
-                    request.y_col
-                ),
-                Some(&request.experiment_id),
-                Some(&request.y_col),
-            )
-        })?;
-        let coefficients = ordered_coefficients(request.kinetic_model, &fit);
-        let r2 = fit.r_squared();
-        if fitted_y.len() != expected_fit_len
-            || fitted_y.iter().any(|value| !value.is_finite())
-            || !r2.is_finite()
-            || coefficients.iter().any(|(_, value)| !value.is_finite())
-        {
-            return Err(TGADomainError::InvalidOperation(
-                "Fit produced non-finite values or an output length different from its input"
-                    .to_string(),
-            ));
-        }
-        let method = format!("{:?}", request.kinetic_model.preferred_method());
-
-        let result = FitColumnResult {
-            experiment_id: request.experiment_id.clone(),
-            x_col: request.x_col.clone(),
-            y_col: request.y_col.clone(),
-            output_col: output_col.clone(),
-            kinetic_model: request.kinetic_model,
-            method,
-            coefficients,
-            r2,
-            tolerance: request.tolerance,
-            max_iter: request.max_iter,
-        };
-
-        let commit_result = result.clone();
-        self.try_transform_by_id(&request.experiment_id, move |exp| {
-            let dataset = exp.dataset.add_column_from_vec(
-                &commit_result.output_col,
-                y_unit,
-                ColumnNature::FittedCurve,
-                fitted_y,
-            )?;
-            let mut updated = TGAExperiment {
-                dataset,
-                meta: exp.meta,
-            };
-            attach_fit_provenance(&mut updated, &commit_result, y_unit);
-            Ok(updated)
-        })?;
-
-        Ok(result)
+        self.fit_column_and_retain_session(request)
+            .map(|session| session.result)
     }
 }
 
@@ -1644,44 +2097,53 @@ fn materialize_fit_columns_many(
     if df.height() == 0 {
         return Err(TGADomainError::EmptyColumn(x_col.to_string()));
     }
+    let x_rows = df.column(&x_meta.name)?.f64()?.iter().collect::<Vec<_>>();
+    let y_rows = unique_y
+        .iter()
+        .enumerate()
+        .map(|(offset, name)| {
+            let series = df
+                .select_at_idx(offset + 1)
+                .ok_or_else(|| TGADomainError::ColumnNotFound(name.clone()))?;
+            Ok((name.clone(), series.f64()?.iter().collect::<Vec<_>>()))
+        })
+        .collect::<Result<Vec<_>, TGADomainError>>()?;
     let mut x_values = Vec::with_capacity(df.height());
-    for (index, value) in df.column(&x_meta.name)?.f64()?.iter().enumerate() {
-        let value = value.ok_or_else(|| {
-            TGADomainError::InvalidOperation(format!(
-                "Fit input column '{}' contains null at row {}",
-                x_col, index
-            ))
-        })?;
-        if !value.is_finite() {
+    let mut y_values = unique_y
+        .iter()
+        .map(|name| (name.clone(), Vec::with_capacity(df.height())))
+        .collect::<HashMap<_, _>>();
+    for index in 0..df.height() {
+        let x = x_rows[index];
+        if let Some(value) = x.filter(|value| !value.is_finite()) {
             return Err(TGADomainError::InvalidOperation(format!(
                 "Fit input column '{}' contains non-finite value {} at row {}",
                 x_col, value, index
             )));
         }
-        x_values.push(value);
-    }
-    let mut y_values = HashMap::with_capacity(y_cols.len());
-    for (offset, name) in unique_y.iter().enumerate() {
-        let series = df
-            .select_at_idx(offset + 1)
-            .ok_or_else(|| TGADomainError::ColumnNotFound(name.clone()))?;
-        let mut values = Vec::with_capacity(df.height());
-        for (index, value) in series.f64()?.iter().enumerate() {
-            let value = value.ok_or_else(|| {
-                TGADomainError::InvalidOperation(format!(
-                    "Fit input column '{}' contains null at row {}",
-                    name, index
-                ))
-            })?;
-            if !value.is_finite() {
+        for (name, values) in &y_rows {
+            if let Some(value) = values[index].filter(|value| !value.is_finite()) {
                 return Err(TGADomainError::InvalidOperation(format!(
                     "Fit input column '{}' contains non-finite value {} at row {}",
                     name, value, index
                 )));
             }
-            values.push(value);
         }
-        y_values.insert(name.clone(), values);
+        if x.is_none() || y_rows.iter().any(|(_, values)| values[index].is_none()) {
+            continue;
+        }
+        let Some(x) = x else { continue };
+        x_values.push(x);
+        for (name, values) in &y_rows {
+            let Some(value) = values[index] else { continue };
+            y_values
+                .get_mut(name)
+                .ok_or_else(|| TGADomainError::ColumnNotFound(name.clone()))?
+                .push(value);
+        }
+    }
+    if x_values.is_empty() {
+        return Err(TGADomainError::EmptyColumn(format!("valid {x_col}/Y pairs")));
     }
     if y_cols.iter().any(|name| name == x_col) {
         y_values.insert(x_col.to_string(), x_values.clone());
@@ -1689,25 +2151,37 @@ fn materialize_fit_columns_many(
     Ok((x_values, y_values))
 }
 
-fn materialize_fit_columns(
+fn monotonic_direction(values: &[f64]) -> Option<i8> {
+    if values.len() < 2 || values.iter().any(|value| !value.is_finite()) {
+        return None;
+    }
+    let mut direction = 0_i8;
+    for pair in values.windows(2) {
+        let step = if pair[1] < pair[0] {
+            -1
+        } else if pair[1] > pair[0] {
+            1
+        } else {
+            0
+        };
+        if step != 0 {
+            if direction != 0 && direction != step {
+                return None;
+            }
+            direction = step;
+        }
+    }
+    Some(direction)
+}
+
+/// Materialize paired fit rows while retaining the full X-column row alignment.
+/// A null in either input excludes that pair from fitting; it never compacts or
+/// changes the source frame itself.
+fn materialize_fit_columns_for_fit(
     exp: &TGAExperiment,
     x_col: &str,
     y_col: &str,
-) -> Result<(Vec<f64>, Vec<f64>, Unit), TGADomainError> {
-    let x_meta = exp
-        .dataset
-        .schema
-        .columns
-        .get(x_col)
-        .ok_or_else(|| TGADomainError::ColumnNotFound(x_col.to_string()))?;
-    let y_meta = exp
-        .dataset
-        .schema
-        .columns
-        .get(y_col)
-        .ok_or_else(|| TGADomainError::ColumnNotFound(y_col.to_string()))?;
-    let y_unit = y_meta.unit;
-
+) -> Result<(Vec<f64>, Vec<f64>, Vec<Option<f64>>, usize), TGADomainError> {
     let df = exp
         .dataset
         .frame
@@ -1717,52 +2191,43 @@ fn materialize_fit_columns(
     if df.height() == 0 {
         return Err(TGADomainError::EmptyColumn(format!("{x_col}/{y_col}")));
     }
+    let x = df.column(x_col)?.f64()?;
+    let y = df.column(y_col)?.f64()?;
+    let mut paired_x = Vec::with_capacity(df.height());
+    let mut paired_y = Vec::with_capacity(df.height());
+    let mut aligned_x = Vec::with_capacity(df.height());
+    let mut skipped_null_rows = 0;
 
-    let x = df.column(&x_meta.name)?.f64()?;
-    let y = df.column(&y_meta.name)?.f64()?;
-    let mut x_data = Vec::with_capacity(df.height());
-    let mut y_data = Vec::with_capacity(df.height());
-
-    for (idx, (x_i, y_i)) in x.iter().zip(y.iter()).enumerate() {
-        let x_i = x_i.ok_or_else(|| {
-            TGADomainError::InvalidOperation(format!(
-                "Fit input column '{}' contains null at row {}",
-                x_col, idx
-            ))
-        })?;
-        let y_i = y_i.ok_or_else(|| {
-            TGADomainError::InvalidOperation(format!(
-                "Fit input column '{}' contains null at row {}",
-                y_col, idx
-            ))
-        })?;
-        if !x_i.is_finite() {
-            return Err(TGADomainError::InvalidOperation(format!(
-                "Fit input column '{}' contains non-finite value {} at row {}",
-                x_col, x_i, idx
-            )));
+    for (index, (x_value, y_value)) in x.iter().zip(y.iter()).enumerate() {
+        if let Some(value) = x_value {
+            if !value.is_finite() {
+                return Err(TGADomainError::InvalidOperation(format!(
+                    "Fit input column '{}' contains non-finite value {} at row {}",
+                    x_col, value, index
+                )));
+            }
         }
-        if !y_i.is_finite() {
-            return Err(TGADomainError::InvalidOperation(format!(
-                "Fit input column '{}' contains non-finite value {} at row {}",
-                y_col, y_i, idx
-            )));
+        if let Some(value) = y_value {
+            if !value.is_finite() {
+                return Err(TGADomainError::InvalidOperation(format!(
+                    "Fit input column '{}' contains non-finite value {} at row {}",
+                    y_col, value, index
+                )));
+            }
         }
-        x_data.push(x_i);
-        y_data.push(y_i);
+        aligned_x.push(x_value);
+        match (x_value, y_value) {
+            (Some(x_value), Some(y_value)) => {
+                paired_x.push(x_value);
+                paired_y.push(y_value);
+            }
+            _ => skipped_null_rows += 1,
+        }
     }
-
-    if x_data.len() != y_data.len() {
-        return Err(TGADomainError::InvalidOperation(format!(
-            "Fit input length mismatch: '{}' has {}, '{}' has {}",
-            x_col,
-            x_data.len(),
-            y_col,
-            y_data.len()
-        )));
+    if paired_x.is_empty() {
+        return Err(TGADomainError::EmptyColumn(format!("valid {x_col}/{y_col} pairs")));
     }
-
-    Ok((x_data, y_data, y_unit))
+    Ok((paired_x, paired_y, aligned_x, skipped_null_rows))
 }
 
 fn attach_fit_provenance(exp: &mut TGAExperiment, result: &FitColumnResult, y_unit: Unit) {
@@ -1782,7 +2247,8 @@ fn attach_fit_provenance(exp: &mut TGAExperiment, result: &FitColumnResult, y_un
         vec![result.x_col.clone(), result.y_col.clone()],
         result.output_col.clone(),
         ColumnTransformKind::Fitting {
-            model: result.kinetic_model.display_name(),
+            model: result.model_name.clone(),
+            equation: result.equation.clone(),
             x_col: result.x_col.clone(),
             y_col: result.y_col.clone(),
             method: result.method.clone(),
@@ -1832,7 +2298,8 @@ fn fitted_column_provenance(
         vec![batch.x_col.clone(), column.fit.y_col.clone()],
         column.name.clone(),
         ColumnTransformKind::Fitting {
-            model: column.fit.kinetic_model.display_name(),
+            model: column.fit.model_name.clone(),
+            equation: column.fit.equation.clone(),
             x_col: batch.x_col.clone(),
             y_col: column.fit.y_col.clone(),
             method: format!("{}; {evaluation}", column.fit.method),
@@ -1857,16 +2324,18 @@ fn validate_finite_increasing_range(range: (f64, f64), label: &str) -> Result<()
     Ok(())
 }
 
-fn model_rmse(fit: &Fit, x: &[f64], y: &[f64]) -> Result<f64, TGADomainError> {
+fn model_rmse(fit: &FittedModel, x: &[f64], y: &[f64]) -> Result<f64, TGADomainError> {
     if x.is_empty() || x.len() != y.len() {
         return Err(TGADomainError::InvalidOperation(
             "Cannot calculate side residuals without aligned observations".to_string(),
         ));
     }
-    let predicted = fit
-        .evaluate_at(x)
-        .map_err(|err| fitting_error_to_domain(err, fit.kinetic_model.display_name()))?;
+    let predicted = fit.evaluate_at(x).map_err(|err| {
+        TGADomainError::InvalidOperation(format!("Could not evaluate fit for residuals: {err}"))
+    })?;
     let mse = predicted
+        .values
+        .column(0)
         .iter()
         .zip(y)
         .map(|(pred, observed)| (pred - observed).powi(2))
@@ -1899,6 +2368,33 @@ fn default_fit_output_name(model: FittingModelName, y_col: &str) -> String {
         model.output_name_fragment(),
         sanitize_column_fragment(y_col)
     )
+}
+
+fn default_request_output_name(request: &FitColumnRequest, y_col: &str) -> String {
+    if request.custom_model.is_some() {
+        format!("fit_custom_{}", sanitize_column_fragment(y_col))
+    } else {
+        default_fit_output_name(request.kinetic_model, y_col)
+    }
+}
+
+fn request_model_name(request: &FitColumnRequest) -> String {
+    request
+        .custom_model
+        .as_ref()
+        .map(|model| model.display_name().to_string())
+        .unwrap_or_else(|| request.kinetic_model.display_name())
+}
+
+fn request_required_observations(request: &FitColumnRequest) -> usize {
+    match &request.custom_model {
+        Some(CustomFitDefinition::Formula { parameters, .. }) => parameters.len().max(2),
+        Some(CustomFitDefinition::VarPro {
+            nonlinear_parameters,
+            basis,
+        }) => (nonlinear_parameters.len() + basis.len()).max(2),
+        None => request.kinetic_model.vec_of_params().len().max(2),
+    }
 }
 
 fn sanitize_column_fragment(raw: &str) -> String {
@@ -2200,6 +2696,7 @@ mod tests {
                     mass: Vec::new(),
                 },
                 ExperimentMeta {
+                    identity: uuid::Uuid::new_v4().to_string(),
                     id: exp_id.clone(),
                     heating_rate: None,
                     isothermal_temperature: Some(600.0),
@@ -2363,6 +2860,10 @@ mod tests {
         let map = fit
             .solution_map()
             .expect("fit should expose a solution map");
+        assert_eq!(
+            fit.initial_guess_used,
+            FittingModelName::DecExp.varpro_initial_guess()
+        );
         assert_relative_eq!(map["c"], 2.0, epsilon = 1e-6);
         assert_relative_eq!(map["k"], 0.6, epsilon = 1e-6);
         assert!(fit.r_squared() > 0.999_999);
@@ -2590,6 +3091,463 @@ mod tests {
                 .columns
                 .contains_key("fit_mass")
         );
+    }
+
+    #[test]
+    fn fit_derivative_skips_null_edges_and_publishes_row_aligned_curve() {
+        let (mut series, exp_id, _, _) = single_component_fit_series();
+        series
+            .try_mutate_by_id(&exp_id, |experiment| {
+                experiment.dataset.frame = experiment.dataset.frame.clone().with_columns([
+                    when(col("time").eq(lit(0.0)).or(col("time").eq(lit(59.5))))
+                        .then(lit(NULL))
+                        .otherwise(col("mass"))
+                        .alias("mass"),
+                ]);
+                Ok(())
+            })
+            .expect("null derivative edges should be injected");
+        let source_height = series
+            .get_experiment_by_id(&exp_id)
+            .unwrap()
+            .dataset
+            .frame
+            .clone()
+            .collect()
+            .unwrap()
+            .height();
+
+        let session = series
+            .fit_column_and_retain_session(
+                fit_request(&exp_id, FittingModelName::DecExp).with_output_col("fit_rate"),
+            )
+            .expect("null Y edges are omitted from fitting, not treated as fatal");
+
+        assert_eq!(session.skipped_null_rows, 2);
+        assert_eq!(session.training_x.len(), source_height - 2);
+        let experiment = series.get_experiment_by_id(&exp_id).unwrap();
+        let fitted = experiment
+            .dataset
+            .numeric_column_values_with_nulls("fit_rate")
+            .unwrap();
+        assert_eq!(fitted.len(), source_height);
+        assert!(fitted.iter().all(Option::is_some));
+        assert!(experiment
+            .dataset
+            .numeric_column_values_with_nulls("mass")
+            .unwrap()
+            .first()
+            .unwrap()
+            .is_none());
+    }
+
+    #[test]
+    fn fit_conversion_rate_from_conversion_with_derivative_edge_nulls() {
+        let (mut series, exp_id, _, _) = single_component_fit_series();
+        let time = series
+            .get_experiment_by_id(&exp_id)
+            .unwrap()
+            .dataset
+            .column_as_array1("time")
+            .unwrap()
+            .iter()
+            .copied()
+            .collect::<Vec<_>>();
+        let expected_k = 0.02;
+        let conversion = time
+            .iter()
+            .map(|t| 1.0 - (-expected_k * t).exp())
+            .collect::<Vec<_>>();
+        let rate = time
+            .iter()
+            .enumerate()
+            .map(|(index, t)| {
+                (index != 0 && index + 1 != time.len())
+                    .then_some(expected_k * (-expected_k * t).exp())
+            })
+            .collect::<Vec<_>>();
+        series
+            .try_mutate_by_id(&exp_id, move |experiment| {
+                experiment.dataset = experiment
+                    .dataset
+                    .clone()
+                    .add_column_from_vec(
+                        "eta",
+                        Unit::Dimensionless,
+                        ColumnNature::Conversion,
+                        conversion,
+                    )?
+                    .add_optional_column_from_vec(
+                        "deta_dt",
+                        Unit::PerSecond,
+                        ColumnNature::ConversionRate,
+                        rate,
+                    )?;
+                Ok(())
+            })
+            .expect("conversion and derivative columns should be added");
+
+        let session = series
+            .fit_column_and_retain_session(
+                FitColumnRequest::new(&exp_id, "eta", "deta_dt", FittingModelName::FirstOrder)
+                    .with_output_col("fit_deta_dt"),
+            )
+            .expect("conversion-rate fit should ignore the two derivative-edge nulls");
+
+        assert_eq!(session.skipped_null_rows, 2);
+        assert!(session.result.r2 > 0.999_999);
+        let coefficient = session
+            .result
+            .coefficients
+            .iter()
+            .find(|(name, _)| name == "k")
+            .unwrap()
+            .1;
+        assert_relative_eq!(coefficient, expected_k, epsilon = 1e-8);
+        let fitted = series
+            .get_experiment_by_id(&exp_id)
+            .unwrap()
+            .dataset
+            .numeric_column_values_with_nulls("fit_deta_dt")
+            .unwrap();
+        assert_eq!(fitted.len(), time.len());
+        assert!(fitted.iter().all(Option::is_some));
+    }
+
+    #[test]
+    fn null_edge_fit_can_be_evaluated_and_saved_as_a_reconstruction_experiment() {
+        let (mut series, exp_id, _, _) = single_component_fit_series();
+        series
+            .try_mutate_by_id(&exp_id, |experiment| {
+                experiment.dataset.frame = experiment.dataset.frame.clone().with_columns([
+                    when(col("time").eq(lit(0.0)).or(col("time").eq(lit(59.5))))
+                        .then(lit(NULL))
+                        .otherwise(col("mass"))
+                        .alias("mass"),
+                ]);
+                Ok(())
+            })
+            .expect("null input edges should be injected");
+        let session = series
+            .fit_column_and_retain_session(
+                fit_request(&exp_id, FittingModelName::DecExp).with_output_col("fit_mass"),
+            )
+            .expect("fitting should skip null rows");
+        let batch = evaluate_fit_batch(
+            &[session],
+            FitEvaluationMode::Extrapolate {
+                start: 60.0,
+                end: 61.0,
+                points: 3,
+            },
+        )
+        .expect("the fitted model should remain evaluable");
+
+        series
+            .push_fitted_evaluation_batch(&batch, "reconstructed")
+            .expect("shared-mask source samples should be retained");
+        let reconstructed = series.get_experiment_by_id("reconstructed").unwrap();
+        let grid = reconstructed
+            .dataset
+            .numeric_column_values_with_nulls("time")
+            .unwrap();
+        assert_eq!(grid.len(), batch.source_x.len() + batch.evaluation_x.len());
+        assert!(grid.iter().all(Option::is_some));
+    }
+
+    #[test]
+    fn fit_uses_one_shared_null_mask_and_preserves_missing_x_rows() {
+        let (mut series, exp_id, _, _) = single_component_fit_series();
+        series
+            .try_mutate_by_id(&exp_id, |experiment| {
+                experiment.dataset.frame = experiment.dataset.frame.clone().with_columns([
+                    when(col("time").eq(lit(1.0)))
+                        .then(lit(NULL))
+                        .otherwise(col("time"))
+                        .alias("time"),
+                    when(col("time").eq(lit(2.0)))
+                        .then(lit(NULL))
+                        .otherwise(col("mass"))
+                        .alias("mass"),
+                ]);
+                Ok(())
+            })
+            .expect("different null rows should be injected");
+
+        let session = series
+            .fit_column_and_retain_session(
+                fit_request(&exp_id, FittingModelName::DecExp).with_output_col("fit_mass"),
+            )
+            .expect("rows with either missing input should be excluded as pairs");
+
+        assert_eq!(session.skipped_null_rows, 2);
+        let experiment = series.get_experiment_by_id(&exp_id).unwrap();
+        let times = experiment
+            .dataset
+            .numeric_column_values_with_nulls("time")
+            .unwrap();
+        let fitted = experiment
+            .dataset
+            .numeric_column_values_with_nulls("fit_mass")
+            .unwrap();
+        assert_eq!(times.len(), fitted.len());
+        assert!(fitted[2].is_none(), "null X must remain null in fitted output");
+        assert!(fitted[4].is_some(), "null measured Y still has a fitted prediction");
+    }
+
+    #[test]
+    fn fit_accepts_monotone_descending_x_without_reordering_source_rows() {
+        let (mut series, exp_id, _, _) = single_component_fit_series();
+        series
+            .try_mutate_by_id(&exp_id, |experiment| {
+                experiment.dataset.frame = experiment.dataset.frame.clone().with_columns([
+                    (lit(100.0) - col("time")).alias("time"),
+                    (lit(3.0) * (lit(100.0) - col("time")) + lit(2.0)).alias("mass"),
+                ]);
+                Ok(())
+            })
+            .expect("descending X dataset should be prepared");
+
+        let session = series
+            .fit_column_and_retain_session(
+                fit_request(&exp_id, FittingModelName::Linear).with_output_col("fit_line"),
+            )
+            .expect("monotone descending X should be normalized for the fit backend");
+
+        assert!(session.result.r2 > 0.999_999);
+        assert!(session.training_x.windows(2).all(|pair| pair[0] <= pair[1]));
+        let experiment = series.get_experiment_by_id(&exp_id).unwrap();
+        let times = experiment
+            .dataset
+            .numeric_column_values_with_nulls("time")
+            .unwrap();
+        let fitted = experiment
+            .dataset
+            .numeric_column_values_with_nulls("fit_line")
+            .unwrap();
+        assert!(times.windows(2).all(|pair| pair[0] >= pair[1]));
+        for (time, value) in times.iter().zip(fitted.iter()) {
+            assert_relative_eq!(value.unwrap(), 3.0 * time.unwrap() + 2.0, epsilon = 1e-7);
+        }
+    }
+
+    #[test]
+    fn fit_allows_monotone_repeated_x_but_rejects_direction_changes() {
+        let (mut series, exp_id, _, _) = single_component_fit_series();
+        series
+            .try_mutate_by_id(&exp_id, |experiment| {
+                experiment.dataset.frame = experiment.dataset.frame.clone().with_columns([
+                    when(col("time").eq(lit(1.0)))
+                        .then(lit(0.5))
+                        .otherwise(col("time"))
+                        .alias("time"),
+                    (lit(2.0) * col("time") + lit(1.0)).alias("mass"),
+                ]);
+                Ok(())
+            })
+            .expect("monotone X with a repeated coordinate should be prepared");
+        let repeated = series.fit_column_for_evaluation(
+            fit_request(&exp_id, FittingModelName::Linear),
+        );
+        assert!(repeated.is_ok(), "non-strict monotonicity is sufficient");
+
+        series
+            .try_mutate_by_id(&exp_id, |experiment| {
+                experiment.dataset.frame = experiment.dataset.frame.clone().with_columns([
+                    when(col("time").eq(lit(1.5)))
+                        .then(lit(10.0))
+                        .otherwise(col("time"))
+                        .alias("time"),
+                ]);
+                Ok(())
+            })
+            .expect("non-monotone X should be prepared");
+        let err = series
+            .fit_column_for_evaluation(fit_request(&exp_id, FittingModelName::Linear))
+            .unwrap_err();
+        assert!(err.to_string().contains("must be monotonic"));
+    }
+
+    #[test]
+    fn fit_rejects_too_few_valid_pairs_and_non_finite_inputs_without_mutation() {
+        let (mut series, exp_id, _, _) = single_component_fit_series();
+        series
+            .try_mutate_by_id(&exp_id, |experiment| {
+                experiment.dataset.frame = experiment.dataset.frame.clone().with_columns([
+                    when(col("time").gt(lit(1.0)))
+                        .then(lit(NULL))
+                        .otherwise(col("mass"))
+                        .alias("mass"),
+                ]);
+                Ok(())
+            })
+            .expect("input should be reduced to two valid pairs");
+        assert!(series
+            .fit_column_for_evaluation(fit_request(&exp_id, FittingModelName::Linear))
+            .is_ok());
+
+        series
+            .try_mutate_by_id(&exp_id, |experiment| {
+                experiment.dataset.frame = experiment.dataset.frame.clone().with_columns([
+                    when(col("time").gt(lit(0.0)))
+                        .then(lit(NULL))
+                        .otherwise(col("mass"))
+                        .alias("mass"),
+                ]);
+                Ok(())
+            })
+            .expect("input should be reduced below the linear fit minimum");
+        let error = series
+            .fit_column_for_evaluation(fit_request(&exp_id, FittingModelName::Linear))
+            .unwrap_err();
+        assert!(matches!(error, TGADomainError::OperationContext { .. }));
+
+        let (mut series, exp_id, _, _) = single_component_fit_series();
+        series
+            .try_mutate_by_id(&exp_id, |experiment| {
+                experiment.dataset.frame = experiment.dataset.frame.clone().with_columns([
+                    when(col("time").eq(lit(1.0)))
+                        .then(lit(f64::INFINITY))
+                        .otherwise(col("mass"))
+                        .alias("mass"),
+                ]);
+                Ok(())
+            })
+            .expect("non-finite input should be prepared");
+        assert!(series
+            .fit_column_for_evaluation(fit_request(&exp_id, FittingModelName::Linear))
+            .unwrap_err()
+            .to_string()
+            .contains("non-finite"));
+    }
+
+    #[test]
+    fn custom_formula_lm_and_gavin_fit_and_retain_evaluable_models() {
+        let (_, _, expected_amplitude, expected_rate) = single_component_fit_series();
+        for backend in [CustomFitBackend::LM, CustomFitBackend::Gavin] {
+            let (series, exp_id, _, _) = single_component_fit_series();
+            let request = fit_request(&exp_id, FittingModelName::Linear)
+                .with_custom_model(CustomFitDefinition::Formula {
+                    equation: "a*exp(-k*x)".to_string(),
+                    parameters: vec!["a".to_string(), "k".to_string()],
+                    backend,
+                })
+                .with_initial_guess(vec![expected_amplitude, expected_rate]);
+            let session = series
+                .fit_column_for_evaluation(request)
+                .expect("a valid custom formula should fit");
+
+            assert_eq!(session.result.model_name, "Custom formula");
+            assert_eq!(
+                session.result.method,
+                match backend {
+                    CustomFitBackend::LM => "LM",
+                    CustomFitBackend::Gavin => "GAVIN",
+                }
+            );
+            assert_eq!(session.result.equation, "a*exp(-k*x)");
+            assert!(session.result.r2 > 0.999_99);
+            let coefficients = session
+                .result
+                .coefficients
+                .iter()
+                .cloned()
+                .collect::<HashMap<_, _>>();
+            assert_relative_eq!(coefficients["a"], expected_amplitude, epsilon = 1e-5);
+            assert_relative_eq!(coefficients["k"], expected_rate, epsilon = 1e-7);
+            let prediction = session.fitted_model.evaluate_at(&[0.0, 1.0]).unwrap();
+            assert_eq!(prediction.values.nrows(), 2);
+            assert!(prediction.values.iter().all(|value| value.is_finite()));
+        }
+    }
+
+    #[test]
+    fn custom_varpro_requires_and_uses_an_explicit_separable_basis() {
+        let (series, exp_id, expected_amplitude, expected_rate) = single_component_fit_series();
+        let request = fit_request(&exp_id, FittingModelName::Linear)
+            .with_custom_model(CustomFitDefinition::VarPro {
+                nonlinear_parameters: vec!["k".to_string()],
+                basis: vec![CustomVarProBasis {
+                    coefficient_name: "amplitude".to_string(),
+                    parameter_name: "k".to_string(),
+                    expression: "exp(-k*x)".to_string(),
+                }],
+            })
+            .with_initial_guess(vec![expected_rate]);
+        let session = series
+            .fit_column_for_evaluation(request)
+            .expect("the explicitly separable exponential should fit with VarPro");
+
+        assert_eq!(session.result.method, "VARPRO");
+        assert_eq!(session.result.model_name, "Custom separable VarPro");
+        assert!(session.result.r2 > 0.999_99);
+        let coefficients = session
+            .result
+            .coefficients
+            .iter()
+            .cloned()
+            .collect::<HashMap<_, _>>();
+        assert_relative_eq!(
+            coefficients["amplitude"],
+            expected_amplitude,
+            epsilon = 1e-5
+        );
+        assert_relative_eq!(coefficients["k"], expected_rate, epsilon = 1e-7);
+        assert!(session.result.equation.contains("amplitude*(exp(-k*x))"));
+    }
+
+    #[test]
+    fn invalid_custom_formula_and_parameter_configuration_return_errors_without_mutation() {
+        let (series, exp_id, _, _) = single_component_fit_series();
+        let before = series
+            .get_experiment_by_id(&exp_id)
+            .unwrap()
+            .dataset
+            .history_of_operations
+            .feed_lines();
+        for (equation, parameters, guess) in [
+            ("a*exp(".to_string(), vec!["a".to_string()], vec![1.0]),
+            (
+                "a*x + missing".to_string(),
+                vec!["a".to_string()],
+                vec![1.0],
+            ),
+            ("a*x".to_string(), vec!["a".to_string()], vec![f64::NAN]),
+            ("a*x".to_string(), vec!["a".to_string()], vec![]),
+            ("a/x".to_string(), vec!["a".to_string()], vec![1.0]),
+        ] {
+            let request = fit_request(&exp_id, FittingModelName::Linear)
+                .with_custom_model(CustomFitDefinition::Formula {
+                    equation,
+                    parameters,
+                    backend: CustomFitBackend::LM,
+                })
+                .with_initial_guess(guess);
+            assert!(series.fit_column_for_evaluation(request).is_err());
+        }
+        for basis in [
+            Vec::new(),
+            vec![CustomVarProBasis {
+                coefficient_name: "amplitude".to_string(),
+                parameter_name: "k".to_string(),
+                expression: "exp(-q*x)".to_string(),
+            }],
+        ] {
+            let request = fit_request(&exp_id, FittingModelName::Linear)
+                .with_custom_model(CustomFitDefinition::VarPro {
+                    nonlinear_parameters: vec!["k".to_string()],
+                    basis,
+                })
+                .with_initial_guess(vec![1.0]);
+            assert!(series.fit_column_for_evaluation(request).is_err());
+        }
+        let after = series
+            .get_experiment_by_id(&exp_id)
+            .unwrap()
+            .dataset
+            .history_of_operations
+            .feed_lines();
+        assert_eq!(before, after);
     }
 
     #[test]

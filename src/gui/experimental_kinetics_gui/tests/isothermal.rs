@@ -37,15 +37,46 @@ fn fit_k_for_experiment(
         .fit_model_result
         .as_ref()
         .expect("GUI did not produce a DecExp fit");
+    assert_eq!(
+        result.experiment_id, id,
+        "Fit button did not run for the selected experiment"
+    );
     assert!(result.r2 > 0.98, "{} fit R2={}", id, result.r2);
     let k = result
         .coefficients
         .iter()
         .find_map(|(name, value)| (name == "k").then_some(*value))
         .expect("DecExp fit did not report k");
+    let r2 = result.r2;
+    let archived_before = harness
+        .state()
+        .app
+        .model
+        .series
+        .analysis_results()
+        .records()
+        .len();
+    let save_label = format!("Save {id}");
+    harness.get_by_label(&save_label).scroll_to_me();
+    harness.run();
+    harness.get_by_label(&save_label).click();
+    harness.run();
+    assert_eq!(
+        harness
+            .state()
+            .app
+            .model
+            .series
+            .analysis_results()
+            .records()
+            .len(),
+        archived_before + 1,
+        "fit archive failed: {}",
+        harness.state().app.kinetic_methods_state.fit_model_status
+    );
     println!(
         "[STORY][isothermal-fit] experiment={id} model=DecExp k_per_hour={k:.6} R2={:.6}",
-        result.r2
+        r2
     );
     k
 }
@@ -264,6 +295,117 @@ fn story_three_noisy_isothermal_runs_recover_arrhenius_parameters_and_export() {
             "A={a_estimated}; truth={A_TRUE}"
         );
 
+        // Repeat the parameter recovery through the persisted-coefficients GUI workflow.
+        let fit_ids: Vec<String> = harness
+            .state()
+            .app
+            .model
+            .series
+            .analysis_results()
+            .records()
+            .iter()
+            .map(|record| record.id.clone())
+            .collect();
+        assert_eq!(
+            fit_ids.len(),
+            files.len(),
+            "each successful GUI fit must be explicitly archived"
+        );
+        super::support::click_menu_entry(harness, "Kinetic Methods", "Coefficients Handling");
+        harness
+            .state_mut()
+            .app
+            .kinetic_methods_state
+            .coefficients_physical_stage = "isothermal reaction rate".into();
+        for id in &fit_ids {
+            harness
+                .get_by_label(&format!("Select {id} · k · un-staged"))
+                .click();
+            harness.run();
+        }
+        harness.get_by_label("Calculate Arrhenius fit").click();
+        harness.run();
+        let calculated = harness
+            .state()
+            .app
+            .kinetic_methods_state
+            .coefficients_pending_result
+            .as_ref()
+            .expect("GUI Arrhenius calculation did not produce a result");
+        let crate::Kinetics::experimental_kinetics::analysis_results::AnalysisResultKind::ArrheniusFit(calculated) = &calculated.kind else {
+            panic!("expected typed Arrhenius result")
+        };
+        assert!(
+            (calculated.activation_energy_j_per_mol - E_TRUE).abs() / E_TRUE < 0.12,
+            "GUI coefficient handling produced Ea={} J/mol",
+            calculated.activation_energy_j_per_mol
+        );
+        assert!(
+            (calculated.pre_exponential_per_second.unwrap() / A_TRUE)
+                .ln()
+                .abs()
+                < 0.65,
+            "GUI coefficient handling produced A={} s^-1",
+            calculated.pre_exponential_per_second.unwrap()
+        );
+        assert!(calculated.r_squared_log_space.unwrap() > 0.95);
+        assert_eq!(calculated.parent_fit_ids.len(), files.len());
+        harness.get_by_label("Save Arrhenius result").click();
+        harness.run();
+        let document = tempdir().unwrap();
+        let document_path = document.path().join("coefficient_results.csv");
+        harness
+            .state()
+            .app
+            .model
+            .series
+            .to_csv_series(&document_path)
+            .unwrap();
+        let restored = crate::Kinetics::experimental_kinetics::experiment_series_main::TGASeries::from_csv_series(&document_path).unwrap();
+        let restored_arrhenius = restored
+            .analysis_results()
+            .records()
+            .iter()
+            .find(|record| matches!(&record.kind, &crate::Kinetics::experimental_kinetics::analysis_results::AnalysisResultKind::ArrheniusFit(_)))
+            .expect("typed document lost the Arrhenius result");
+        let crate::Kinetics::experimental_kinetics::analysis_results::AnalysisResultKind::ArrheniusFit(restored_fit) = &restored_arrhenius.kind else {
+            unreachable!()
+        };
+        assert_eq!(restored_fit.parent_fit_ids, fit_ids);
+        assert_eq!(
+            restored_fit.physical_stage_label,
+            "isothermal reaction rate"
+        );
+        assert_eq!(restored_fit.selected_components.len(), files.len());
+        assert_eq!(restored_arrhenius.source_experiments.len(), files.len());
+        for source in &restored_arrhenius.source_experiments {
+            assert_eq!(
+                harness
+                    .state()
+                    .app
+                    .model
+                    .series
+                    .get_experiment_by_id(&source.experiment_id_snapshot)
+                    .unwrap()
+                    .meta
+                    .identity,
+                source.experiment_identity
+            );
+            assert_eq!(
+                restored
+                    .get_experiment_by_id(&source.experiment_id_snapshot)
+                    .unwrap()
+                    .meta
+                    .identity,
+                source.experiment_identity
+            );
+        }
+        assert_eq!(
+            restored.experiments().len(),
+            files.len(),
+            "analysis result must not become an experiment"
+        );
+
         // Run the app's explicit isothermal method against the prepared series.
         {
             let kinetic = &mut harness.state_mut().app.kinetic_methods_state;
@@ -363,14 +505,12 @@ fn story_three_noisy_isothermal_runs_recover_arrhenius_parameters_and_export() {
         super::support::click_menu_entry(harness, "Kinetic Methods", "Isoconversional");
         harness.get_by_label("Calculate").click();
         harness.run();
-        assert!(
-            harness
-                .state()
-                .app
-                .kinetic_methods_state
-                .isoconversional_status
-                .starts_with("Done.")
-        );
+        assert!(harness
+            .state()
+            .app
+            .kinetic_methods_state
+            .isoconversional_status
+            .starts_with("Done."));
     });
 }
 
@@ -457,15 +597,13 @@ fn story_isothermal_golden_pipeline_runs_without_measured_temperature() {
         assert!(output.dataset.schema.mass.is_some());
         assert_eq!(output.meta.resolved_thermal_mode(), crate::Kinetics::experimental_kinetics::experiment_series_main::ExperimentThermalMode::Isothermal);
         assert!(model.message.contains("Golden Pipeline completed"));
-        assert!(
-            harness
-                .state()
-                .app
-                .quick_actions_state
-                .golden_pipeline_dialog
-                .quality_report
-                .is_some()
-        );
+        assert!(harness
+            .state()
+            .app
+            .quick_actions_state
+            .golden_pipeline_dialog
+            .quality_report
+            .is_some());
         assert!(model.series.get_experiment_by_id("isothermal_t_m").is_err());
     });
 }
@@ -578,6 +716,7 @@ fn story_isothermal_method_rejects_series_without_isothermal_metadata() {
             .create_from_synthetic_data(
                 &run.virtual_tga,
                 crate::Kinetics::experimental_kinetics::experiment_series_main::ExperimentMeta {
+                    identity: uuid::Uuid::new_v4().to_string(),
                     id: format!("no_beta_{index}"),
                     heating_rate: None,
                     isothermal_temperature: None,
@@ -603,22 +742,18 @@ fn story_isothermal_method_rejects_series_without_isothermal_metadata() {
         super::support::click_menu_entry(harness, "Kinetic Methods", "Isoconversional");
         harness.get_by_label("Calculate").click();
         harness.run();
-        assert!(
-            harness
-                .state()
-                .app
-                .kinetic_methods_state
-                .isoconversional_status
-                .contains("Error")
-        );
-        assert!(
-            !harness
-                .state()
-                .app
-                .model
-                .list_of_experiments()
-                .contains(&"isoconversional_result".to_string())
-        );
+        assert!(harness
+            .state()
+            .app
+            .kinetic_methods_state
+            .isoconversional_status
+            .contains("Error"));
+        assert!(!harness
+            .state()
+            .app
+            .model
+            .list_of_experiments()
+            .contains(&"isoconversional_result".to_string()));
     });
 }
 

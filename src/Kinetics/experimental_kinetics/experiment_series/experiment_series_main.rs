@@ -139,11 +139,13 @@ macro_rules! tgaseries_forward_mutate {
     };
 }
 
-#[derive(Clone, Debug, Default)]
+#[derive(Clone, Debug)]
 /// ExperimentMeta data structure for the experimental kinetics API layer.
 /// It groups domain data and exposes a stable facade over
 /// dataset-level processing modules used throughout KiThe.
 pub struct ExperimentMeta {
+    /// Immutable identity for provenance; unlike `id`, this is never renamed.
+    pub(crate) identity: String,
     /// experiment identifier (e.g. "β = 10 K/min")
     pub id: String,
 
@@ -177,12 +179,17 @@ impl ExperimentMeta {
     /// to dataset and engine modules in experimental kinetics.
     pub fn new() -> Self {
         Self {
+            identity: uuid::Uuid::new_v4().to_string(),
             id: String::new(),
             heating_rate: None,
             isothermal_temperature: None,
             thermal_mode: ExperimentThermalMode::Unspecified,
             comment: None,
         }
+    }
+
+    pub fn identity(&self) -> &str {
+        &self.identity
     }
 
     /// Resolve explicit mode first, then infer the legacy mode from old metadata.
@@ -196,6 +203,12 @@ impl ExperimentMeta {
             }
             mode => mode,
         }
+    }
+}
+
+impl Default for ExperimentMeta {
+    fn default() -> Self {
+        Self::new()
     }
 }
 
@@ -468,7 +481,9 @@ pub struct TGASeries {
     experiments: Vec<TGAExperiment>,
     exp_map: HashMap<String, usize>,
     data_revision: u64,
+    document_revision: u64,
     calibration_snapshot: Option<CalibrationSnapshot>,
+    pub(crate) analysis_results: super::analysis_results::AnalysisResultCatalog,
 }
 
 /// Calibration coefficients archived with a series file; loading them never changes GUI settings.
@@ -485,6 +500,41 @@ impl CalibrationSnapshot {
 }
 
 impl TGASeries {
+    pub fn analysis_results(&self) -> &super::analysis_results::AnalysisResultCatalog {
+        &self.analysis_results
+    }
+
+    pub fn add_analysis_result(
+        &mut self,
+        record: super::analysis_results::AnalysisResultRecord,
+    ) -> Result<String, TGADomainError> {
+        let mut candidate = self.analysis_results.clone();
+        let id = candidate
+            .insert(record)
+            .map_err(TGADomainError::InvalidOperation)?;
+        candidate
+            .validate_parent_links()
+            .map_err(TGADomainError::InvalidOperation)?;
+        self.analysis_results = candidate;
+        self.mark_document_changed();
+        Ok(id)
+    }
+
+    pub fn merge_analysis_results_from(
+        &mut self,
+        incoming: &super::analysis_results::AnalysisResultCatalog,
+    ) -> Result<(), TGADomainError> {
+        let mut candidate = self.analysis_results.clone();
+        candidate
+            .merge_from(incoming)
+            .map_err(TGADomainError::InvalidOperation)?;
+        if candidate != self.analysis_results {
+            self.analysis_results = candidate;
+            self.mark_document_changed();
+        }
+        Ok(())
+    }
+
     pub fn calibration_snapshot(&self) -> Option<CalibrationSnapshot> {
         self.calibration_snapshot
     }
@@ -497,8 +547,17 @@ impl TGASeries {
         self.data_revision
     }
 
+    pub fn document_revision(&self) -> u64 {
+        self.document_revision
+    }
+
     pub(crate) fn mark_changed(&mut self) {
         self.data_revision = self.data_revision.wrapping_add(1);
+        self.mark_document_changed();
+    }
+
+    pub(crate) fn mark_document_changed(&mut self) {
+        self.document_revision = self.document_revision.wrapping_add(1);
     }
 
     /// Applies a narrowly scoped in-place operation whose implementation validates
@@ -667,6 +726,11 @@ impl TGASeries {
             .id
             .clone();
         let next_id = updated.meta.id.clone();
+        if updated.meta.identity != self.experiments[index].meta.identity {
+            return Err(TGADomainError::InvalidOperation(
+                "An experiment's immutable identity cannot be changed by a data update".into(),
+            ));
+        }
 
         let next_index = if next_id == previous_id {
             None
@@ -795,6 +859,32 @@ impl TGASeries {
         self.try_mutate_by_id_in_place(id, |exp| {
             exp.dataset.filter_rows_inplace(predicate);
             Ok(())
+        })
+    }
+
+    pub fn delete_rows_by_index(
+        &mut self,
+        id: &str,
+        row_indices: &[usize],
+    ) -> Result<(), TGADomainError> {
+        self.try_mutate_by_id_in_place(id, |exp| exp.dataset.delete_rows_by_index(row_indices))
+    }
+
+    pub fn replace_numeric_cell_at_row(
+        &mut self,
+        id: &str,
+        column: &str,
+        row_index: usize,
+        expected_value: f64,
+        replacement_value: f64,
+    ) -> Result<(), TGADomainError> {
+        self.try_mutate_by_id_in_place(id, |exp| {
+            exp.dataset.replace_numeric_cell_at_row(
+                column,
+                row_index,
+                expected_value,
+                replacement_value,
+            )
         })
     }
 

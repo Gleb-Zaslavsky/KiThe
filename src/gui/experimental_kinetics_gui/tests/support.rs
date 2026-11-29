@@ -25,7 +25,7 @@ use std::path::Path;
 
 pub struct StoryState {
     pub app: PlotApp,
-    open: bool,
+    pub open: bool,
 }
 
 pub fn empty_app() -> PlotApp {

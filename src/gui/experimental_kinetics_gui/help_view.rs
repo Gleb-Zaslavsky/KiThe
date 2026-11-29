@@ -4,6 +4,23 @@ use eframe::egui;
 use std::ops::Range;
 use std::path::{Path, PathBuf};
 
+fn contextual_help_request_id() -> egui::Id {
+    egui::Id::unique("experimental_kinetics_contextual_help")
+}
+
+pub(crate) fn contextual_help_link(ui: &mut egui::Ui, topic: &'static str) {
+    if ui
+        .small_button("? Help")
+        .on_hover_text(format!(
+            "Open the Help article for {topic}; this form stays open."
+        ))
+        .clicked()
+    {
+        ui.ctx()
+            .data_mut(|data| data.insert_temp(contextual_help_request_id(), topic.to_owned()));
+    }
+}
+
 #[derive(Clone, Debug)]
 pub struct HelpSectionNode {
     section_index: usize,
@@ -88,9 +105,41 @@ impl HelpLanguage {
             Self::Rus => "help_rus.md",
         }
     }
+
+    fn embedded_markdown(self) -> &'static str {
+        match self {
+            Self::Eng => include_str!("../../assets/help_eng.md"),
+            Self::Rus => include_str!("../../assets/help_rus.md"),
+        }
+    }
+
+    fn embedded_workflows(self) -> &'static str {
+        match self {
+            Self::Eng => include_str!("../../assets/help_workflows_eng.md"),
+            Self::Rus => include_str!("../../assets/help_workflows_rus.md"),
+        }
+    }
 }
 
 impl TestOptions {
+    pub(crate) fn open_requested_contextual_help(&mut self, ctx: &egui::Context) {
+        let requested =
+            ctx.data_mut(|data| data.remove_temp::<String>(contextual_help_request_id()));
+        let Some(topic) = requested else { return };
+
+        if self.parsed_help.sections.is_empty() {
+            let _ = self.reload_help();
+        }
+        self.help_search_query.clear();
+        self.help_selected_section = self
+            .parsed_help
+            .sections
+            .iter()
+            .position(|section| section.title.to_lowercase().contains(&topic.to_lowercase()));
+        self.show_help_window = true;
+        self.help_status = Some(format!("Opened Help: {topic}"));
+    }
+
     pub fn show_help_window_ui(&mut self, ctx: &egui::Context) {
         if !self.show_help_window {
             return;
@@ -122,7 +171,7 @@ impl TestOptions {
                     self.render_help_browser(ui);
                 }
             });
-        self.show_help_window = open;
+        self.show_help_window = open && self.show_help_window;
     }
 
     fn render_help_toolbar(&mut self, ui: &mut egui::Ui) {
@@ -199,7 +248,9 @@ impl TestOptions {
                     egui::TextEdit::multiline(&mut self.help_editor_buffer)
                         .desired_rows(32)
                         .desired_width(f32::INFINITY)
-                        .code_editor(),
+                        .code_editor()
+                        .hint_text("Edit Help Markdown")
+                        .id_source("help_markdown_editor"),
                 );
             });
     }
@@ -231,8 +282,7 @@ impl TestOptions {
 
                             ui.horizontal(|ui| {
                                 if !node.children.is_empty() {
-                                    if ui.small_button(if is_open { "▾" } else { "▸" }).clicked()
-                                    {
+                                    if ui.small_button(if is_open { "-" } else { "+" }).clicked() {
                                         if is_open {
                                             self.help_expanded_sections.remove(&node.section_index);
                                         } else {
@@ -330,35 +380,30 @@ impl TestOptions {
 
     pub(crate) fn reload_help(&mut self) -> Result<(), String> {
         let path = self.current_help_path();
-        match std::fs::read_to_string(&path) {
-            Ok(mut contents) => {
-                let (marker, workflow) = match self.help_lang {
-                    HelpLanguage::Eng => (
-                        "## Typical Workflows",
-                        include_str!("../../assets/help_workflows_eng.md"),
-                    ),
-                    HelpLanguage::Rus => (
-                        "## Типовые рабочие процессы",
-                        include_str!("../../assets/help_workflows_rus.md"),
-                    ),
-                };
-                if !contents.contains(marker) {
-                    contents.push_str("\n\n");
-                    contents.push_str(workflow);
-                }
-                self.parsed_help = parse_help_markdown(&contents);
-                self.help_editor_buffer = contents;
-                self.help_error = None;
-                self.help_status = Some(format!("Loaded {}", path.display()));
-                self.help_selected_section = self.filtered_section_indices().first().copied();
-                Ok(())
-            }
-            Err(err) => {
-                self.parsed_help = HelpDoc::default();
-                self.help_error = Some(format!("Failed to read {}: {}", path.display(), err));
-                Err(err.to_string())
-            }
+        let (mut contents, source_label) = match std::fs::read_to_string(&path) {
+            Ok(contents) => (contents, format!("local override {}", path.display())),
+            Err(_) => (
+                self.help_lang.embedded_markdown().to_string(),
+                "bundled Help".to_string(),
+            ),
+        };
+        let (marker, workflow) = match self.help_lang {
+            HelpLanguage::Eng => ("## Typical Workflows", self.help_lang.embedded_workflows()),
+            HelpLanguage::Rus => (
+                "## Типовые рабочие процессы",
+                self.help_lang.embedded_workflows(),
+            ),
+        };
+        if !contents.contains(marker) {
+            contents.push_str("\n\n");
+            contents.push_str(workflow);
         }
+        self.parsed_help = parse_help_markdown(&contents);
+        self.help_editor_buffer = contents;
+        self.help_error = None;
+        self.help_status = Some(format!("Loaded {source_label}"));
+        self.help_selected_section = self.filtered_section_indices().first().copied();
+        Ok(())
     }
 
     fn save_help(&mut self) -> Result<(), String> {
@@ -663,7 +708,8 @@ fn contains_case_insensitive(haystack: &str, needle: &str) -> bool {
 
 #[cfg(test)]
 mod workflow_help_tests {
-    use super::{HelpLanguage, TestOptions};
+    use super::{HelpLanguage, TestOptions, contextual_help_link};
+    use egui_kittest::{Harness, kittest::Queryable};
 
     #[test]
     fn workflow_help_is_loaded_for_both_languages() {
@@ -691,6 +737,292 @@ mod workflow_help_tests {
                     .iter()
                     .any(|section| section.title.contains(marker))
             );
+            assert!(!options.parsed_help.raw_markdown.contains("РўР"));
+            assert!(!options.parsed_help.raw_markdown.contains("РЎР"));
         }
+    }
+
+    #[test]
+    fn embedded_help_contains_import_paths_and_formula_workflows() {
+        for language in [HelpLanguage::Eng, HelpLanguage::Rus] {
+            let mut options = TestOptions::new();
+            options.help_lang = language;
+            options.reload_help().unwrap();
+            let text = &options.parsed_help.raw_markdown;
+            assert!(text.contains("Import Data"));
+            assert!(text.contains("Open Document"));
+            assert!(text.contains("LSQ"));
+            assert!(text.contains("Simple One-Step Kinetics"));
+            assert!(!text.contains("Calculate kinetic expression"));
+            assert!(!text.contains("Solve BVP"));
+            assert!(!text.contains("(under development)"));
+            assert!(!text.contains("# Run Tests"));
+            assert!(!text.contains("first supported workflow accepts"));
+            assert!(!text.contains("Первая версия принимает"));
+            for topic in [
+                "Formula Column",
+                "Column Manager",
+                "Golden Pipeline",
+                "LSQ Splines",
+                "Fit Model",
+                "Hampel filter",
+                "Savitzky Golay",
+                "Rolling mean",
+                "LOWESS",
+                "Splines",
+                "Isoconversional",
+                "Kissinger",
+                "Coefficients Handling",
+                "Is this a sublimation?",
+                "Combined Kinetics Analysis",
+            ] {
+                assert!(
+                    options
+                        .parsed_help
+                        .sections
+                        .iter()
+                        .any(|section| section.title.contains(topic)),
+                    "missing article for {topic:?} in {language:?}"
+                );
+            }
+
+            match language {
+                HelpLanguage::Eng => {
+                    assert!(text.contains("custom parameters are not automatically treated as rate constants"));
+                    assert!(text.contains("same coefficient and stage from different experiments"));
+                    assert!(text.contains("isothermal experiments at different temperatures"));
+                }
+                HelpLanguage::Rus => {
+                    assert!(text.contains("не объявляются константами скорости автоматически"));
+                    assert!(text.contains("один и тот же коэффициент и стадию у разных опытов"));
+                    assert!(text.contains("изотермические опыты при разных температурах"));
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn advanced_workflow_articles_explain_fit_pipeline_and_column_manager_contracts() {
+        for language in [HelpLanguage::Eng, HelpLanguage::Rus] {
+            let mut options = TestOptions::new();
+            options.help_lang = language;
+            options.reload_help().unwrap();
+            let text = &options.parsed_help.raw_markdown;
+
+            for required in [
+                "Limit fit range",
+                "Exclude missing interval from fit",
+                "Evaluate fitted columns",
+                "Add reconstructed experiment",
+                "R2",
+                "Conversion η min/max",
+                "Delete source row",
+                "Delete columns",
+                "Delete All",
+            ] {
+                assert!(
+                    text.contains(required),
+                    "missing workflow guidance {required:?} in {language:?}"
+                );
+            }
+
+            match language {
+                HelpLanguage::Eng => {
+                    for required in [
+                        "does not merge rows into or change the source",
+                        "publishes the result only after every step succeeds",
+                        "not a full copy of every input column",
+                        "Averaging time is in seconds",
+                        "does not interpolate",
+                        "not proof that a model is physically correct",
+                        "Friedman Integral** is isothermal",
+                        "other listed methods are non-isothermal",
+                    ] {
+                        assert!(
+                            text.to_lowercase().contains(&required.to_lowercase()),
+                            "missing English guidance {required:?}"
+                        );
+                    }
+                }
+                HelpLanguage::Rus => {
+                    for required in [
+                        "исходный опыт не объединяется",
+                        "частичный результат не остаётся",
+                        "не полную копию всех входных колонок",
+                        "задаётся в секундах",
+                        "не интерполирует",
+                        "не доказательство точности",
+                        "Friedman Integral** — изотермический метод",
+                        "остальные методы в списке неизотермические",
+                    ] {
+                        assert!(
+                            text.to_lowercase().contains(&required.to_lowercase()),
+                            "missing Russian guidance {required:?}"
+                        );
+                    }
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn help_window_renders_at_compact_size_in_both_languages() {
+        for language in [HelpLanguage::Eng, HelpLanguage::Rus] {
+            let mut options = TestOptions::new();
+            options.help_lang = language;
+            options.reload_help().unwrap();
+            options.show_help_window = true;
+            let mut harness = Harness::new_ui_state(
+                |ui, options: &mut TestOptions| options.show_help_window_ui(ui.ctx()),
+                options,
+            );
+            harness.set_size(egui::vec2(680.0, 520.0));
+            harness.run();
+            assert!(harness.state().show_help_window);
+            assert!(harness.query_by_label("Close").is_some());
+        }
+    }
+
+    #[test]
+    fn contextual_help_keeps_language_and_selects_the_requested_article() {
+        #[derive(Default)]
+        struct OperationForm {
+            output_name: String,
+        }
+
+        let mut options = TestOptions::new();
+        options.help_lang = HelpLanguage::Rus;
+        options.reload_help().unwrap();
+        let form = OperationForm {
+            output_name: "custom_fit".to_string(),
+        };
+        let mut harness = Harness::new_ui_state(
+            |ui, _state: &mut OperationForm| contextual_help_link(ui, "Fit Model"),
+            form,
+        );
+
+        harness.get_by_label("? Help").click();
+        harness.run();
+        options.open_requested_contextual_help(&harness.ctx);
+
+        assert_eq!(harness.state().output_name, "custom_fit");
+        assert!(options.show_help_window);
+        assert_eq!(options.help_lang, HelpLanguage::Rus);
+        let section = options
+            .help_selected_section
+            .and_then(|index| options.parsed_help.sections.get(index))
+            .expect("contextual article should exist");
+        assert!(section.title.contains("Fit Model"));
+    }
+
+    #[test]
+    fn coefficients_help_link_opens_the_catalog_and_arrhenius_guidance() {
+        #[derive(Default)]
+        struct CoefficientsWindowState {
+            selected_result: String,
+        }
+
+        let mut options = TestOptions::new();
+        options.help_lang = HelpLanguage::Eng;
+        options.reload_help().unwrap();
+        let state = CoefficientsWindowState {
+            selected_result: "fit-17".to_string(),
+        };
+        let mut harness = Harness::new_ui_state(
+            |ui, _state: &mut CoefficientsWindowState| {
+                contextual_help_link(ui, "Coefficients Handling")
+            },
+            state,
+        );
+
+        harness.get_by_label("? Help").click();
+        harness.run();
+        options.open_requested_contextual_help(&harness.ctx);
+
+        assert_eq!(harness.state().selected_result, "fit-17");
+        assert!(options.show_help_window);
+        let section = options
+            .help_selected_section
+            .and_then(|index| options.parsed_help.sections.get(index))
+            .expect("coefficients article should be selected");
+        assert!(section.title.contains("Coefficients Handling"));
+        assert!(options.parsed_help.raw_markdown.contains("same coefficient and stage"));
+        assert!(options
+            .parsed_help
+            .raw_markdown
+            .contains("Show archived Arrhenius plot"));
+        assert!(options
+            .parsed_help
+            .raw_markdown
+            .contains("Publish fitted rate column"));
+    }
+
+    #[test]
+    fn column_manager_help_link_keeps_inspector_selection_and_opens_its_article() {
+        #[derive(Default)]
+        struct ManagerState {
+            selected_column: String,
+        }
+
+        let mut options = TestOptions::new();
+        options.help_lang = HelpLanguage::Rus;
+        options.reload_help().unwrap();
+        let state = ManagerState {
+            selected_column: "sg_mass".to_string(),
+        };
+        let mut harness = Harness::new_ui_state(
+            |ui, _state: &mut ManagerState| contextual_help_link(ui, "Column Manager"),
+            state,
+        );
+
+        harness.get_by_label("? Help").click();
+        harness.run();
+        options.open_requested_contextual_help(&harness.ctx);
+
+        assert_eq!(harness.state().selected_column, "sg_mass");
+        assert!(options.show_help_window);
+        assert_eq!(options.help_lang, HelpLanguage::Rus);
+        let section = options
+            .help_selected_section
+            .and_then(|index| options.parsed_help.sections.get(index))
+            .expect("Column Manager article should be selected");
+        assert!(section.title.contains("Column Manager"));
+    }
+
+    #[test]
+    fn help_close_button_closes_the_window() {
+        let mut options = TestOptions::new();
+        options.reload_help().unwrap();
+        options.show_help_window = true;
+        let mut harness = Harness::new_ui_state(
+            |ui, options: &mut TestOptions| options.show_help_window_ui(ui.ctx()),
+            options,
+        );
+
+        harness.get_by_label("Close").click();
+        harness.run();
+
+        assert!(!harness.state().show_help_window);
+    }
+
+    #[test]
+    fn help_cancel_discards_editor_changes_and_returns_to_browser() {
+        let mut options = TestOptions::new();
+        options.reload_help().unwrap();
+        options.show_help_window = true;
+        options.help_edit_mode = true;
+        options.help_editor_buffer.push_str("\nunsaved edit");
+        let original = options.parsed_help.raw_markdown.clone();
+        let mut harness = Harness::new_ui_state(
+            |ui, options: &mut TestOptions| options.show_help_window_ui(ui.ctx()),
+            options,
+        );
+
+        harness.get_by_label("Cancel").click();
+        harness.run();
+
+        assert!(!harness.state().help_edit_mode);
+        assert_eq!(harness.state().help_editor_buffer, original);
+        assert!(harness.state().show_help_window);
     }
 }

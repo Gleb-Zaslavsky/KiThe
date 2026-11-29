@@ -25,6 +25,109 @@ pub struct ColumnTransformStep {
     pub quality: Option<TransformQuality>,
     pub operation_id: Option<usize>,
     pub reversible: bool,
+    /// Row coverage for the operation; absent in older serialized documents.
+    #[serde(default)]
+    pub coverage: Option<TransformCoverage>,
+}
+
+/// Counts valid and undefined rows without conflating gaps with trimmed edges.
+#[derive(Debug, Clone, Default, serde::Serialize, serde::Deserialize)]
+pub struct TransformCoverage {
+    pub input_rows: usize,
+    pub input_valid_rows: usize,
+    pub input_missing_leading: usize,
+    pub input_missing_internal: usize,
+    pub input_missing_trailing: usize,
+    #[serde(default)]
+    pub input_non_finite_rows: usize,
+    pub output_rows: usize,
+    pub output_defined_rows: usize,
+    pub output_undefined_leading: usize,
+    pub output_undefined_internal: usize,
+    pub output_undefined_trailing: usize,
+    #[serde(default)]
+    pub output_non_finite_rows: usize,
+    pub rows_removed: usize,
+}
+
+impl TransformCoverage {
+    pub fn from_values(
+        input: &[Option<f64>],
+        output: &[Option<f64>],
+        rows_removed: usize,
+    ) -> Self {
+        fn counts(values: &[Option<f64>]) -> (usize, usize, usize, usize, usize) {
+            let is_finite = |value: &Option<f64>| value.is_some_and(f64::is_finite);
+            let first = values.iter().position(is_finite);
+            let last = values.iter().rposition(is_finite);
+            let non_finite = values
+                .iter()
+                .filter(|value| value.is_some_and(|value| !value.is_finite()))
+                .count();
+            match (first, last) {
+                (Some(first), Some(last)) => (
+                    values.iter().filter(|value| is_finite(value)).count(),
+                    first,
+                    values[first..=last]
+                        .iter()
+                        .filter(|value| !is_finite(value))
+                        .count(),
+                    values.len() - last - 1,
+                    non_finite,
+                ),
+                _ => (0, values.len(), 0, 0, non_finite),
+            }
+        }
+
+        let (
+            input_valid_rows,
+            input_missing_leading,
+            input_missing_internal,
+            input_missing_trailing,
+            input_non_finite_rows,
+        ) = counts(input);
+        let (
+            output_defined_rows,
+            output_undefined_leading,
+            output_undefined_internal,
+            output_undefined_trailing,
+            output_non_finite_rows,
+        ) = counts(output);
+        Self {
+            input_rows: input.len(),
+            input_valid_rows,
+            input_missing_leading,
+            input_missing_internal,
+            input_missing_trailing,
+            input_non_finite_rows,
+            output_rows: output.len(),
+            output_defined_rows,
+            output_undefined_leading,
+            output_undefined_internal,
+            output_undefined_trailing,
+            output_non_finite_rows,
+            rows_removed,
+        }
+    }
+
+    pub fn summary(&self) -> String {
+        format!(
+            "Input: {}/{} finite (undefined edges {}+{}, internal {}, non-finite {}); output: {}/{} finite (undefined edges {}+{}, internal {}, non-finite {}); rows removed: {}",
+            self.input_valid_rows,
+            self.input_rows,
+            self.input_missing_leading,
+            self.input_missing_trailing,
+            self.input_missing_internal,
+            self.input_non_finite_rows,
+            self.output_defined_rows,
+            self.output_rows,
+            self.output_undefined_leading,
+            self.output_undefined_trailing,
+            self.output_undefined_internal,
+            self.output_non_finite_rows,
+            self.rows_removed,
+        )
+    }
 }
 
 /// Comparison target used by quality reports.
@@ -101,6 +204,8 @@ pub enum ColumnTransformKind {
     },
     Fitting {
         model: String,
+        #[serde(default)]
+        equation: String,
         x_col: String,
         y_col: String,
         method: String,
@@ -108,6 +213,14 @@ pub enum ColumnTransformKind {
         r2: f64,
         tolerance: f64,
         max_iter: usize,
+    },
+    Formula {
+        x_column: String,
+        expression: String,
+    },
+    FormulaFromColumns {
+        variable_columns: Vec<(String, String)>,
+        expression: String,
     },
     Manual {
         operation: String,
@@ -261,6 +374,7 @@ impl ColumnTransformStep {
             quality,
             operation_id,
             reversible,
+            coverage: None,
         }
     }
 
@@ -271,6 +385,10 @@ impl ColumnTransformStep {
             .map(|q| format!("\n{}", q.pretty_lines().join("\n")))
             .unwrap_or_default();
 
+        let coverage = self.coverage.as_ref()
+            .map(|coverage| format!("\n    coverage: {}", coverage.summary()))
+            .unwrap_or_default();
+
         format!(
             "{} -> {} | input: [{}] | reversible: {} | op_id: {:?}{}",
             self.kind,
@@ -278,7 +396,7 @@ impl ColumnTransformStep {
             self.input_columns.join(", "),
             self.reversible,
             self.operation_id,
-            quality
+            format!("{}{}", quality, coverage)
         )
     }
 }
@@ -430,6 +548,7 @@ impl std::fmt::Display for ColumnTransformKind {
             ),
             ColumnTransformKind::Fitting {
                 model,
+                equation,
                 x_col,
                 y_col,
                 method,
@@ -445,9 +564,24 @@ impl std::fmt::Display for ColumnTransformKind {
                     .join(", ");
                 write!(
                     f,
-                    "fitting(model={}, x={}, y={}, method={}, params=[{}], R2={:.6}, tol={}, max_iter={})",
-                    model, x_col, y_col, method, params, r2, tolerance, max_iter
+                    "fitting(model={}, equation={}, x={}, y={}, method={}, params=[{}], R2={:.6}, tol={}, max_iter={})",
+                    model, equation, x_col, y_col, method, params, r2, tolerance, max_iter
                 )
+            }
+            ColumnTransformKind::Formula {
+                x_column,
+                expression,
+            } => write!(f, "formula(x={}, y={})", x_column, expression),
+            ColumnTransformKind::FormulaFromColumns {
+                variable_columns,
+                expression,
+            } => {
+                let inputs = variable_columns
+                    .iter()
+                    .map(|(variable, column)| format!("{variable}={column}"))
+                    .collect::<Vec<_>>()
+                    .join(", ");
+                write!(f, "formula(inputs=[{inputs}], y={expression})")
             }
             ColumnTransformKind::Manual { operation, details } => match details {
                 Some(details) => write!(f, "manual({}: {})", operation, details),
@@ -543,5 +677,61 @@ mod tests {
         assert_eq!(provenance.steps[0].output_column, "mass");
         assert_eq!(provenance.steps[1].output_column, "smoothed_mass");
         assert_eq!(provenance.steps[1].input_columns, vec!["mass"]);
+    }
+
+    #[test]
+    fn coverage_distinguishes_edges_from_internal_gaps_and_roundtrips() {
+        let coverage = TransformCoverage::from_values(
+            &[None, Some(1.0), None, Some(3.0), None],
+            &[None, Some(1.1), None, Some(2.9), None],
+            0,
+        );
+        assert_eq!(coverage.input_valid_rows, 2);
+        assert_eq!(coverage.input_missing_leading, 1);
+        assert_eq!(coverage.input_missing_internal, 1);
+        assert_eq!(coverage.input_missing_trailing, 1);
+        assert!(coverage.summary().contains("internal 1"));
+
+        let mut provenance = ColumnProvenance::raw("mass");
+        provenance.steps[0].coverage = Some(coverage);
+        let encoded = serde_json::to_value(&provenance).unwrap();
+        let decoded: ColumnProvenance = serde_json::from_value(encoded.clone()).unwrap();
+        assert_eq!(
+            decoded.steps[0].coverage.as_ref().unwrap().input_missing_internal,
+            1
+        );
+
+        let mut legacy = encoded;
+        legacy["steps"][0].as_object_mut().unwrap().remove("coverage");
+        let decoded_legacy: ColumnProvenance = serde_json::from_value(legacy).unwrap();
+        assert!(decoded_legacy.steps[0].coverage.is_none());
+    }
+
+    #[test]
+    fn coverage_counts_non_finite_samples_as_invalid() {
+        let coverage = TransformCoverage::from_values(
+            &[
+                None,
+                Some(f64::NAN),
+                Some(1.0),
+                Some(f64::INFINITY),
+                None,
+            ],
+            &[Some(1.0), Some(f64::NEG_INFINITY), None],
+            0,
+        );
+
+        assert_eq!(coverage.input_valid_rows, 1);
+        assert_eq!(coverage.input_missing_leading, 2);
+        assert_eq!(coverage.input_missing_trailing, 2);
+        assert_eq!(coverage.input_non_finite_rows, 2);
+        assert_eq!(coverage.output_defined_rows, 1);
+        assert_eq!(coverage.output_non_finite_rows, 1);
+        assert!(coverage.summary().contains("non-finite 2"));
+
+        let encoded = serde_json::to_value(&coverage).unwrap();
+        let decoded: TransformCoverage = serde_json::from_value(encoded).unwrap();
+        assert_eq!(decoded.input_non_finite_rows, 2);
+        assert_eq!(decoded.output_non_finite_rows, 1);
     }
 }

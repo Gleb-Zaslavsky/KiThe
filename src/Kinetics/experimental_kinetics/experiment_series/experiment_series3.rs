@@ -245,6 +245,66 @@ impl TGASeries {
         })?;
         Ok(())
     }
+
+    /// Add a formula-derived numeric column to one experiment.
+    pub fn add_formula_column(
+        &mut self,
+        id: &str,
+        name: &str,
+        x_column: &str,
+        expression: &str,
+        unit: Unit,
+        nature: ColumnNature,
+    ) -> Result<(), TGADomainError> {
+        let name = name.to_string();
+        let x_column = x_column.to_string();
+        let expression = expression.to_string();
+        let context_column = x_column.clone();
+        self.try_transform_by_id(id, move |exp| {
+            let dataset =
+                exp.dataset
+                    .add_formula_column(&name, &x_column, &expression, unit, nature)?;
+            Ok(TGAExperiment {
+                dataset,
+                meta: exp.meta,
+            })
+        })
+        .map_err(|error| error.with_context("formula_column", Some(id), Some(&context_column)))
+    }
+
+    /// Add a formula-derived column using multiple variable-to-column bindings.
+    pub fn add_formula_column_from_columns(
+        &mut self,
+        id: &str,
+        name: &str,
+        variable_columns: &[(String, String)],
+        expression: &str,
+        unit: Unit,
+        nature: ColumnNature,
+    ) -> Result<(), TGADomainError> {
+        let name = name.to_string();
+        let bindings = variable_columns.to_vec();
+        let expression = expression.to_string();
+        let context_column = bindings
+            .iter()
+            .map(|(_, column)| column.as_str())
+            .collect::<Vec<_>>()
+            .join(", ");
+        self.try_transform_by_id(id, move |exp| {
+            let dataset = exp.dataset.add_formula_column_from_columns(
+                &name,
+                &bindings,
+                &expression,
+                unit,
+                nature,
+            )?;
+            Ok(TGAExperiment {
+                dataset,
+                meta: exp.meta,
+            })
+        })
+        .map_err(|error| error.with_context("formula_column", Some(id), Some(&context_column)))
+    }
 }
 
 #[cfg(test)]
@@ -521,6 +581,33 @@ mod tests {
             .materialize_vertical_column_by_nature("exp_1", ColumnNature::Mass)
             .unwrap();
         assert_eq!(mass, vec![10.0, 9.8, 9.6]);
+    }
+
+    #[test]
+    fn vertical_materializer_rejects_nulls_instead_of_compacting_rows() {
+        let series = build_series();
+        let mut united = series
+            .concat_into_vertical_stack(None, vec![ColumnNature::Time, ColumnNature::Mass])
+            .unwrap();
+        let mut frame = united.frame.clone().collect().unwrap();
+        let mut mass = frame
+            .column("mass")
+            .unwrap()
+            .f64()
+            .unwrap()
+            .iter()
+            .collect::<Vec<_>>();
+        mass[1] = None;
+        frame
+            .with_column(Series::new("mass".into(), mass).into())
+            .unwrap();
+        united.frame = frame.lazy();
+
+        let error = united
+            .materialize_vertical_column_by_name("exp_1", "mass")
+            .unwrap_err();
+        assert!(error.to_string().contains("contains nulls"));
+        assert!(error.to_string().contains("row-aligned materialization"));
     }
 
     #[test]

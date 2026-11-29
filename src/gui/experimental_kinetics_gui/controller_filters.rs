@@ -1,9 +1,21 @@
 use crate::Kinetics::experimental_kinetics::math::exp_kinetics_smooth_filter::HampelStrategy;
 use crate::Kinetics::experimental_kinetics::one_experiment_dataset::Unit;
+use crate::gui::experimental_kinetics_gui::help_view::contextual_help_link;
 use crate::gui::experimental_kinetics_gui::model::{PlotModel, TGAGUIError};
 use RustedSciThe::numerical::data_processing::lowess_wrapper::LowessConfig;
 use RustedSciThe::numerical::data_processing::splines::SplineKind;
 use std::collections::HashMap;
+
+#[derive(Clone)]
+struct PendingHampelDrop {
+    experiment_id: String,
+    column: String,
+    window: usize,
+    sigma: f64,
+    output_column: Option<String>,
+    rows_to_drop: usize,
+    data_revision: u64,
+}
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum SplineKindChoice {
@@ -15,6 +27,59 @@ enum SplineKindChoice {
 impl Default for SplineKindChoice {
     fn default() -> Self {
         Self::Linear
+    }
+}
+
+fn fresh_or_validate_name(
+    existing: &[String],
+    requested: &str,
+    base: &str,
+) -> Result<String, String> {
+    let requested = requested.trim();
+    if !requested.is_empty() {
+        if existing.iter().any(|name| name == requested) {
+            return Err(format!(
+                "Column '{requested}' already exists. Resampling only creates new columns; choose another name."
+            ));
+        }
+        return Ok(requested.to_string());
+    }
+
+    if !existing.iter().any(|name| name == base) {
+        return Ok(base.to_string());
+    }
+    for suffix in 2_u64.. {
+        let candidate = format!("{base}_{suffix}");
+        if !existing.iter().any(|name| name == &candidate) {
+            return Ok(candidate);
+        }
+    }
+    unreachable!("u64 column-name suffix space exhausted")
+}
+
+fn resolve_lowess_output_name(
+    existing: &[String],
+    source: &str,
+    requested: &str,
+) -> Result<String, String> {
+    let requested = requested.trim();
+    if requested.is_empty() {
+        return fresh_or_validate_name(existing, "", &format!("lowess_{source}"));
+    }
+    if requested != source && existing.iter().any(|name| name == requested) {
+        return Err(format!(
+            "LOWESS output column '{requested}' already exists. Choose a new name or enter the source name '{source}' to replace it explicitly."
+        ));
+    }
+    Ok(requested.to_string())
+}
+
+fn ensure_unique_output_names(names: &[String]) -> Result<(), String> {
+    let mut unique = std::collections::HashSet::with_capacity(names.len());
+    if names.iter().all(|name| unique.insert(name)) {
+        Ok(())
+    } else {
+        Err("The new time and signal columns must have distinct names.".into())
     }
 }
 
@@ -32,6 +97,7 @@ pub struct Mathematics {
     hampel_sigma: f64,
     hampel_strategy: HampelStrategy,
     hampel_out_col: String,
+    pending_hampel_drop: Option<PendingHampelDrop>,
 
     sg_col: Option<String>,
     sg_window: usize,
@@ -50,9 +116,13 @@ pub struct Mathematics {
     splines_bezier_tension: f64,
     splines_out_col: String,
 
+    sql_splines_new_time_col: String,
+    sql_splines_time_col: Option<String>,
+    sql_splines_experiment_id: Option<String>,
+    sql_splines_selected_cols: Vec<String>,
+    sql_splines_out_cols: HashMap<String, String>,
     sql_splines_degree: usize,
     sql_splines_n_points: usize,
-    sql_splines_out_col: String,
     sq_splines_n_internal_knots: usize,
 
     lowess_time_col: Option<String>,
@@ -176,6 +246,7 @@ impl Mathematics {
             hampel_sigma: 3.0,
             hampel_strategy: HampelStrategy::ReplaceWithMedian,
             hampel_out_col: String::new(),
+            pending_hampel_drop: None,
 
             sg_col: None,
             sg_window: 11,
@@ -188,15 +259,19 @@ impl Mathematics {
             rolling_window: 5,
             rolling_out_col: String::new(),
 
-            splines_new_time_col: "t_spline".to_string(),
+            splines_new_time_col: String::new(),
             splines_n_points: 1000,
             splines_kind: SplineKindChoice::Linear,
             splines_bezier_tension: 0.5,
             splines_out_col: String::new(),
 
+            sql_splines_new_time_col: String::new(),
+            sql_splines_time_col: None,
+            sql_splines_experiment_id: None,
+            sql_splines_selected_cols: Vec::new(),
+            sql_splines_out_cols: HashMap::new(),
             sql_splines_degree: 3,
             sql_splines_n_points: 1000,
-            sql_splines_out_col: String::new(),
             sq_splines_n_internal_knots: 0,
 
             lowess_time_col: None,
@@ -256,6 +331,7 @@ impl Mathematics {
 
     pub fn show_windows(&mut self, ctx: &egui::Context, model: &mut PlotModel) {
         self.show_hampel_window(ctx, model);
+        self.show_hampel_drop_confirmation(ctx, model);
         self.show_sg_window(ctx, model);
         self.show_rolling_window(ctx, model);
         self.show_splines_window(ctx, model);
@@ -361,13 +437,17 @@ impl Mathematics {
                 }
 
                 ui.horizontal(|ui| {
-                    let label = ui.label("Window size");
+                    let label = ui.label("Window size").on_hover_text(
+                        "Number of samples used for the local median and MAD; approximate span in X units is shown below.",
+                    );
                     let value = ui.add(egui::DragValue::new(&mut self.hampel_window).speed(1.0));
                     value.labelled_by(label.id);
                 });
                 self.show_window_duration(ui, model, self.hampel_window);
                 ui.horizontal(|ui| {
-                    let label = ui.label("Sigma threshold");
+                    let label = ui.label("Sigma threshold").on_hover_text(
+                        "Outlier cutoff in scaled-MAD units. Larger values flag fewer samples.",
+                    );
                     let value = ui.add(egui::DragValue::new(&mut self.hampel_sigma).speed(0.1));
                     value.labelled_by(label.id);
                 });
@@ -375,7 +455,7 @@ impl Mathematics {
                 let strategy_text = match self.hampel_strategy {
                     HampelStrategy::ReplaceWithMedian => "ReplaceWithMedian",
                     HampelStrategy::ReplaceWithNaN => "ReplaceWithNaN",
-                    HampelStrategy::Drop => "Drop",
+                    HampelStrategy::Drop => "Drop outlier rows",
                 };
                 egui::ComboBox::from_id_salt("hampel_strategy_combo")
                     .selected_text(strategy_text)
@@ -401,7 +481,7 @@ impl Mathematics {
                         if ui
                             .selectable_label(
                                 matches!(self.hampel_strategy, HampelStrategy::Drop),
-                                "Drop",
+                                "Drop outlier rows",
                             )
                             .clicked()
                         {
@@ -410,6 +490,12 @@ impl Mathematics {
                     })
                     .response
                     .accessible_name("Strategy");
+                if matches!(self.hampel_strategy, HampelStrategy::Drop) {
+                    ui.colored_label(
+                        egui::Color32::YELLOW,
+                        "This removes detected rows from every column in the experiment and requires confirmation.",
+                    );
+                }
 
                 ui.horizontal(|ui| {
                     let label = ui.label("Output column (optional)");
@@ -418,7 +504,7 @@ impl Mathematics {
                 });
 
                 ui.horizontal(|ui| {
-                    if ui.button("Apply").on_hover_text("Requires a source column, window size and sigma threshold. A different output name creates a column; using the source name edits it in place.").clicked() {
+                    if ui.button("Apply").on_hover_text("Requires a source column, window size and sigma threshold. A different output name creates a column; using the source name edits it in place. Drop outlier rows removes complete rows from the whole experiment and asks for confirmation.").clicked() {
                         let Some(col) = self.hampel_col.clone().or_else(|| model.this_is_y().ok())
                         else {
                             let _ = model.push_message("Select a column first.");
@@ -430,23 +516,133 @@ impl Mathematics {
                             Some(self.hampel_out_col.trim())
                         };
 
-                        match model.hampel_filter_for_selected_as(
-                            &col,
-                            self.hampel_window.max(1),
-                            self.hampel_sigma,
-                            self.hampel_strategy.clone(),
-                            out_col,
-                        ) {
-                            Ok(()) => Self::finalize_success(model, "Hampel filter applied"),
-                            Err(err) => Self::set_action_error(model, err),
+                        if matches!(self.hampel_strategy, HampelStrategy::Drop) {
+                            let experiment_id = match model.get_experiment_by_selected_curve() {
+                                Ok(id) => id,
+                                Err(error) => {
+                                    Self::set_action_error(model, error);
+                                    return;
+                                }
+                            };
+                            match model.hampel_drop_count_for_experiment(
+                                &experiment_id,
+                                &col,
+                                self.hampel_window.max(1),
+                                self.hampel_sigma,
+                            ) {
+                                Ok(rows_to_drop) => {
+                                    self.pending_hampel_drop = Some(PendingHampelDrop {
+                                        experiment_id,
+                                        column: col,
+                                        window: self.hampel_window.max(1),
+                                        sigma: self.hampel_sigma,
+                                        output_column: out_col.map(str::to_string),
+                                        rows_to_drop,
+                                        data_revision: model.series.data_revision(),
+                                    });
+                                }
+                                Err(error) => Self::set_action_error(model, error),
+                            }
+                        } else {
+                            match model.hampel_filter_for_selected_as(
+                                &col,
+                                self.hampel_window.max(1),
+                                self.hampel_sigma,
+                                self.hampel_strategy.clone(),
+                                out_col,
+                            ) {
+                                Ok(()) => Self::finalize_success(model, "Hampel filter applied"),
+                                Err(err) => Self::set_action_error(model, err),
+                            }
                         }
                     }
                     if ui.button("Close").clicked() {
                         close_clicked = true;
                     }
+                    contextual_help_link(ui, "Hampel filter");
                 });
             });
         self.show_hampel_window = open && !close_clicked;
+    }
+
+    fn show_hampel_drop_confirmation(&mut self, ctx: &egui::Context, model: &mut PlotModel) {
+        let Some(pending) = self.pending_hampel_drop.clone() else {
+            return;
+        };
+        let mut confirm = false;
+        let mut cancel = false;
+        egui::Window::new("Confirm Hampel row deletion")
+            .collapsible(false)
+            .resizable(false)
+            .show(ctx, |ui| {
+                ui.heading(format!(
+                    "Remove {} outlier row(s) from the complete experiment?",
+                    pending.rows_to_drop
+                ));
+                ui.label(format!(
+                    "Experiment: {} | source column: {}",
+                    if pending.experiment_id.is_empty() {
+                        "(unnamed)"
+                    } else {
+                        &pending.experiment_id
+                    },
+                    pending.column
+                ));
+                ui.label(format!(
+                    "Hampel settings: window {}, sigma {}",
+                    pending.window, pending.sigma
+                ));
+                ui.colored_label(
+                    egui::Color32::YELLOW,
+                    "Every removed row disappears from time, temperature, mass, and all other columns. Undo is available.",
+                );
+                ui.horizontal(|ui| {
+                    let button_text = if pending.rows_to_drop == 0 {
+                        "Apply (no rows will be removed)"
+                    } else {
+                        "Delete rows and Apply"
+                    };
+                    if ui.button(button_text).clicked() {
+                        confirm = true;
+                    }
+                    if ui.button("Cancel").clicked() {
+                        cancel = true;
+                    }
+                });
+            });
+
+        if cancel {
+            self.pending_hampel_drop = None;
+        }
+        if confirm {
+            self.pending_hampel_drop = None;
+            if model.series.data_revision() != pending.data_revision {
+                Self::set_action_error(
+                    model,
+                    TGAGUIError::BindingError(
+                        "Data changed while confirmation was open; run Hampel again".into(),
+                    ),
+                );
+                return;
+            }
+            match model.hampel_filter_for_experiment_as(
+                &pending.experiment_id,
+                &pending.column,
+                pending.window,
+                pending.sigma,
+                HampelStrategy::Drop,
+                pending.output_column.as_deref(),
+            ) {
+                Ok(()) => Self::finalize_success(
+                    model,
+                    &format!(
+                        "Hampel removed {} row(s) across the experiment",
+                        pending.rows_to_drop
+                    ),
+                ),
+                Err(error) => Self::set_action_error(model, error),
+            }
+        }
     }
 
     fn show_sg_window(&mut self, ctx: &egui::Context, model: &mut PlotModel) {
@@ -480,23 +676,31 @@ impl Mathematics {
                 }
 
                 ui.horizontal(|ui| {
-                    let label = ui.label("Window size");
+                    let label = ui.label("Window size").on_hover_text(
+                        "Number of samples in each local polynomial fit; approximate span in X units is shown below.",
+                    );
                     let value = ui.add(egui::DragValue::new(&mut self.sg_window).speed(1.0));
                     value.labelled_by(label.id);
                 });
                 self.show_window_duration(ui, model, self.sg_window);
                 ui.horizontal(|ui| {
-                    let label = ui.label("Polynomial order");
+                    let label = ui.label("Polynomial order").on_hover_text(
+                        "Degree of the polynomial fitted inside each SG window; must be lower than the window size.",
+                    );
                     let value = ui.add(egui::DragValue::new(&mut self.sg_poly_order).speed(1.0));
                     value.labelled_by(label.id);
                 });
                 ui.horizontal(|ui| {
-                    let label = ui.label("Derivative order");
+                    let label = ui.label("Derivative order").on_hover_text(
+                        "Zero smooths the signal; a positive value estimates that derivative and does not rebind the source role.",
+                    );
                     let value = ui.add(egui::DragValue::new(&mut self.sg_deriv).speed(1.0));
                     value.labelled_by(label.id);
                 });
                 ui.horizontal(|ui| {
-                    let label = ui.label("Time step");
+                    let label = ui.label("X step").on_hover_text(
+                        "Sample spacing used to scale a derivative. Use the same unit as the selected curve's X column.",
+                    );
                     let value = ui.add(egui::DragValue::new(&mut self.sg_delta).speed(0.1));
                     value.labelled_by(label.id);
                 });
@@ -535,6 +739,7 @@ impl Mathematics {
                     if ui.button("Close").clicked() {
                         close_clicked = true;
                     }
+                    contextual_help_link(ui, "Savitzky Golay");
                 });
             });
         self.show_sg_window = open && !close_clicked;
@@ -571,7 +776,9 @@ impl Mathematics {
                 }
 
                 ui.horizontal(|ui| {
-                    let label = ui.label("Window size");
+                    let label = ui.label("Window size").on_hover_text(
+                        "Number of samples in the moving-average window; approximate span in X units is shown below.",
+                    );
                     let value = ui.add(egui::DragValue::new(&mut self.rolling_window).speed(1.0));
                     value.labelled_by(label.id);
                 });
@@ -608,6 +815,7 @@ impl Mathematics {
                     if ui.button("Close").clicked() {
                         close_clicked = true;
                     }
+                    contextual_help_link(ui, "Rolling mean");
                 });
             });
         self.show_rolling_window = open && !close_clicked;
@@ -624,7 +832,7 @@ impl Mathematics {
             .open(&mut open)
             .resizable(false)
             .show(ctx, |ui| {
-                ui.label("LOWESS fits local weighted regressions against the chosen time column. Select one or more source columns and numeric settings; outputs are separate columns by default, and an output name matching its source replaces that source.");
+                ui.label("LOWESS fits local weighted regressions against the chosen X column. Blank output names create fresh columns; entering the source name explicitly replaces that source.");
                 ui.add_space(4.0);
                 match Self::columns_for_selected(model) {
                     Ok(columns) => {
@@ -674,7 +882,7 @@ impl Mathematics {
                                     .entry(col.clone())
                                     .or_insert_with(String::new);
                                 ui.horizontal(|ui| {
-                                    let label = ui.label(format!("Output for {} (optional)", col));
+                                    let label = ui.label(format!("Output for {} (blank: auto-name)", col));
                                     let input = ui.text_edit_singleline(out_name);
                                     let _ = input.labelled_by(label.id);
                                 });
@@ -689,25 +897,45 @@ impl Mathematics {
 
                 ui.separator();
                 ui.horizontal(|ui| {
-                    let label = ui.label("Fraction");
+                    let label = ui.label("Fraction").on_hover_text(
+                        "Fraction of samples used in each local LOWESS fit; valid range is greater than 0 and at most 1.",
+                    );
                     let input = ui.add(egui::DragValue::new(&mut self.lowess_fraction).speed(0.01));
                     let _ = input.labelled_by(label.id);
                 });
                 ui.horizontal(|ui| {
-                    let label = ui.label("Iterations");
+                    let label = ui.label("Iterations").on_hover_text(
+                        "Number of robust reweighting passes used by LOWESS.",
+                    );
                     let input =
                         ui.add(egui::DragValue::new(&mut self.lowess_iterations).speed(1.0));
                     let _ = input.labelled_by(label.id);
                 });
                 ui.horizontal(|ui| {
-                    let label = ui.label("Delta");
+                    let label = ui.label("Delta").on_hover_text(
+                        "LOWESS evaluation shortcut in the selected X units; zero disables the shortcut.",
+                    );
                     let input = ui.add(egui::DragValue::new(&mut self.lowess_delta).speed(0.001));
                     let _ = input.labelled_by(label.id);
                 });
                 ui.checkbox(&mut self.lowess_parallel, "parallel");
 
                 ui.horizontal(|ui| {
-                    if ui.button("Apply").on_hover_text("Requires a time column, at least one selected column, and fraction/iteration/delta settings. Creates output columns by default; matching an output name to its source edits it in place.").clicked() {
+                    if ui.button("Apply").on_hover_text("Requires an X column, at least one Y column, and fraction/iteration/delta settings. Blank outputs create fresh columns; entering a source name explicitly edits it in place. Every result is plotted against the selected LOWESS X.").clicked() {
+                        let experiment_id = match model.get_experiment_by_selected_curve() {
+                            Ok(id) => id,
+                            Err(error) => {
+                                Self::set_action_error(model, error);
+                                return;
+                            }
+                        };
+                        let columns = match model.list_of_columns(&experiment_id) {
+                            Ok(columns) => columns,
+                            Err(error) => {
+                                Self::set_action_error(model, error);
+                                return;
+                            }
+                        };
                         let Some(time_col) = self.lowess_time_col.clone() else {
                             let _ = model.push_message("Select time_col first.");
                             return;
@@ -725,23 +953,25 @@ impl Mathematics {
                             return;
                         }
 
-                        let out_names_owned: Vec<Option<String>> = source_cols
-                            .iter()
-                            .map(|col| {
-                                self.lowess_out_cols.get(col).and_then(|s| {
-                                    let t = s.trim();
-                                    if t.is_empty() {
-                                        None
-                                    } else {
-                                        Some(t.to_string())
-                                    }
-                                })
-                            })
-                            .collect();
+                        let mut out_names_owned = Vec::with_capacity(source_cols.len());
+                        for col in &source_cols {
+                            let requested = self.lowess_out_cols.get(col).map(String::as_str).unwrap_or("");
+                            match resolve_lowess_output_name(&columns, col, requested) {
+                                Ok(name) => out_names_owned.push(name),
+                                Err(message) => {
+                                    let _ = model.push_message(&message);
+                                    return;
+                                }
+                            }
+                        }
+                        let unique_outputs = out_names_owned.iter().collect::<std::collections::HashSet<_>>();
+                        if unique_outputs.len() != out_names_owned.len() {
+                            let _ = model.push_message("Each LOWESS output must have a distinct column name.");
+                            return;
+                        }
 
                         let col_refs: Vec<&str> = source_cols.iter().map(String::as_str).collect();
-                        let out_refs: Vec<Option<&str>> =
-                            out_names_owned.iter().map(|o| o.as_deref()).collect();
+                        let out_refs: Vec<Option<&str>> = out_names_owned.iter().map(|name| Some(name.as_str())).collect();
 
                         let cfg = LowessConfig {
                             fraction: self.lowess_fraction,
@@ -761,6 +991,7 @@ impl Mathematics {
                     if ui.button("Close").clicked() {
                         close_clicked = true;
                     }
+                    contextual_help_link(ui, "LOWESS");
                 });
             });
         self.show_lowess_window = open && !close_clicked;
@@ -777,15 +1008,17 @@ impl Mathematics {
             .open(&mut open)
             .resizable(false)
             .show(ctx, |ui| {
-                ui.label("Resamples the selected curve onto a new time grid using the chosen linear, cosine or Bezier interpolation. It creates a new time column and a resampled Y column; the original columns are retained.");
+                ui.label("Resamples the selected curve onto a new time grid using linear, cosine or Bezier interpolation. Blank names generate fresh columns. Existing columns, including the source X/Y, are never overwritten.");
                 ui.add_space(4.0);
                 ui.horizontal(|ui| {
-                    let label = ui.label("New time column");
+                    let label = ui.label("New time column (blank: auto-name)");
                     let input = ui.text_edit_singleline(&mut self.splines_new_time_col);
                     let _ = input.labelled_by(label.id);
                 });
                 ui.horizontal(|ui| {
-                    let label = ui.label("Number of points");
+                    let label = ui.label("Number of points").on_hover_text(
+                        "Number of samples in the new resampled X/Y pair; source columns remain unchanged.",
+                    );
                     let input =
                         ui.add(egui::DragValue::new(&mut self.splines_n_points).speed(10.0));
                     let _ = input.labelled_by(label.id);
@@ -821,7 +1054,9 @@ impl Mathematics {
 
                 if self.splines_kind == SplineKindChoice::Bezier {
                     ui.horizontal(|ui| {
-                        let label = ui.label("Bezier tension");
+                        let label = ui.label("Bezier tension").on_hover_text(
+                            "Controls the curvature of the Bezier interpolation; used only for the Bezier spline type.",
+                        );
                         let input = ui.add(
                             egui::DragValue::new(&mut self.splines_bezier_tension).speed(0.05),
                         );
@@ -830,23 +1065,98 @@ impl Mathematics {
                 }
 
                 ui.horizontal(|ui| {
-                    let label = ui.label("Output column (optional)");
+                    let label = ui.label("Output Y column (blank: auto-name)");
                     let input = ui.text_edit_singleline(&mut self.splines_out_col);
                     let _ = input.labelled_by(label.id);
                 });
 
+                let preview_experiment = model.get_experiment_by_selected_curve().ok();
+                let preview_x = model.this_is_x().ok();
+                let preview_y = model.this_is_y().ok();
+                if let (Some(experiment_id), Some(source_x), Some(source_y)) =
+                    (preview_experiment, preview_x, preview_y)
+                {
+                    let columns = model.list_of_columns(&experiment_id).unwrap_or_default();
+                    let new_x = fresh_or_validate_name(
+                        &columns,
+                        &self.splines_new_time_col,
+                        "t_spline",
+                    );
+                    let new_y = fresh_or_validate_name(
+                        &columns,
+                        &self.splines_out_col,
+                        &format!("spline_{source_y}"),
+                    );
+                    ui.group(|ui| {
+                        ui.label(format!(
+                            "Action preview: resample [{source_y}] from '{source_x}' to {} points for experiment '{experiment_id}'.",
+                            self.splines_n_points.max(2)
+                        ));
+                        match (new_x, new_y) {
+                            (Ok(new_x), Ok(new_y)) if new_x != new_y => {
+                                ui.small(format!(
+                                    "Creates fresh X/Y columns '{new_x}' and '{new_y}'; source columns and bindings remain unchanged."
+                                ));
+                            }
+                            _ => {
+                                ui.colored_label(
+                                    egui::Color32::YELLOW,
+                                    "Choose distinct, unused output names before applying.",
+                                );
+                            }
+                        }
+                    });
+                }
+
                 ui.horizontal(|ui| {
-                    if ui.button("Apply").on_hover_text("Requires a new time-column name and point count; Bezier also uses tension. Creates resampled time and Y columns; original columns are retained.").clicked() {
-                        let new_time_col = self.splines_new_time_col.trim();
-                        if new_time_col.is_empty() {
-                            let _ = model.push_message("new_time_col cannot be empty.");
+                    if ui.button("Apply").on_hover_text("Uses the selected curve's X/Y. Blank names create fresh columns; existing columns cannot be overwritten. Creates a resampled X/Y pair and retains the source data.").clicked() {
+                        let experiment_id = match model.get_experiment_by_selected_curve() {
+                            Ok(id) => id,
+                            Err(error) => {
+                                Self::set_action_error(model, error);
+                                return;
+                            }
+                        };
+                        let columns = match model.list_of_columns(&experiment_id) {
+                            Ok(columns) => columns,
+                            Err(error) => {
+                                Self::set_action_error(model, error);
+                                return;
+                            }
+                        };
+                        let source_y = match model.this_is_y() {
+                            Ok(column) => column,
+                            Err(error) => {
+                                Self::set_action_error(model, error);
+                                return;
+                            }
+                        };
+                        let new_time_col = match fresh_or_validate_name(
+                            &columns,
+                            &self.splines_new_time_col,
+                            "t_spline",
+                        ) {
+                            Ok(name) => name,
+                            Err(message) => {
+                                let _ = model.push_message(&message);
+                                return;
+                            }
+                        };
+                        let out_col = match fresh_or_validate_name(
+                            &columns,
+                            &self.splines_out_col,
+                            &format!("spline_{source_y}"),
+                        ) {
+                            Ok(name) => name,
+                            Err(message) => {
+                                let _ = model.push_message(&message);
+                                return;
+                            }
+                        };
+                        if out_col == new_time_col {
+                            let _ = model.push_message("The new X and Y columns must have different names.");
                             return;
                         }
-                        let out_col = if self.splines_out_col.trim().is_empty() {
-                            None
-                        } else {
-                            Some(self.splines_out_col.trim())
-                        };
 
                         let kind = match self.splines_kind {
                             SplineKindChoice::Linear => SplineKind::Linear,
@@ -857,10 +1167,10 @@ impl Mathematics {
                         };
 
                         match model.splines_for_selected_as(
-                            new_time_col,
+                            &new_time_col,
                             self.splines_n_points.max(2),
                             kind,
-                            out_col,
+                            Some(&out_col),
                         ) {
                             Ok(()) => Self::finalize_success(model, "Spline resampling applied"),
                             Err(err) => Self::set_action_error(model, err),
@@ -869,6 +1179,7 @@ impl Mathematics {
                     if ui.button("Close").clicked() {
                         close_clicked = true;
                     }
+                    contextual_help_link(ui, "Splines");
                 });
             });
         self.show_splines_window = open && !close_clicked;
@@ -885,22 +1196,135 @@ impl Mathematics {
             .open(&mut open)
             .resizable(false)
             .show(ctx, |ui| {
-                ui.label("Fits a least-squares B-spline to the selected curve and resamples it. Creates a new time column and fitted Y column; original columns are retained.");
+                ui.label("Fits least-squares B-splines to selected signals and resamples them onto one shared time grid. Only selected signals are rebound as active schema roles; all source columns remain unchanged.");
+                let experiment_id = match model.get_experiment_by_selected_curve() {
+                    Ok(id) => id,
+                    Err(error) => {
+                        ui.colored_label(egui::Color32::RED, Self::error_text(error));
+                        return;
+                    }
+                };
+                let columns = match model.list_of_columns(&experiment_id) {
+                    Ok(columns) => columns,
+                    Err(error) => {
+                        ui.colored_label(egui::Color32::RED, Self::error_text(error));
+                        return;
+                    }
+                };
+                let experiment = match model.series.get_experiment_by_id(&experiment_id) {
+                    Ok(experiment) => experiment,
+                    Err(error) => {
+                        ui.colored_label(egui::Color32::RED, Self::error_text(error.into()));
+                        return;
+                    }
+                };
+                let time_columns = columns
+                    .iter()
+                    .filter(|column| {
+                        experiment
+                            .dataset
+                            .schema
+                            .columns
+                            .get(*column)
+                            .map(|metadata| {
+                                matches!(metadata.unit, Unit::Second | Unit::Minute | Unit::Hour)
+                            })
+                            .unwrap_or(false)
+                    })
+                    .cloned()
+                    .collect::<Vec<_>>();
+                if time_columns.is_empty() {
+                    ui.colored_label(
+                        egui::Color32::YELLOW,
+                        "No column with a time unit is available. Bind a time column before LSQ resampling.",
+                    );
+                    return;
+                }
+                let default_time = model.this_is_x().ok();
+                let default_signal = model.this_is_y().ok();
+                if self.sql_splines_experiment_id.as_deref() != Some(&experiment_id) {
+                    self.sql_splines_experiment_id = Some(experiment_id.clone());
+                    self.sql_splines_time_col = default_time.clone();
+                    self.sql_splines_selected_cols = default_signal
+                        .filter(|column| Some(column.as_str()) != default_time.as_deref())
+                        .into_iter()
+                        .collect();
+                    self.sql_splines_out_cols.clear();
+                }
+
+                Self::selected_column_ui(
+                    ui,
+                    "Time / X column",
+                    "lsq_spline_time_column_combo",
+                    &mut self.sql_splines_time_col,
+                    &time_columns,
+                    default_time.as_deref(),
+                );
+                self.sql_splines_selected_cols.retain(|column| {
+                    columns.contains(column) && !time_columns.contains(column)
+                });
+                self.sql_splines_out_cols
+                    .retain(|column, _| columns.contains(column));
+                ui.label("Signal columns to resample");
+                egui::ScrollArea::vertical()
+                    .id_salt("lsq_spline_signal_columns")
+                    .max_height(200.0)
+                    .show(ui, |ui| {
+                        for column in &columns {
+                            if time_columns.contains(column) {
+                                continue;
+                            }
+                            let mut selected = self.sql_splines_selected_cols.contains(column);
+                            if ui.checkbox(&mut selected, column).changed() {
+                                if selected {
+                                    if !self.sql_splines_selected_cols.contains(column) {
+                                        self.sql_splines_selected_cols.push(column.clone());
+                                    }
+                                } else {
+                                    self.sql_splines_selected_cols
+                                        .retain(|selected_column| selected_column != column);
+                                }
+                            }
+                        }
+                        for column in self.sql_splines_selected_cols.clone() {
+                            let output_name = self
+                                .sql_splines_out_cols
+                                .entry(column.clone())
+                                .or_default();
+                            ui.horizontal(|ui| {
+                                let label =
+                                    ui.label(format!("Output for {column} (blank: auto-name)"));
+                                let input = ui.text_edit_singleline(output_name);
+                                let _ = input.labelled_by(label.id);
+                            });
+                        }
+                    });
+                ui.horizontal(|ui| {
+                    let label = ui.label("New time column (blank: auto-name)");
+                    let input = ui.text_edit_singleline(&mut self.sql_splines_new_time_col);
+                    let _ = input.labelled_by(label.id);
+                });
                 ui.add_space(4.0);
                 ui.horizontal(|ui| {
-                    let label = ui.label("Degree");
+                    let label = ui.label("Degree").on_hover_text(
+                        "Polynomial degree of the least-squares B-spline model.",
+                    );
                     let input =
                         ui.add(egui::DragValue::new(&mut self.sql_splines_degree).speed(1.0));
                     let _ = input.labelled_by(label.id);
                 });
                 ui.horizontal(|ui| {
-                    let label = ui.label("Number of points");
+                    let label = ui.label("Number of points").on_hover_text(
+                        "Number of samples in the shared new grid for all selected signals.",
+                    );
                     let input =
                         ui.add(egui::DragValue::new(&mut self.sql_splines_n_points).speed(10.0));
                     let _ = input.labelled_by(label.id);
                 });
                 ui.horizontal(|ui| {
-                    let label = ui.label("Internal knots");
+                    let label = ui.label("Internal knots").on_hover_text(
+                        "Number of interior B-spline knots. The approximate spacing in X units is shown below.",
+                    );
                     let input = ui.add(
                         egui::DragValue::new(&mut self.sq_splines_n_internal_knots).speed(10.0),
                     );
@@ -919,40 +1343,96 @@ impl Mathematics {
                     ui.small("Knot spacing unavailable: select a curve with a bound time unit and at least two distinct time points.");
                 }
 
-                ui.horizontal(|ui| {
-                    let label = ui.label("Output column (optional)");
-                    let input = ui.text_edit_singleline(&mut self.sql_splines_out_col);
-                    let _ = input.labelled_by(label.id);
+                let selected_signals = self
+                    .sql_splines_selected_cols
+                    .iter()
+                    .map(String::as_str)
+                    .collect::<Vec<_>>();
+                ui.group(|ui| {
+                    ui.label(format!(
+                        "Action preview: resample [{}] from '{}' to {} points for experiment '{}'.",
+                        if selected_signals.is_empty() {
+                            "no signals selected".to_string()
+                        } else {
+                            selected_signals.join(", ")
+                        },
+                        self.sql_splines_time_col.as_deref().unwrap_or("no X selected"),
+                        self.sql_splines_n_points,
+                        experiment_id
+                    ));
+                    ui.small("Creates a fresh time grid and output columns. Source values stay in the frame; only selected signal bindings move to their results.");
                 });
 
                 ui.horizontal(|ui| {
-                    if ui.button("Apply").on_hover_text("Requires degree, point count and internal-knot count. Uses the selected curve's X/Y columns; creates new time and fitted Y columns, retaining the originals.").clicked() {
-                        let time_col = match model.this_is_x() {
-                            Ok(col) => col,
-                            Err(err) => {
-                                Self::set_action_error(model, err);
+                    if ui.button("Apply").on_hover_text("Requires a time/X column and at least one signal column. All selected signals are fitted against the same X and sampled on one shared new time grid. Blank names create fresh columns; existing columns cannot be overwritten. Only selected schema roles are rebound; source data remains available.").clicked() {
+                        let columns = match model.list_of_columns(&experiment_id) {
+                            Ok(columns) => columns,
+                            Err(error) => {
+                                Self::set_action_error(model, error);
                                 return;
                             }
                         };
-                        let y_col = match model.this_is_y() {
-                            Ok(col) => col,
-                            Err(err) => {
-                                Self::set_action_error(model, err);
-                                return;
-                            }
+                        let Some(time_col) = self.sql_splines_time_col.as_deref() else {
+                            let _ = model.push_message("Select a time/X column first.");
+                            return;
                         };
+                        if self.sql_splines_selected_cols.is_empty() {
+                            let _ = model.push_message("Select at least one signal column to resample.");
+                            return;
+                        }
 
-                        let out_col = if self.sql_splines_out_col.trim().is_empty() {
-                            None
-                        } else {
-                            Some(self.sql_splines_out_col.trim())
+                        let new_time_col = match fresh_or_validate_name(
+                            &columns,
+                            &self.sql_splines_new_time_col,
+                            "t_lsq_spline",
+                        ) {
+                            Ok(name) => name,
+                            Err(message) => {
+                                let _ = model.push_message(&message);
+                                return;
+                            }
                         };
+                        let mut output_names = Vec::with_capacity(self.sql_splines_selected_cols.len());
+                        for source in &self.sql_splines_selected_cols {
+                            let requested = self
+                                .sql_splines_out_cols
+                                .get(source)
+                                .map(String::as_str)
+                                .unwrap_or("");
+                            match fresh_or_validate_name(
+                                &columns,
+                                requested,
+                                &format!("lsq_spline_{source}"),
+                            ) {
+                                Ok(name) => output_names.push(name),
+                                Err(message) => {
+                                    let _ = model.push_message(&message);
+                                    return;
+                                }
+                            }
+                        }
+                        let mut all_output_names = vec![new_time_col.clone()];
+                        all_output_names.extend(output_names.iter().cloned());
+                        if let Err(message) = ensure_unique_output_names(&all_output_names) {
+                            let _ = model.push_message(&message);
+                            return;
+                        }
+
+                        let source_refs = self
+                            .sql_splines_selected_cols
+                            .iter()
+                            .map(String::as_str)
+                            .collect::<Vec<_>>();
+                        let output_refs = output_names
+                            .iter()
+                            .map(|name| Some(name.as_str()))
+                            .collect::<Vec<_>>();
 
                         match model.lsq_spline_resample_columns_as(
-                            &time_col,
-                            "t_lsq_spline",
-                            &[&y_col],
-                            &[out_col],
+                            time_col,
+                            &new_time_col,
+                            &source_refs,
+                            &output_refs,
                             self.sql_splines_n_points.max(2),
                             self.sql_splines_degree,
                             self.sq_splines_n_internal_knots,
@@ -966,6 +1446,7 @@ impl Mathematics {
                     if ui.button("Close").clicked() {
                         close_clicked = true;
                     }
+                    contextual_help_link(ui, "LSQ Splines");
                 });
             });
         self.show_sql_splines_window = open && !close_clicked;
@@ -975,10 +1456,16 @@ impl Mathematics {
 #[cfg(test)]
 mod tests {
     use super::Mathematics;
+    use crate::Kinetics::experimental_kinetics::experiment_series_main::{
+        ExperimentMeta, ExperimentThermalMode,
+    };
+    use crate::Kinetics::experimental_kinetics::one_experiment_dataset::Unit;
+    use crate::Kinetics::experimental_kinetics::testing_mod::VirtualTGA;
     use crate::gui::experimental_kinetics_gui::{
         gui_test::load_model_with_two_curves, model::PlotModel,
     };
     use egui_kittest::{Harness, kittest::Queryable};
+    use polars::prelude::{IntoLazy, NamedFrom, Series};
 
     #[test]
     fn failed_filter_graph_refresh_preserves_existing_curves() {
@@ -1017,6 +1504,886 @@ mod tests {
         harness.get_by_label("Close").click();
         harness.run();
         assert!(!harness.state().math.show_hampel_window);
+    }
+
+    #[test]
+    fn hampel_drop_requires_confirmation_and_rebuilds_all_experiment_curves() {
+        struct State {
+            model: PlotModel,
+            math: Mathematics,
+        }
+
+        let time: Vec<f64> = (0..31).map(f64::from).collect();
+        let mut mass: Vec<f64> = time.iter().map(|t| 100.0 - 0.2 * t).collect();
+        mass[15] += 50.0;
+        let synthetic = VirtualTGA {
+            temperature: time.iter().map(|t| 300.0 + 2.0 * t).collect(),
+            mass,
+            time,
+        };
+        let mut model = PlotModel::new();
+        model
+            .series
+            .create_from_synthetic_data(
+                &synthetic,
+                ExperimentMeta {
+                    id: "hampel_drop_gui".into(),
+                    thermal_mode: ExperimentThermalMode::NonIsothermal,
+                    ..ExperimentMeta::default()
+                },
+            )
+            .unwrap();
+        model.set_x("hampel_drop_gui", "time").unwrap();
+        model.set_y("hampel_drop_gui", "mass").unwrap();
+        model.create_points_for_curve("hampel_drop_gui").unwrap();
+        model.set_y("hampel_drop_gui", "temperature").unwrap();
+        model.create_points_for_curve("hampel_drop_gui").unwrap();
+        model.select_curve(0);
+
+        let mut math = Mathematics::new();
+        math.show_hampel_window = true;
+        math.hampel_col = Some("mass".into());
+        math.hampel_window = 11;
+        math.hampel_sigma = 3.0;
+        math.hampel_strategy = crate::Kinetics::experimental_kinetics::math::exp_kinetics_smooth_filter::HampelStrategy::Drop;
+        math.hampel_out_col = "hampel_mass".into();
+        let state = State { model, math };
+        let mut harness = Harness::new_ui_state(
+            |ui, state: &mut State| state.math.show_windows(ui.ctx(), &mut state.model),
+            state,
+        );
+
+        harness.run();
+        let original_height = harness
+            .state()
+            .model
+            .series
+            .get_experiment_by_id("hampel_drop_gui")
+            .unwrap()
+            .dataset
+            .frame
+            .clone()
+            .collect()
+            .unwrap()
+            .height();
+        harness.get_by_label("Apply").click();
+        harness.run();
+        assert_eq!(
+            harness
+                .state()
+                .model
+                .series
+                .get_experiment_by_id("hampel_drop_gui")
+                .unwrap()
+                .dataset
+                .frame
+                .clone()
+                .collect()
+                .unwrap()
+                .height(),
+            original_height,
+            "preflight must not mutate rows before explicit confirmation"
+        );
+        let _confirmation_button = harness.get_by_label("Delete rows and Apply");
+        harness.get_by_label("Cancel").click();
+        harness.run();
+        assert!(harness.state().math.pending_hampel_drop.is_none());
+        assert_eq!(
+            harness
+                .state()
+                .model
+                .series
+                .get_experiment_by_id("hampel_drop_gui")
+                .unwrap()
+                .dataset
+                .frame
+                .clone()
+                .collect()
+                .unwrap()
+                .height(),
+            original_height
+        );
+
+        harness.state_mut().math.show_hampel_window = true;
+        harness.run();
+        harness.get_by_label("Apply").click();
+        harness.run();
+        harness.get_by_label("Delete rows and Apply").click();
+        harness.run();
+
+        let state = harness.state();
+        let experiment = state
+            .model
+            .series
+            .get_experiment_by_id("hampel_drop_gui")
+            .unwrap();
+        let frame = experiment.dataset.frame.clone().collect().unwrap();
+        assert_eq!(frame.height(), original_height - 1);
+        assert_eq!(frame.column("time").unwrap().len(), frame.height());
+        assert_eq!(frame.column("temperature").unwrap().len(), frame.height());
+        assert_eq!(frame.column("mass").unwrap().len(), frame.height());
+        assert_eq!(frame.column("hampel_mass").unwrap().len(), frame.height());
+        assert!(
+            state.model.plots.iter().any(|curve| {
+                curve.experiment_id == "hampel_drop_gui" && curve.y_name == "mass"
+            })
+        );
+        assert!(state.model.plots.iter().any(|curve| {
+            curve.experiment_id == "hampel_drop_gui" && curve.y_name == "temperature"
+        }));
+        assert!(state.model.message.contains("removed 1 row"));
+    }
+
+    #[test]
+    fn gui_filter_chain_handles_null_edges_and_gaps_through_rolling_sg_and_lsq() {
+        struct State {
+            model: PlotModel,
+            math: Mathematics,
+        }
+
+        const ID: &str = "null_filter_chain";
+        let time = (0..120).map(|index| index as f64 * 0.1).collect::<Vec<_>>();
+        let mass = time
+            .iter()
+            .map(|time| 12.0 * (-0.15 * time).exp())
+            .collect::<Vec<_>>();
+        let temperature = time
+            .iter()
+            .map(|time| 300.0 + 2.0 * time)
+            .collect::<Vec<_>>();
+        let mut model = PlotModel::new();
+        model
+            .series
+            .create_from_synthetic_data(
+                &VirtualTGA {
+                    time: time.clone(),
+                    mass,
+                    temperature,
+                },
+                ExperimentMeta {
+                    id: ID.into(),
+                    thermal_mode: ExperimentThermalMode::NonIsothermal,
+                    ..ExperimentMeta::default()
+                },
+            )
+            .unwrap();
+        model.series.bind_time(ID, "time", Unit::Second).unwrap();
+        model.series.bind_mass(ID, "mass", Unit::Milligram).unwrap();
+        model
+            .series
+            .bind_temperature(ID, "temperature", Unit::Kelvin)
+            .unwrap();
+        model
+            .series
+            .mutate_by_id(ID, |experiment| {
+                let mut frame = experiment.dataset.frame.clone().collect().unwrap();
+                let mut values = frame
+                    .column("mass")
+                    .unwrap()
+                    .f64()
+                    .unwrap()
+                    .iter()
+                    .collect::<Vec<_>>();
+                values[48..56].fill(None);
+                frame
+                    .with_column(Series::new("mass".into(), values).into())
+                    .unwrap();
+                experiment.dataset.frame = frame.lazy();
+            })
+            .unwrap();
+        model.set_x(ID, "time").unwrap();
+        model.set_y(ID, "mass").unwrap();
+        model.create_points_for_curve(ID).unwrap();
+        model.select_curve(0);
+        assert_eq!(model.plots[0].point_segments().len(), 2);
+
+        let source_before = model
+            .series
+            .get_experiment_by_id(ID)
+            .unwrap()
+            .dataset
+            .frame
+            .clone()
+            .collect()
+            .unwrap();
+        let source_time = source_before
+            .column("time")
+            .unwrap()
+            .f64()
+            .unwrap()
+            .iter()
+            .collect::<Vec<_>>();
+        let source_mass = source_before
+            .column("mass")
+            .unwrap()
+            .f64()
+            .unwrap()
+            .iter()
+            .collect::<Vec<_>>();
+        let source_temperature = source_before
+            .column("temperature")
+            .unwrap()
+            .f64()
+            .unwrap()
+            .iter()
+            .collect::<Vec<_>>();
+
+        let mut math = Mathematics::new();
+        math.show_rolling_window = true;
+        math.rolling_col = Some("mass".into());
+        math.rolling_window = 7;
+        math.rolling_out_col = "rolling_mass".into();
+        let state = State { model, math };
+        let mut harness = Harness::new_ui_state(
+            |ui, state: &mut State| state.math.show_windows(ui.ctx(), &mut state.model),
+            state,
+        );
+
+        harness.run();
+        harness.get_by_label("Apply").click();
+        harness.run();
+        let frame = harness
+            .state()
+            .model
+            .series
+            .get_experiment_by_id(ID)
+            .unwrap()
+            .dataset
+            .frame
+            .clone()
+            .collect()
+            .unwrap();
+        assert!(frame.column("rolling_mass").unwrap().null_count() > 8);
+        assert_eq!(
+            frame
+                .column("mass")
+                .unwrap()
+                .f64()
+                .unwrap()
+                .iter()
+                .collect::<Vec<_>>(),
+            source_mass
+        );
+        assert!(harness.state().model.plots.iter().any(|curve| {
+            curve.experiment_id == ID
+                && curve.y_name == "rolling_mass"
+                && curve.point_segments().len() >= 2
+        }));
+
+        let rolling_curve = harness
+            .state()
+            .model
+            .plots
+            .iter()
+            .position(|curve| curve.experiment_id == ID && curve.y_name == "rolling_mass")
+            .expect("rolling result should have a graph");
+        harness.state_mut().model.select_curve(rolling_curve);
+        {
+            let math = &mut harness.state_mut().math;
+            math.show_rolling_window = false;
+            math.show_sg_window = true;
+            math.sg_col = Some("rolling_mass".into());
+            math.sg_window = 7;
+            math.sg_poly_order = 2;
+            math.sg_deriv = 0;
+            math.sg_delta = 0.1;
+            math.sg_out_col = "sg_rolling_mass".into();
+        }
+        harness.run();
+        harness.get_by_label("Apply").click();
+        harness.run();
+        let frame = harness
+            .state()
+            .model
+            .series
+            .get_experiment_by_id(ID)
+            .unwrap()
+            .dataset
+            .frame
+            .clone()
+            .collect()
+            .unwrap();
+        assert!(frame.column("sg_rolling_mass").unwrap().null_count() > 8);
+        assert_eq!(
+            frame
+                .column("mass")
+                .unwrap()
+                .f64()
+                .unwrap()
+                .iter()
+                .collect::<Vec<_>>(),
+            source_mass
+        );
+
+        let sg_curve = harness
+            .state()
+            .model
+            .plots
+            .iter()
+            .position(|curve| curve.experiment_id == ID && curve.y_name == "sg_rolling_mass")
+            .expect("SG result should have a graph");
+        harness.state_mut().model.select_curve(sg_curve);
+        harness.state_mut().math.show_sg_window = false;
+        harness.state_mut().math.show_sql_splines_window = true;
+        harness.run();
+        {
+            let math = &mut harness.state_mut().math;
+            math.sql_splines_time_col = Some("time".into());
+            math.sql_splines_selected_cols = vec!["sg_rolling_mass".into(), "temperature".into()];
+            math.sql_splines_new_time_col = "time_resampled".into();
+            math.sql_splines_out_cols
+                .insert("sg_rolling_mass".into(), "lsq_mass".into());
+            math.sql_splines_out_cols
+                .insert("temperature".into(), "lsq_temperature".into());
+            math.sql_splines_n_points = 80;
+            math.sql_splines_degree = 3;
+            math.sq_splines_n_internal_knots = 3;
+        }
+        harness.run();
+        harness.get_by_label("Apply").click();
+        harness.run();
+
+        let state = harness.state();
+        let frame = state
+            .model
+            .series
+            .get_experiment_by_id(ID)
+            .unwrap()
+            .dataset
+            .frame
+            .clone()
+            .collect()
+            .unwrap();
+        for name in ["time_resampled", "lsq_mass", "lsq_temperature"] {
+            assert!(frame.column(name).is_ok(), "missing LSQ output {name}");
+        }
+        assert!(frame.column("lsq_mass").unwrap().null_count() > 0);
+        assert_eq!(
+            frame
+                .column("time")
+                .unwrap()
+                .f64()
+                .unwrap()
+                .iter()
+                .collect::<Vec<_>>(),
+            source_time
+        );
+        assert_eq!(
+            frame
+                .column("mass")
+                .unwrap()
+                .f64()
+                .unwrap()
+                .iter()
+                .collect::<Vec<_>>(),
+            source_mass
+        );
+        assert_eq!(
+            frame
+                .column("temperature")
+                .unwrap()
+                .f64()
+                .unwrap()
+                .iter()
+                .collect::<Vec<_>>(),
+            source_temperature
+        );
+        assert!(state.model.plots.iter().any(|curve| {
+            curve.experiment_id == ID
+                && curve.y_name == "lsq_mass"
+                && curve.point_segments().len() >= 2
+        }));
+        assert!(
+            state
+                .model
+                .message
+                .contains("LSQ Spline resampling applied")
+        );
+    }
+
+    #[test]
+    fn curve_hit_testing_does_not_treat_a_null_gap_as_a_line() {
+        use crate::Kinetics::experimental_kinetics::exp_engine_api::Ranges;
+        use crate::gui::experimental_kinetics_gui::model::PlotCurve;
+
+        let curve = PlotCurve {
+            shown: true,
+            points: vec![[0.0, 0.0], [1.0, 0.0], [9.0, 0.0], [10.0, 0.0]],
+            segment_starts: vec![0, 2],
+            ranges: Ranges {
+                x_min: 0.0,
+                x_max: 10.0,
+                y_min: -1.0,
+                y_max: 1.0,
+            },
+            ..PlotCurve::default()
+        };
+
+        let distance_in_gap = curve.find_nearest_distance([5.0, 0.0]).unwrap();
+        let distance_on_real_segment = curve.find_nearest_distance([0.5, 0.0]).unwrap();
+
+        assert!(
+            distance_in_gap > 0.3,
+            "gap should not be pickable as a line"
+        );
+        assert!(distance_on_real_segment < 1e-12);
+        assert_eq!(curve.point_segments().len(), 2);
+    }
+
+    #[test]
+    fn stale_hampel_confirmation_does_not_apply_to_changed_data() {
+        struct State {
+            model: PlotModel,
+            math: Mathematics,
+        }
+
+        let mut model = load_model_with_two_curves();
+        let experiment_id = model.list_of_experiments()[0].clone();
+        let captured_revision = model.series.data_revision();
+        let mut math = Mathematics::new();
+        math.pending_hampel_drop = Some(super::PendingHampelDrop {
+            experiment_id: experiment_id.clone(),
+            column: "m".into(),
+            window: 5,
+            sigma: 3.0,
+            output_column: None,
+            rows_to_drop: 1,
+            data_revision: captured_revision,
+        });
+        model
+            .series
+            .set_comment(&experiment_id, "changed while confirmation was open")
+            .unwrap();
+        let height_before = model
+            .series
+            .get_experiment_by_id(&experiment_id)
+            .unwrap()
+            .dataset
+            .frame
+            .clone()
+            .collect()
+            .unwrap()
+            .height();
+        let state = State { model, math };
+        let mut harness = Harness::new_ui_state(
+            |ui, state: &mut State| {
+                state
+                    .math
+                    .show_hampel_drop_confirmation(ui.ctx(), &mut state.model)
+            },
+            state,
+        );
+
+        harness.run();
+        harness.get_by_label("Delete rows and Apply").click();
+        harness.run();
+
+        let state = harness.state();
+        assert!(state.math.pending_hampel_drop.is_none());
+        assert!(
+            state
+                .model
+                .message
+                .contains("Data changed while confirmation was open")
+        );
+        assert_eq!(
+            state
+                .model
+                .series
+                .get_experiment_by_id(&experiment_id)
+                .unwrap()
+                .dataset
+                .frame
+                .clone()
+                .collect()
+                .unwrap()
+                .height(),
+            height_before
+        );
+    }
+
+    #[test]
+    fn repeated_spline_resampling_generates_fresh_x_y_pairs_through_the_ui() {
+        let mut model = load_model_with_two_curves();
+        let id = model.list_of_experiments()[0].clone();
+        let mass_curve = model
+            .plots
+            .iter()
+            .position(|curve| curve.y_name == "m")
+            .unwrap();
+        model.select_curve(mass_curve);
+        let mut math = Mathematics::new();
+        math.show_splines_window = true;
+        math.splines_n_points = 500;
+        let state = (model, math);
+        let mut harness = Harness::new_ui_state(
+            |ui, (model, math): &mut (PlotModel, Mathematics)| math.show_windows(ui.ctx(), model),
+            state,
+        );
+
+        harness.run();
+        let action_preview =
+            format!("Action preview: resample [m] from 't' to 500 points for experiment '{id}'.");
+        harness.get_by_label(&action_preview);
+        harness.get_by_label("Apply").click();
+        harness.run();
+        harness.get_by_label("Apply").click();
+        harness.run();
+
+        let model = &harness.state().0;
+        let columns = model.list_of_columns(&id).unwrap();
+        for name in ["t_spline", "t_spline_2", "spline_m", "spline_m_2"] {
+            assert!(
+                columns.iter().any(|column| column == name),
+                "missing {name}"
+            );
+        }
+        for (x, y) in [("t_spline", "spline_m"), ("t_spline_2", "spline_m_2")] {
+            assert!(model.plots.iter().any(|curve| {
+                curve.experiment_id == id && curve.x_name == x && curve.y_name == y
+            }));
+        }
+    }
+
+    #[test]
+    fn spline_resampling_rejects_existing_output_before_mutation() {
+        let mut model = load_model_with_two_curves();
+        let id = model.list_of_experiments()[0].clone();
+        let mass_curve = model
+            .plots
+            .iter()
+            .position(|curve| curve.y_name == "m")
+            .unwrap();
+        model.select_curve(mass_curve);
+        let source_values = model
+            .series
+            .get_experiment_by_id(&id)
+            .unwrap()
+            .dataset
+            .column_as_array1("m")
+            .unwrap();
+        let mut math = Mathematics::new();
+        math.show_splines_window = true;
+        math.splines_out_col = "m".into();
+        let state = (model, math);
+        let mut harness = Harness::new_ui_state(
+            |ui, (model, math): &mut (PlotModel, Mathematics)| math.show_windows(ui.ctx(), model),
+            state,
+        );
+
+        harness.run();
+        harness.get_by_label("Apply").click();
+        harness.run();
+
+        let state = harness.state();
+        assert!(
+            state
+                .0
+                .list_of_columns(&id)
+                .unwrap()
+                .iter()
+                .all(|name| name != "t_spline")
+        );
+        assert!(state.0.message.contains("already exists"));
+        assert_eq!(
+            state
+                .0
+                .series
+                .get_experiment_by_id(&id)
+                .unwrap()
+                .dataset
+                .column_as_array1("m")
+                .unwrap(),
+            source_values
+        );
+    }
+
+    #[test]
+    fn repeated_lsq_resampling_generates_fresh_x_y_pairs_through_the_ui() {
+        let mut model = load_model_with_two_curves();
+        let id = model.list_of_experiments()[0].clone();
+        let mass_curve = model
+            .plots
+            .iter()
+            .position(|curve| curve.y_name == "m")
+            .unwrap();
+        model.select_curve(mass_curve);
+        let mut math = Mathematics::new();
+        math.show_sql_splines_window = true;
+        math.sql_splines_n_points = 500;
+        math.sq_splines_n_internal_knots = 8;
+        let state = (model, math);
+        let mut harness = Harness::new_ui_state(
+            |ui, (model, math): &mut (PlotModel, Mathematics)| math.show_windows(ui.ctx(), model),
+            state,
+        );
+
+        harness.run();
+        harness.get_by_label("Apply").click();
+        harness.run();
+        harness.get_by_label("Apply").click();
+        harness.run();
+
+        let model = &harness.state().0;
+        let columns = model.list_of_columns(&id).unwrap();
+        for name in [
+            "t_lsq_spline",
+            "t_lsq_spline_2",
+            "lsq_spline_m",
+            "lsq_spline_m_2",
+        ] {
+            assert!(
+                columns.iter().any(|column| column == name),
+                "missing {name}"
+            );
+        }
+        for (x, y) in [
+            ("t_lsq_spline", "lsq_spline_m"),
+            ("t_lsq_spline_2", "lsq_spline_m_2"),
+        ] {
+            assert!(model.plots.iter().any(|curve| {
+                curve.experiment_id == id && curve.x_name == x && curve.y_name == y
+            }));
+        }
+    }
+
+    #[test]
+    fn lsq_resampling_rejects_existing_output_before_mutation() {
+        let mut model = load_model_with_two_curves();
+        let id = model.list_of_experiments()[0].clone();
+        let mass_curve = model
+            .plots
+            .iter()
+            .position(|curve| curve.y_name == "m")
+            .unwrap();
+        model.select_curve(mass_curve);
+        let source_values = model
+            .series
+            .get_experiment_by_id(&id)
+            .unwrap()
+            .dataset
+            .column_as_array1("m")
+            .unwrap();
+        let mut math = Mathematics::new();
+        math.show_sql_splines_window = true;
+        math.sql_splines_experiment_id = Some(id.clone());
+        math.sql_splines_time_col = Some("t".into());
+        math.sql_splines_selected_cols = vec!["m".into()];
+        math.sql_splines_out_cols.insert("m".into(), "m".into());
+        let state = (model, math);
+        let mut harness = Harness::new_ui_state(
+            |ui, (model, math): &mut (PlotModel, Mathematics)| math.show_windows(ui.ctx(), model),
+            state,
+        );
+
+        harness.run();
+        harness.get_by_label("Apply").click();
+        harness.run();
+
+        let state = harness.state();
+        assert!(state.0.message.contains("already exists"));
+        assert!(
+            state
+                .0
+                .list_of_columns(&id)
+                .unwrap()
+                .iter()
+                .all(|name| name != "t_lsq_spline")
+        );
+        assert_eq!(
+            state
+                .0
+                .series
+                .get_experiment_by_id(&id)
+                .unwrap()
+                .dataset
+                .column_as_array1("m")
+                .unwrap(),
+            source_values
+        );
+    }
+
+    #[test]
+    fn lsq_resamples_selected_mass_and_temperature_on_one_grid_and_rebinds_both() {
+        use crate::Kinetics::experimental_kinetics::one_experiment_dataset::{ColumnNature, Unit};
+
+        let mut model = load_model_with_two_curves();
+        let id = model.list_of_experiments()[0].clone();
+        let mass_curve = model
+            .plots
+            .iter()
+            .position(|curve| curve.y_name == "m")
+            .unwrap();
+        model.select_curve(mass_curve);
+        let source_time = model
+            .series
+            .get_experiment_by_id(&id)
+            .unwrap()
+            .dataset
+            .column_as_array1("t")
+            .unwrap();
+        model
+            .add_column_from_vec(
+                &id,
+                "t_alt",
+                Unit::Second,
+                ColumnNature::Time,
+                source_time.iter().map(|value| value * 2.0).collect(),
+            )
+            .unwrap();
+        let source_experiment = model.series.get_experiment_by_id(&id).unwrap();
+        let source_mass = source_experiment.dataset.column_as_array1("m").unwrap();
+        let source_temperature = source_experiment.dataset.column_as_array1("T").unwrap();
+
+        let mut math = Mathematics::new();
+        math.show_sql_splines_window = true;
+        math.sql_splines_experiment_id = Some(id.clone());
+        math.sql_splines_time_col = Some("t_alt".into());
+        math.sql_splines_selected_cols = vec!["m".into(), "T".into()];
+        math.sql_splines_n_points = 500;
+        math.sq_splines_n_internal_knots = 8;
+        let state = (model, math);
+        let mut harness = Harness::new_ui_state(
+            |ui, (model, math): &mut (PlotModel, Mathematics)| math.show_windows(ui.ctx(), model),
+            state,
+        );
+
+        harness.run();
+        harness.get_by_label("Apply").click();
+        harness.run();
+
+        let model = &harness.state().0;
+        let experiment = model.series.get_experiment_by_id(&id).unwrap();
+        let frame = experiment.dataset.frame.clone().collect().unwrap();
+        assert_eq!(
+            experiment.dataset.schema.time.as_deref(),
+            Some("t_lsq_spline")
+        );
+        assert_eq!(
+            experiment.dataset.schema.mass.as_deref(),
+            Some("lsq_spline_m")
+        );
+        assert_eq!(
+            experiment.dataset.schema.temperature.as_deref(),
+            Some("lsq_spline_T")
+        );
+        for column in [
+            "m",
+            "T",
+            "t",
+            "t_alt",
+            "t_lsq_spline",
+            "lsq_spline_m",
+            "lsq_spline_T",
+        ] {
+            assert!(frame.column(column).is_ok(), "missing {column}");
+        }
+        assert_eq!(
+            experiment.dataset.column_as_array1("m").unwrap(),
+            source_mass
+        );
+        assert_eq!(
+            experiment.dataset.column_as_array1("T").unwrap(),
+            source_temperature
+        );
+        for column in ["t_lsq_spline", "lsq_spline_m", "lsq_spline_T"] {
+            assert_eq!(
+                frame.column(column).unwrap().null_count(),
+                frame.height() - 500
+            );
+        }
+        for (x, y) in [
+            ("t_lsq_spline", "lsq_spline_m"),
+            ("t_lsq_spline", "lsq_spline_T"),
+        ] {
+            assert!(model.plots.iter().any(|curve| {
+                curve.experiment_id == id && curve.x_name == x && curve.y_name == y
+            }));
+        }
+        assert_eq!(
+            model.active_mass_source_for_experiment(&id).unwrap(),
+            "lsq_spline_m"
+        );
+        assert_eq!(
+            model.active_temperature_source_for_experiment(&id).unwrap(),
+            "lsq_spline_T"
+        );
+    }
+
+    #[test]
+    fn lsq_resampling_rebinds_only_the_selected_signal_role() {
+        use crate::Kinetics::experimental_kinetics::one_experiment_dataset::{ColumnNature, Unit};
+
+        let mut model = load_model_with_two_curves();
+        let id = model.list_of_experiments()[0].clone();
+        let mass_values = model
+            .series
+            .get_experiment_by_id(&id)
+            .unwrap()
+            .dataset
+            .column_as_array1("m")
+            .unwrap();
+        model
+            .add_column_from_vec(
+                &id,
+                "m_alternative",
+                Unit::MilliVolt,
+                ColumnNature::Mass,
+                mass_values.to_vec(),
+            )
+            .unwrap();
+        let mass_curve = model
+            .plots
+            .iter()
+            .position(|curve| curve.y_name == "m")
+            .unwrap();
+        model.select_curve(mass_curve);
+
+        let mut math = Mathematics::new();
+        math.show_sql_splines_window = true;
+        math.sql_splines_experiment_id = Some(id.clone());
+        math.sql_splines_time_col = Some("t".into());
+        math.sql_splines_selected_cols = vec!["m_alternative".into()];
+        math.sql_splines_n_points = 500;
+        math.sq_splines_n_internal_knots = 8;
+        let state = (model, math);
+        let mut harness = Harness::new_ui_state(
+            |ui, (model, math): &mut (PlotModel, Mathematics)| math.show_windows(ui.ctx(), model),
+            state,
+        );
+
+        harness.run();
+        harness.get_by_label("Apply").click();
+        harness.run();
+
+        let model = &harness.state().0;
+        let experiment = model.series.get_experiment_by_id(&id).unwrap();
+        assert_eq!(
+            experiment.dataset.schema.mass.as_deref(),
+            Some("lsq_spline_m_alternative")
+        );
+        assert_eq!(experiment.dataset.schema.temperature.as_deref(), Some("T"));
+        assert_eq!(
+            model.active_mass_source_for_experiment(&id).unwrap(),
+            "lsq_spline_m_alternative"
+        );
+        assert!(
+            experiment
+                .dataset
+                .frame
+                .clone()
+                .collect()
+                .unwrap()
+                .column("T")
+                .is_ok()
+        );
+        assert!(
+            !model
+                .list_of_columns(&id)
+                .unwrap()
+                .iter()
+                .any(|column| column == "lsq_spline_T")
+        );
     }
 }
 

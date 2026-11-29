@@ -10,7 +10,7 @@ mod tests {
         FilterQualityReport, filter_quality_from_arrays,
     };
     use crate::Kinetics::experimental_kinetics::one_experiment_dataset::{
-        ColumnOrigin, TGADataset, TGADomainError, Unit,
+        AffectedColumns, ColumnNature, ColumnOrigin, TGADataset, TGADomainError, Unit,
     };
     use crate::Kinetics::experimental_kinetics::one_experiment_dataset_test::tests::{
         ds_from_csv, make_csv,
@@ -357,6 +357,82 @@ mod tests {
     }
 
     #[test]
+    fn null_edge_trim_rejects_disjoint_valid_ranges_without_mutation() {
+        let csv = make_csv(4, 7322);
+        let mut ds = ds_from_csv(&csv);
+        ds.frame = df!(
+            "time" => [0.0, 1.0, 2.0, 3.0],
+            "mass" => [None, None, Some(8.0), Some(7.0)],
+            "temperature" => [Some(300.0), Some(301.0), None, None]
+        )
+        .unwrap()
+        .lazy();
+        let history_len = ds.history_of_operations.vector_of_operations.len();
+        let undo_depth = ds.undo_depth();
+
+        let result = ds.clone().trim_null_edges();
+
+        assert!(matches!(result, Err(TGADomainError::InvalidOperation(_))));
+        assert_eq!(ds.frame.clone().collect().unwrap().height(), 4);
+        assert_eq!(
+            ds.history_of_operations.vector_of_operations.len(),
+            history_len
+        );
+        assert_eq!(ds.undo_depth(), undo_depth);
+
+        let result = ds
+            .clone()
+            .trim_null_edges_for_columns(&["mass", "temperature"]);
+        assert!(matches!(result, Err(TGADomainError::InvalidOperation(_))));
+        assert_eq!(ds.history_of_operations.vector_of_operations.len(), history_len);
+        assert_eq!(ds.undo_depth(), undo_depth);
+
+        let mut all_null = ds.clone();
+        all_null.frame = df!(
+            "time" => [0.0, 1.0, 2.0, 3.0],
+            "mass" => [None::<f64>, None, None, None],
+            "temperature" => [300.0, 301.0, 302.0, 303.0]
+        )
+        .unwrap()
+        .lazy();
+        assert!(matches!(
+            all_null.trim_null_edges(),
+            Err(TGADomainError::InvalidOperation(_))
+        ));
+    }
+
+    #[test]
+    fn targeted_null_edge_trim_ignores_unrelated_columns_and_logs_row_impact() {
+        let csv = make_csv(5, 7323);
+        let mut ds = ds_from_csv(&csv);
+        ds.frame = df!(
+            "time" => [0.0, 1.0, 2.0, 3.0, 4.0],
+            "mass" => [None, Some(9.0), Some(8.0), Some(7.0), Some(6.0)],
+            "unrelated" => [Some(1.0), Some(2.0), None, None, None]
+        )
+        .unwrap()
+        .lazy();
+
+        let trimmed = ds
+            .trim_null_edges_for_columns(&["mass"])
+            .expect("targeted trim should retain rows supported by mass");
+        let frame = trimmed.frame.collect().unwrap();
+
+        assert_eq!(frame.height(), 4);
+        assert_eq!(
+            frame.column("time").unwrap().f64().unwrap().get(0),
+            Some(1.0)
+        );
+        assert_eq!(frame.column("unrelated").unwrap().null_count(), 3);
+        let record = trimmed
+            .history_of_operations
+            .vector_of_operations
+            .last()
+            .unwrap();
+        assert!(matches!(&record.affected_columns, AffectedColumns::All));
+    }
+
+    #[test]
     fn smooth_columns_defaults_to_new_column_and_records_provenance() {
         let csv = make_csv(1200, 2024);
         let ds = ds_from_csv(&csv);
@@ -392,6 +468,11 @@ mod tests {
         assert!(provenance.contains("raw("));
         assert!(provenance.contains("rolling_mean(window=15)"));
         assert!(provenance.contains("lowess(frac=0.2)"));
+        let steps = &ds3.schema.columns["mass_lowess"].provenance.steps;
+        assert_eq!(steps[0].output_column, "mass");
+        assert_eq!(steps[1].output_column, "rolling_mass");
+        assert_eq!(steps[2].input_columns, vec!["rolling_mass"]);
+        assert_eq!(steps[2].output_column, "mass_lowess");
     }
     //================================================================================================
     //              HAMPEL/MAD
@@ -605,6 +686,40 @@ mod tests {
             resample_all_columns(&df, "time", &requested, SplineKind::Bezier(f64::NAN)),
             Err(TGADomainError::InvalidFilterParameters { .. })
         ));
+
+        let gap_df = DataFrame::new(
+            5,
+            vec![
+                Series::new(
+                    "time".into(),
+                    [Some(0.0), Some(1.0), Some(2.0), Some(3.0), Some(4.0)],
+                )
+                .into(),
+                Series::new(
+                    "mass".into(),
+                    [Some(0.0), Some(1.0), None, Some(9.0), Some(16.0)],
+                )
+                .into(),
+            ],
+        )
+        .unwrap();
+        let gap_sampled = resample_all_columns(
+            &gap_df,
+            "time",
+            &[0.0, 1.0, 2.0, 3.0, 4.0],
+            SplineKind::Linear,
+        )
+        .unwrap();
+        assert_eq!(gap_sampled.column("time").unwrap().null_count(), 1);
+        assert_eq!(gap_sampled.column("mass").unwrap().null_count(), 1);
+        assert_eq!(
+            gap_sampled.column("time").unwrap().f64().unwrap().get(2),
+            None
+        );
+        assert_eq!(
+            gap_sampled.column("mass").unwrap().f64().unwrap().get(2),
+            None
+        );
     }
 
     #[test]
@@ -681,34 +796,6 @@ mod tests {
             output_name_error,
             TGADomainError::ColumnAlreadyExists(name) if name == "temperature"
         ));
-
-        let short_data = VirtualTGA {
-            time: vec![0.0, 1.0, 2.0],
-            temperature: vec![300.0, 301.0, 302.0],
-            mass: vec![10.0, 9.9, 9.8],
-        };
-        let backend_error = TGADataset::create_from_synthetic_data(&short_data)
-            .unwrap()
-            .spline_resample_columns_as(
-                "time",
-                "time_cosine",
-                &["mass"],
-                &[Some("mass_cosine")],
-                2,
-                SplineKind::Cosine,
-            )
-            .unwrap_err();
-        assert!(matches!(
-            backend_error,
-            TGADomainError::OperationContext {
-                operation,
-                column: Some(column),
-                source,
-                ..
-            } if operation == "spline_resample"
-                && column == "mass"
-                && matches!(*source, TGADomainError::InvalidOperation(ref message) if message.contains("RustedSciThe"))
-        ));
     }
 
     #[test]
@@ -743,16 +830,24 @@ mod tests {
             .collect();
         assert_eq!(null_rows, vec![0, 1, 10, 11, 12]);
 
-        assert!(matches!(
-            ds.clone().hampel_filter_as(
+        let hampel_default = ds
+            .clone()
+            .hampel_filter_as(
                 "mass",
                 3,
                 3.0,
                 HampelStrategy::ReplaceWithMedian,
                 Some("hampel_mass"),
-            ),
-            Err(TGADomainError::InvalidOperation(_))
-        ));
+            )
+            .unwrap();
+        let hampel_default_frame = hampel_default.frame.collect().unwrap();
+        assert_eq!(
+            hampel_default_frame
+                .column("hampel_mass")
+                .unwrap()
+                .null_count(),
+            1
+        );
         let hampel = ds
             .clone()
             .hampel_filter_null_safe_as(
@@ -769,18 +864,42 @@ mod tests {
         assert_eq!(hampel_values.get(0), mass[0]);
         assert_eq!(hampel_values.get(29), mass[29]);
 
-        assert!(
-            ds.clone()
-                .sg_filter_column_as("mass", 5, 2, 0, 1.0, Some("sg_mass"))
-                .is_err()
+        let sg = ds
+            .clone()
+            .sg_filter_column_as("mass", 5, 2, 0, 1.0, Some("sg_mass"))
+            .unwrap();
+        let sg_values = sg
+            .frame
+            .collect()
+            .unwrap()
+            .column("sg_mass")
+            .unwrap()
+            .f64()
+            .unwrap()
+            .clone();
+        assert_eq!(sg_values.len(), mass.len());
+        assert_eq!(
+            sg_values.null_count(),
+            mass.iter().filter(|v| v.is_none()).count()
         );
-        assert!(
-            ds.clone()
-                .lowess_filter_column_as("mass", 0.2, Some("lowess_mass"))
-                .is_err()
-        );
-        assert!(
-            ds.spline_resample_columns_as(
+        assert_eq!(sg_values.get(10), None);
+        let lowess = ds
+            .clone()
+            .lowess_filter_column_as("mass", 0.2, Some("lowess_mass"))
+            .unwrap();
+        let lowess_values = lowess
+            .frame
+            .collect()
+            .unwrap()
+            .column("lowess_mass")
+            .unwrap()
+            .f64()
+            .unwrap()
+            .clone();
+        assert_eq!(lowess_values.len(), mass.len());
+        assert_eq!(lowess_values.get(10), None);
+        let spline_after_nulls = ds
+            .spline_resample_columns_as(
                 "time",
                 "time_spline",
                 &["mass"],
@@ -788,8 +907,10 @@ mod tests {
                 20,
                 SplineKind::Linear,
             )
-            .is_err()
-        );
+            .unwrap();
+        let spline_df = spline_after_nulls.frame.collect().unwrap();
+        assert_eq!(spline_df.height(), 30);
+        assert!(spline_df.column("mass_spline").unwrap().null_count() >= 10);
     }
 
     #[test]
@@ -1002,6 +1123,238 @@ mod tests {
     }
 
     #[test]
+    fn hampel_drop_preflight_matches_rows_removed_from_every_column() {
+        let mut mass = vec![10.0; 31];
+        mass[15] = 40.0;
+        let synthetic = VirtualTGA {
+            time: (0..31).map(|index| index as f64).collect(),
+            temperature: (0..31).map(|index| 300.0 + index as f64).collect(),
+            mass,
+        };
+        let dataset = TGADataset::create_from_synthetic_data(&synthetic).unwrap();
+        let expected_removed = dataset.hampel_drop_count("mass", 5, 3.0).unwrap();
+        assert_eq!(expected_removed, 1);
+        assert_eq!(dataset.frame().clone().collect().unwrap().height(), 31);
+
+        let dropped = dataset
+            .clone()
+            .hampel_filter_as("mass", 5, 3.0, HampelStrategy::Drop, Some("mass_hampel"))
+            .unwrap();
+        let frame = dropped.frame().clone().collect().unwrap();
+        assert_eq!(frame.height(), 31 - expected_removed);
+        assert_eq!(frame.column("time").unwrap().len(), frame.height());
+        assert_eq!(frame.column("temperature").unwrap().len(), frame.height());
+        assert_eq!(frame.column("mass").unwrap().len(), frame.height());
+        assert_eq!(frame.column("mass_hampel").unwrap().len(), frame.height());
+
+        let mut gapped = dataset.clone();
+        let mut gapped_frame = gapped.frame().clone().collect().unwrap();
+        let mut gapped_mass = gapped_frame
+            .column("mass")
+            .unwrap()
+            .f64()
+            .unwrap()
+            .iter()
+            .collect::<Vec<_>>();
+        gapped_mass[12..18].fill(None);
+        gapped_mass[25] = Some(40.0);
+        gapped_frame
+            .with_column(Series::new("mass".into(), gapped_mass).into())
+            .unwrap();
+        gapped.frame = gapped_frame.lazy();
+        let gapped_expected = gapped.hampel_drop_count("mass", 5, 3.0).unwrap();
+        assert_eq!(gapped_expected, 1);
+        let gapped_dropped = gapped
+            .clone()
+            .hampel_filter_as("mass", 5, 3.0, HampelStrategy::Drop, Some("mass_hampel"))
+            .unwrap();
+        let gapped_result = gapped_dropped.frame().clone().collect().unwrap();
+        assert_eq!(gapped_result.height(), 31 - gapped_expected);
+        assert_eq!(gapped_result.column("mass").unwrap().null_count(), 6);
+    }
+
+    #[test]
+    fn hampel_drop_rejects_resampled_mixed_grid_without_mutating_dataset() {
+        let dataset = ds_from_csv(&make_csv(240, 9941))
+            .lsq_spline_resample_columns_as(
+                "time",
+                "time_lsq",
+                &["mass"],
+                &[Some("mass_lsq")],
+                120,
+                3,
+                12,
+                RustedSciThe::numerical::data_processing::LSQSplines::SolverKind::Banded,
+            )
+            .unwrap();
+        let before = dataset.frame().clone().collect().unwrap();
+        let columns_before = dataset.list_of_columns();
+        let history_before = dataset.history_of_operations.vector_of_operations.len();
+        let undo_depth_before = dataset.undo_depth();
+
+        let err = dataset
+            .clone()
+            .hampel_filter_as("mass_lsq", 5, 3.0, HampelStrategy::Drop, Some("mass_drop"))
+            .unwrap_err();
+
+        assert!(err.to_string().contains("Hampel Drop removes complete dataframe rows"));
+        assert_eq!(dataset.list_of_columns(), columns_before);
+        assert_eq!(
+            dataset.history_of_operations.vector_of_operations.len(),
+            history_before
+        );
+        assert_eq!(dataset.undo_depth(), undo_depth_before);
+        let after = dataset.frame().clone().collect().unwrap();
+        assert_eq!(before.shape(), after.shape());
+        assert_eq!(before.column("time").unwrap(), after.column("time").unwrap());
+        assert_eq!(
+            before.column("mass").unwrap(),
+            after.column("mass").unwrap()
+        );
+    }
+
+    #[test]
+    fn hampel_drop_rejects_nulls_in_bound_time_before_recording_operation() {
+        let csv = make_csv(80, 9942);
+        let mut dataset = ds_from_csv(&csv);
+        let mut frame = dataset.frame().clone().collect().unwrap();
+        let mut times = frame
+            .column("time")
+            .unwrap()
+            .f64()
+            .unwrap()
+            .iter()
+            .collect::<Vec<_>>();
+        times[20] = None;
+        frame
+            .with_column(Series::new("time".into(), times).into())
+            .unwrap();
+        dataset.frame = frame.lazy();
+        let history_before = dataset.history_of_operations.vector_of_operations.len();
+        let undo_depth_before = dataset.undo_depth();
+
+        let err = dataset
+            .clone()
+            .hampel_filter_as("mass", 5, 3.0, HampelStrategy::Drop, Some("mass_drop"))
+            .unwrap_err();
+
+        assert!(err.to_string().contains("Hampel Drop removes complete dataframe rows"));
+        assert_eq!(
+            dataset.history_of_operations.vector_of_operations.len(),
+            history_before
+        );
+        assert_eq!(dataset.undo_depth(), undo_depth_before);
+        assert!(!dataset.list_of_columns().contains(&"mass_drop".to_string()));
+    }
+
+    #[test]
+    fn sg_derivative_keeps_source_binding_and_records_rate_metadata() {
+        let time = (0..31).map(|index| index as f64).collect::<Vec<_>>();
+        let synthetic = VirtualTGA {
+            temperature: time.iter().map(|t| 400.0 + 2.0 * t).collect(),
+            mass: time.iter().map(|t| 100.0 - 0.5 * t).collect(),
+            time,
+        };
+        let dataset = TGADataset::create_from_synthetic_data(&synthetic).unwrap();
+        let original_mass = dataset.column_as_array1("mass").unwrap();
+
+        let differentiated = dataset
+            .sg_filter_column_as("mass", 5, 2, 1, 1.0, Some("mass_rate_sg"))
+            .unwrap();
+        assert_eq!(differentiated.schema.mass.as_deref(), Some("mass"));
+        assert_eq!(differentiated.schema.dm_dt.as_deref(), Some("mass_rate_sg"));
+        assert_eq!(
+            differentiated.schema.columns["mass"].nature,
+            ColumnNature::Mass
+        );
+        assert_eq!(differentiated.schema.columns["mass"].unit, Unit::Milligram);
+        assert_eq!(
+            differentiated.schema.columns["mass_rate_sg"].nature,
+            ColumnNature::MassRate
+        );
+        assert_eq!(
+            differentiated.schema.columns["mass_rate_sg"].unit,
+            Unit::MilligramPerSecond
+        );
+        assert!(matches!(
+            differentiated.schema.columns["mass_rate_sg"]
+            .provenance
+            .steps
+            .last()
+            .unwrap()
+            .quality
+            .as_ref()
+            .map(|quality| &quality.status),
+            Some(crate::Kinetics::experimental_kinetics::column_provenance::QualityStatus::NotApplicable(_))
+        ));
+        assert_eq!(
+            differentiated.column_as_array1("mass").unwrap(),
+            original_mass
+        );
+
+        let converted = differentiated
+            .conversion_from_column("mass", 0.0, 30.0, "eta_from_raw_mass")
+            .unwrap();
+        let expected_initial_mass = original_mass.mean().unwrap();
+        let expected_eta = 1.0 - original_mass[15] / expected_initial_mass;
+        let actual_eta = converted.column_as_array1("eta_from_raw_mass").unwrap();
+        assert!((actual_eta[15] - expected_eta).abs() < 1e-12);
+
+        let differentiated_temperature = converted
+            .sg_filter_column_as("temperature", 5, 2, 1, 1.0, Some("temperature_rate_sg"))
+            .unwrap();
+        assert_eq!(
+            differentiated_temperature.schema.temperature.as_deref(),
+            Some("temperature")
+        );
+        assert_eq!(
+            differentiated_temperature.schema.dT_dt.as_deref(),
+            Some("temperature_rate_sg")
+        );
+        assert_eq!(
+            differentiated_temperature.schema.columns["temperature_rate_sg"].nature,
+            ColumnNature::TemperatureRate
+        );
+        assert_eq!(
+            differentiated_temperature.schema.columns["temperature_rate_sg"].unit,
+            Unit::KelvinPerSecond
+        );
+
+        let csv = tempfile::NamedTempFile::new().unwrap();
+        differentiated_temperature
+            .to_csv_with_units(csv.path())
+            .unwrap();
+        let restored = TGADataset::from_csv_with_units(csv.path()).unwrap();
+        assert_eq!(restored.schema.mass.as_deref(), Some("mass"));
+        assert_eq!(
+            restored.schema.dT_dt.as_deref(),
+            Some("temperature_rate_sg")
+        );
+        assert_eq!(
+            restored.schema.columns["temperature_rate_sg"].nature,
+            ColumnNature::TemperatureRate
+        );
+        assert_eq!(
+            restored.schema.columns["temperature_rate_sg"].unit,
+            Unit::KelvinPerSecond
+        );
+    }
+
+    #[test]
+    fn sg_derivative_rejects_in_place_overwrite() {
+        let synthetic = VirtualTGA {
+            time: (0..11).map(|index| index as f64).collect(),
+            temperature: vec![500.0; 11],
+            mass: (0..11).map(|index| 10.0 - index as f64).collect(),
+        };
+        let dataset = TGADataset::create_from_synthetic_data(&synthetic).unwrap();
+        let error = dataset
+            .sg_filter_column_as("mass", 5, 2, 1, 1.0, Some("mass"))
+            .unwrap_err();
+        assert!(error.to_string().contains("separate output column"));
+    }
+
+    #[test]
     fn lowess_filter_column_overwrites_column() {
         let csv = make_csv(800, 903);
         let ds = ds_from_csv(&csv);
@@ -1095,6 +1448,48 @@ mod tests {
             HampelStrategy::ReplaceWithMedian,
             Some("hampel_mass"),
         )
+    }
+
+    #[test]
+    fn hampel_rejects_when_every_non_null_segment_is_shorter_than_window() {
+        let csv = make_csv(7, 7324);
+        let mut ds = ds_from_csv(&csv);
+        ds.frame = df!(
+            "time" => [0.0, 1.0, 2.0, 3.0, 4.0, 5.0, 6.0],
+            "mass" => [Some(10.0), Some(9.0), None, Some(8.0), Some(7.0), None, Some(6.0)],
+            "temperature" => [300.0, 301.0, 302.0, 303.0, 304.0, 305.0, 306.0]
+        )
+        .unwrap()
+        .lazy();
+        let history_len = ds.history_of_operations.vector_of_operations.len();
+        let undo_depth = ds.undo_depth();
+
+        let result = ds.clone().hampel_filter_null_safe_as(
+            "mass",
+            3,
+            3.0,
+            HampelStrategy::ReplaceWithMedian,
+            Some("hampel_mass"),
+        );
+
+        assert!(matches!(
+            result,
+            Err(TGADomainError::OperationContext { source, .. })
+                if matches!(*source, TGADomainError::InvalidFilterParameters { .. })
+        ));
+        assert_eq!(
+            ds.history_of_operations.vector_of_operations.len(),
+            history_len
+        );
+        assert_eq!(ds.undo_depth(), undo_depth);
+        assert!(
+            ds.frame
+                .clone()
+                .collect()
+                .unwrap()
+                .column("hampel_mass")
+                .is_err()
+        );
     }
 
     fn sg_mass(
@@ -1647,13 +2042,26 @@ mod tests {
     #[test]
     fn apply_golden_pipeline_adds_expected_columns_and_reports_them() {
         let csv = make_csv(1200, 20260304);
-        let ds = ds_from_csv(&csv)
+        let mut ds = ds_from_csv(&csv)
             .bind_time("time", Unit::Second)
             .unwrap()
             .bind_mass("mass", Unit::MilliVolt)
             .unwrap()
             .bind_temperature("temperature", Unit::Celsius)
             .unwrap();
+        let mut source_frame = ds.frame.clone().collect().unwrap();
+        let mut temperatures = source_frame
+            .column("temperature")
+            .unwrap()
+            .f64()
+            .unwrap()
+            .iter()
+            .collect::<Vec<_>>();
+        temperatures[..12].fill(None);
+        source_frame
+            .with_column(Series::new("temperature".into(), temperatures).into())
+            .unwrap();
+        ds.frame = source_frame.lazy();
 
         let cfg = GoldenPipelineConfig {
             k: 1.0,
@@ -1681,8 +2089,10 @@ mod tests {
         let df = ds2.frame.collect().unwrap();
 
         for col in [
-            "alpha",
-            "eta",
+            "lsq_spline_mass",
+            "lsq_spline_alpha",
+            "lsq_spline_eta",
+            "lsq_spline_temperature",
             "dT/dt",
             "dalpha_dt",
             "deta_dt",
@@ -1695,6 +2105,8 @@ mod tests {
                 col
             );
         }
+        assert_eq!(df.height(), 300, "source temperature nulls must not trim the resampled grid");
+        assert!(!new_columns.iter().any(|column| column == "alpha" || column == "eta"));
 
         assert_eq!(
             ds2.schema.columns.get("dT/dt").unwrap().unit,
@@ -1797,28 +2209,16 @@ mod tests {
             .spline_resample_columns("time", "new_time", &["mass"], 300, SplineKind::Cosine)
             .unwrap();
         let _inv = PipelineInvariantTest::from_lazy(&ds.frame).unwrap();
-        let mass = ds.get_mass().unwrap();
+        let aligned = ds.materialize("new_time", &["mass"]).unwrap();
+        let mass = aligned.columns["mass"].as_slice();
         println!("mass {:?}", mass);
         let df = ds.frame.collect().unwrap();
         let stats = column_stats(&df, "mass").unwrap();
         println!("columstats {:?}", stats);
-        let mass_vals: Vec<f64> = df
-            .column("mass")
-            .unwrap()
-            .f64()
-            .unwrap()
-            .iter()
-            .flatten()
-            .collect();
-        let time_vals: Vec<f64> = df
-            .column("new_time")
-            .unwrap()
-            .f64()
-            .unwrap()
-            .iter()
-            .flatten()
-            .collect();
+        let mass_vals = mass;
+        let time_vals = aligned.grid.as_slice();
         assert!(!mass_vals.is_empty());
+        assert_eq!(mass_vals.len(), time_vals.len());
         assert!(!time_vals.is_empty());
         assert!(mass_vals.iter().all(|v| v.is_finite()));
         assert!(time_vals.windows(2).all(|pair| pair[1] > pair[0]));
@@ -1952,6 +2352,134 @@ mod tests {
     }
 
     #[test]
+    fn splines_keep_common_null_gaps_and_allow_smoothing_after_resampling() {
+        let csv = make_csv(300, 8128);
+        let ds = ds_from_csv(&csv);
+        let mut frame = ds.frame.clone().collect().unwrap();
+        let mut mass = frame
+            .column("mass")
+            .unwrap()
+            .f64()
+            .unwrap()
+            .iter()
+            .collect::<Vec<_>>();
+        let mut temperature = frame
+            .column("temperature")
+            .unwrap()
+            .f64()
+            .unwrap()
+            .iter()
+            .collect::<Vec<_>>();
+        for value in &mut mass[95..125] {
+            *value = None;
+        }
+        for value in &mut temperature[115..145] {
+            *value = None;
+        }
+        frame
+            .with_column(Series::new("mass".into(), mass).into())
+            .unwrap();
+        frame
+            .with_column(Series::new("temperature".into(), temperature).into())
+            .unwrap();
+        let mut ds = ds;
+        ds.frame = frame.lazy();
+
+        let lowess = ds
+            .clone()
+            .lowess_smooth_columns_as(
+                "time",
+                &["mass", "temperature"],
+                &[Some("mass_lowess"), Some("temperature_lowess")],
+                LowessConfig::default(),
+            )
+            .unwrap();
+        let lowess_frame = lowess.frame.collect().unwrap();
+        let lowess_mass = lowess_frame.column("mass_lowess").unwrap().f64().unwrap();
+        let lowess_temp = lowess_frame
+            .column("temperature_lowess")
+            .unwrap()
+            .f64()
+            .unwrap();
+        assert_eq!(lowess_mass.null_count(), lowess_temp.null_count());
+        for index in 95..145 {
+            assert_eq!(lowess_mass.get(index), None);
+            assert_eq!(lowess_temp.get(index), None);
+        }
+
+        let ordinary = ds
+            .clone()
+            .spline_resample_columns_as(
+                "time",
+                "time_spline",
+                &["mass", "temperature"],
+                &[Some("mass_spline"), Some("temperature_spline")],
+                200,
+                SplineKind::Linear,
+            )
+            .unwrap();
+        let ordinary_frame = ordinary.frame.clone().collect().unwrap();
+        let ordinary_time = ordinary_frame.column("time_spline").unwrap().f64().unwrap();
+        let ordinary_mass = ordinary_frame.column("mass_spline").unwrap().f64().unwrap();
+        let ordinary_temp = ordinary_frame
+            .column("temperature_spline")
+            .unwrap()
+            .f64()
+            .unwrap();
+        let gap_rows = (0..200)
+            .filter(|&i| ordinary_time.get(i).is_none())
+            .collect::<Vec<_>>();
+        assert!(!gap_rows.is_empty());
+        for index in &gap_rows {
+            assert_eq!(ordinary_mass.get(*index), None);
+            assert_eq!(ordinary_temp.get(*index), None);
+        }
+        assert_eq!(ordinary_time.null_count(), ordinary_mass.null_count());
+        assert_eq!(ordinary_time.null_count(), ordinary_temp.null_count());
+        assert_eq!(ordinary_frame.column("mass").unwrap().null_count(), 30);
+        assert_eq!(
+            ordinary_frame.column("temperature").unwrap().null_count(),
+            30
+        );
+
+        let lsq = ds
+            .lsq_spline_resample_columns_as(
+                "time",
+                "time_lsq",
+                &["mass", "temperature"],
+                &[Some("mass_lsq"), Some("temperature_lsq")],
+                200,
+                3,
+                5,
+                RustedSciThe::numerical::data_processing::LSQSplines::SolverKind::Banded,
+            )
+            .unwrap();
+        let lsq_frame = lsq.frame.clone().collect().unwrap();
+        let lsq_time = lsq_frame.column("time_lsq").unwrap().f64().unwrap();
+        let lsq_mass = lsq_frame.column("mass_lsq").unwrap().f64().unwrap();
+        let lsq_temp = lsq_frame.column("temperature_lsq").unwrap().f64().unwrap();
+        let lsq_gap_rows = (0..200)
+            .filter(|&i| lsq_time.get(i).is_none())
+            .collect::<Vec<_>>();
+        assert!(!lsq_gap_rows.is_empty());
+        for index in &lsq_gap_rows {
+            assert_eq!(lsq_mass.get(*index), None);
+            assert_eq!(lsq_temp.get(*index), None);
+        }
+        assert_eq!(lsq_time.null_count(), lsq_mass.null_count());
+        assert_eq!(lsq_time.null_count(), lsq_temp.null_count());
+
+        let smoothed = lsq
+            .sg_filter_column_as("mass_lsq", 9, 2, 0, 1.0, Some("sg_mass_lsq"))
+            .unwrap();
+        let smoothed_frame = smoothed.frame.collect().unwrap();
+        let smoothed_mass = smoothed_frame.column("sg_mass_lsq").unwrap().f64().unwrap();
+        for index in &lsq_gap_rows {
+            assert_eq!(smoothed_mass.get(*index), None);
+        }
+    }
+
+    #[test]
     fn lsq_spline_resample_column_default_overwrites_column() {
         let csv = make_csv(600, 2718);
         let ds = ds_from_csv(&csv);
@@ -1964,5 +2492,184 @@ mod tests {
         assert_eq!(df.height(), 600);
         assert_eq!(df.column("mass").unwrap().null_count(), 400);
         assert_eq!(df.column("time_lsq_default").unwrap().null_count(), 400);
+    }
+
+    #[test]
+    fn preprocessing_method_transition_matrix_preserves_alignment_and_reports_coverage() {
+        #[derive(Clone, Copy, Debug)]
+        enum Method {
+            Rolling,
+            Hampel,
+            SavitzkyGolay,
+            Lowess,
+            Spline,
+            LsqSpline,
+        }
+
+        impl Method {
+            fn tag(self) -> &'static str {
+                match self {
+                    Self::Rolling => "rolling",
+                    Self::Hampel => "hampel",
+                    Self::SavitzkyGolay => "sg",
+                    Self::Lowess => "lowess",
+                    Self::Spline => "spline",
+                    Self::LsqSpline => "lsq",
+                }
+            }
+
+            fn apply(
+                self,
+                dataset: TGADataset,
+                input: &str,
+                output: &str,
+                time_column: &str,
+            ) -> Result<TGADataset, TGADomainError> {
+                match self {
+                    Self::Rolling => dataset.rolling_mean_as(input, 7, Some(output)),
+                    Self::Hampel => dataset.hampel_filter_null_safe_as(
+                        input,
+                        7,
+                        3.0,
+                        HampelStrategy::ReplaceWithMedian,
+                        Some(output),
+                    ),
+                    Self::SavitzkyGolay => {
+                        dataset.sg_filter_column_as(input, 7, 2, 0, 1.0, Some(output))
+                    }
+                    Self::Lowess => dataset.lowess_filter_column_as(input, 0.2, Some(output)),
+                    Self::Spline => dataset.spline_resample_columns_as(
+                        time_column,
+                        &format!("{output}_x"),
+                        &[input],
+                        &[Some(output)],
+                        140,
+                        SplineKind::Linear,
+                    ),
+                    Self::LsqSpline => dataset.lsq_spline_resample_columns_as(
+                        time_column,
+                        &format!("{output}_x"),
+                        &[input],
+                        &[Some(output)],
+                        140,
+                        3,
+                        6,
+                        RustedSciThe::numerical::data_processing::LSQSplines::SolverKind::Banded,
+                    ),
+                }
+            }
+        }
+
+        let time = (0..240).map(|index| index as f64).collect::<Vec<_>>();
+        let mut mass = time
+            .iter()
+            .map(|t| Some(100.0 - 0.00001 * t * t))
+            .collect::<Vec<_>>();
+        let mut temperature = time
+            .iter()
+            .map(|t| Some(300.0 + 0.05 * t + 0.00001 * t * t))
+            .collect::<Vec<_>>();
+        for value in &mut mass[70..76] {
+            *value = None;
+        }
+        for value in &mut temperature[112..118] {
+            *value = None;
+        }
+        let source_mass = mass.clone();
+        let source_temperature = temperature.clone();
+        let mut base = ds_from_csv(&make_csv(240, 7231));
+        base.frame = df!("time" => time, "temperature" => temperature, "mass" => mass)
+            .unwrap()
+            .lazy();
+
+        let methods = [
+            Method::Rolling,
+            Method::Hampel,
+            Method::SavitzkyGolay,
+            Method::Lowess,
+            Method::Spline,
+            Method::LsqSpline,
+        ];
+        let mut transitions = 0;
+        for signal in ["mass", "temperature"] {
+            let expected_source = if signal == "mass" {
+                &source_mass
+            } else {
+                &source_temperature
+            };
+            for first in methods {
+                for second in methods {
+                    let first_name = format!("{}_first", first.tag());
+                    let second_name = format!("{}_second", second.tag());
+                    let first_result = first
+                        .apply(base.clone(), signal, &first_name, "time")
+                        .unwrap_or_else(|error| {
+                            panic!("first stage {first:?} failed for {signal}: {error:?}")
+                        });
+                    let active_time = first_result.schema.time.clone().unwrap();
+                    let second_result = second
+                        .apply(first_result, &first_name, &second_name, &active_time)
+                        .unwrap_or_else(|error| {
+                            panic!("transition {first:?} -> {second:?} failed for {signal}: {error:?}")
+                        });
+
+                    let frame = second_result.frame.clone().collect().unwrap();
+                    assert_eq!(frame.height(), 240, "{first:?} -> {second:?}");
+                    let preserved_source = frame
+                        .column(signal)
+                        .unwrap()
+                        .f64()
+                        .unwrap()
+                        .iter()
+                        .collect::<Vec<_>>();
+                    assert_eq!(&preserved_source, expected_source);
+
+                    let final_time = second_result.schema.time.as_deref().unwrap();
+                    let x_values = frame.column(final_time).unwrap().f64().unwrap();
+                    let y_values = frame.column(&second_name).unwrap().f64().unwrap();
+                    for row in 0..frame.height() {
+                        if y_values.get(row).is_some() {
+                            assert!(
+                                x_values.get(row).is_some(),
+                                "{first:?} -> {second:?} produced Y without its X at row {row}"
+                            );
+                        }
+                    }
+                    let block = second_result.materialize(final_time, &[&second_name]).unwrap();
+                    let values = block.columns.get(&second_name).unwrap();
+                    assert!(values.len() >= 80, "{first:?} -> {second:?}: {} points", values.len());
+                    assert!(block.grid.windows(2).all(|pair| pair[1] > pair[0]));
+                    let max_truth_error = block
+                        .grid
+                        .iter()
+                        .zip(values.iter())
+                        .map(|(x, actual)| {
+                            let expected = if signal == "mass" {
+                                100.0 - 0.00001 * x * x
+                            } else {
+                                300.0 + 0.05 * x + 0.00001 * x * x
+                            };
+                            (actual - expected).abs()
+                        })
+                        .fold(0.0_f64, f64::max);
+                    let tolerance = if signal == "mass" { 0.2 } else { 0.4 };
+                    assert!(
+                        max_truth_error < tolerance,
+                        "{first:?} -> {second:?} on {signal}: max truth error {max_truth_error}"
+                    );
+
+                    let coverage = second_result
+                        .column_provenance(&second_name)
+                        .and_then(|provenance| provenance.steps.last())
+                        .and_then(|step| step.coverage.as_ref())
+                        .unwrap_or_else(|| panic!("missing coverage for {first:?} -> {second:?}"));
+                    assert!(coverage.input_valid_rows > 0);
+                    assert!(coverage.output_defined_rows > 0);
+                    assert!(coverage.output_rows <= 240);
+                    transitions += 1;
+                }
+            }
+        }
+        assert_eq!(transitions, 72);
     }
 }

@@ -134,7 +134,6 @@ impl PlotView {
             return;
         }
 
-        let plot_points = PlotPoints::from_iter(curve.points.clone());
         let base_color = Color32::from_rgb(curve.color[0], curve.color[1], curve.color[2]);
         let color = if curve.selected {
             Color32::GOLD
@@ -142,18 +141,40 @@ impl PlotView {
             base_color
         };
 
-        let line = Line::new("", plot_points)
-            .color(color)
-            .name(curve.get_label())
-            .width(2.0);
-        plot_ui.line(line);
+        for (index, segment) in curve.point_segments().into_iter().enumerate() {
+            let label = if index == 0 {
+                curve.get_label()
+            } else {
+                String::new()
+            };
+            if segment.len() == 1 {
+                plot_ui.points(
+                    egui_plot::Points::new(
+                        label.clone(),
+                        PlotPoints::from_iter(segment.iter().copied()),
+                    )
+                    .color(color),
+                );
+                if curve.highlighted {
+                    plot_ui.points(
+                        egui_plot::Points::new("", PlotPoints::from_iter(segment.iter().copied()))
+                            .color(Color32::RED),
+                    );
+                }
+                continue;
+            }
 
-        if curve.highlighted {
-            let highlighted_pts = PlotPoints::from_iter(curve.points.clone());
-            let highlight_line = Line::new("", highlighted_pts)
-                .color(Color32::RED)
-                .width(3.0);
-            plot_ui.line(highlight_line);
+            let line = Line::new(label, PlotPoints::from_iter(segment.iter().copied()))
+                .color(color)
+                .width(2.0);
+            plot_ui.line(line);
+
+            if curve.highlighted {
+                let highlight_line = Line::new("", PlotPoints::from_iter(segment.iter().copied()))
+                    .color(Color32::RED)
+                    .width(3.0);
+                plot_ui.line(highlight_line);
+            }
         }
     }
 

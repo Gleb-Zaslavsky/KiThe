@@ -48,6 +48,7 @@ fn model_for_runs(runs: &[SimulatedTGA]) -> (PlotModel, Vec<String>) {
     for (index, run) in runs.iter().enumerate() {
         let id = format!("matrix_run_{index}");
         let meta = ExperimentMeta {
+            identity: uuid::Uuid::new_v4().to_string(),
             id: id.clone(),
             heating_rate: run.meta.heating_rate,
             isothermal_temperature: run.meta.isothermal_temperature,

@@ -677,7 +677,6 @@ pub fn filter_quality_from_arrays(
             "Filter quality requires arrays with equal length".into(),
         ));
     }
-
     if raw.len() < 3 {
         return Err(TGADomainError::InvalidOperation(
             "Filter quality requires at least three points".into(),
@@ -686,13 +685,10 @@ pub fn filter_quality_from_arrays(
 
     let d1_raw = first_difference(raw);
     let d1_filtered = first_difference(filtered);
-
     let d2_raw = second_difference(raw);
     let d2_filtered = second_difference(filtered);
-
     let std_d1_raw = array_std_dev(&d1_raw);
     let std_d2_raw = array_std_dev(&d2_raw);
-
     if std_d1_raw <= 0.0 || std_d2_raw <= 0.0 {
         return Err(TGADomainError::InvalidOperation(
             "Raw curve has zero roughness; ratios are undefined".into(),
@@ -700,8 +696,90 @@ pub fn filter_quality_from_arrays(
     }
 
     let rmse = rmse_array(raw, filtered)?;
-
     let std_raw = array_std_dev(raw);
+    if std_raw <= 0.0 {
+        return Err(TGADomainError::InvalidOperation(
+            "Raw curve has zero standard deviation; normalized RMSE is undefined".into(),
+        ));
+    }
+    Ok(FilterQualityReport {
+        column_raw: raw_name.into(),
+        column_filtered: filtered_name.into(),
+        roughness_ratio_1st: array_std_dev(&d1_filtered) / std_d1_raw,
+        roughness_ratio_2nd: array_std_dev(&d2_filtered) / std_d2_raw,
+        rmse,
+        normalized_rmse: rmse / std_raw,
+        correlation: pearson_array(raw, filtered)?,
+    })
+}
+
+/// Compare paired contiguous runs without treating the jump across a missing-data gap
+/// as a measured first or second difference.
+pub fn filter_quality_from_segments(
+    raw_segments: &[Vec<f64>],
+    filtered_segments: &[Vec<f64>],
+    raw_name: &str,
+    filtered_name: &str,
+) -> Result<FilterQualityReport, TGADomainError> {
+    if raw_segments.len() != filtered_segments.len() {
+        return Err(TGADomainError::InvalidOperation(
+            "Filter quality requires matching segment counts".into(),
+        ));
+    }
+    if raw_segments
+        .iter()
+        .zip(filtered_segments)
+        .any(|(raw, filtered)| raw.len() != filtered.len())
+    {
+        return Err(TGADomainError::InvalidOperation(
+            "Filter quality requires equally sized paired segments".into(),
+        ));
+    }
+
+    let mut raw_values = Vec::new();
+    let mut filtered_values = Vec::new();
+    let mut raw_d1 = Vec::new();
+    let mut filtered_d1 = Vec::new();
+    let mut raw_d2 = Vec::new();
+    let mut filtered_d2 = Vec::new();
+    for (raw, filtered) in raw_segments.iter().zip(filtered_segments) {
+        if raw.iter().chain(filtered).any(|value| !value.is_finite()) {
+            return Err(TGADomainError::InvalidOperation(
+                "Filter quality requires finite segment values".into(),
+            ));
+        }
+        raw_values.extend_from_slice(raw);
+        filtered_values.extend_from_slice(filtered);
+        raw_d1.extend(raw.windows(2).map(|pair| pair[1] - pair[0]));
+        filtered_d1.extend(filtered.windows(2).map(|pair| pair[1] - pair[0]));
+        raw_d2.extend(raw.windows(3).map(|triple| triple[2] - 2.0 * triple[1] + triple[0]));
+        filtered_d2.extend(
+            filtered
+                .windows(3)
+                .map(|triple| triple[2] - 2.0 * triple[1] + triple[0]),
+        );
+    }
+
+    if raw_values.len() < 3 || raw_d2.is_empty() {
+        return Err(TGADomainError::InvalidOperation(
+            "Filter quality requires at least three paired points in contiguous segments".into(),
+        ));
+    }
+
+    let raw = Array1::from_vec(raw_values);
+    let filtered = Array1::from_vec(filtered_values);
+    let std_d1_raw = array_std_dev(&Array1::from_vec(raw_d1));
+    let std_d2_raw = array_std_dev(&Array1::from_vec(raw_d2));
+
+    if std_d1_raw <= 0.0 || std_d2_raw <= 0.0 {
+        return Err(TGADomainError::InvalidOperation(
+            "Raw curve has zero roughness; ratios are undefined".into(),
+        ));
+    }
+
+    let rmse = rmse_array(&raw, &filtered)?;
+
+    let std_raw = array_std_dev(&raw);
     if std_raw <= 0.0 {
         return Err(TGADomainError::InvalidOperation(
             "Raw curve has zero standard deviation; normalized RMSE is undefined".into(),
@@ -712,13 +790,13 @@ pub fn filter_quality_from_arrays(
         column_raw: raw_name.into(),
         column_filtered: filtered_name.into(),
 
-        roughness_ratio_1st: array_std_dev(&d1_filtered) / std_d1_raw,
-        roughness_ratio_2nd: array_std_dev(&d2_filtered) / std_d2_raw,
+        roughness_ratio_1st: array_std_dev(&Array1::from_vec(filtered_d1)) / std_d1_raw,
+        roughness_ratio_2nd: array_std_dev(&Array1::from_vec(filtered_d2)) / std_d2_raw,
 
         rmse,
         normalized_rmse: rmse / std_raw,
 
-        correlation: pearson_array(raw, filtered)?,
+        correlation: pearson_array(&raw, &filtered)?,
     })
 }
 
@@ -1011,8 +1089,38 @@ mod tests {
 
         let report = filter_quality_from_arrays(&raw, &filtered, "raw", "filtered").unwrap();
 
+        assert!(report.roughness_ratio_1st.is_finite());
+        assert!(report.roughness_ratio_2nd.is_finite());
         assert!(report.roughness_ratio_1st < 1.0);
         assert!(report.roughness_ratio_2nd < 1.0);
         assert!(report.correlation > 0.9);
+    }
+
+    #[test]
+    fn segmented_filter_quality_does_not_measure_across_missing_gaps() {
+        let first_raw = vec![0.0, 1.0, 4.0, 8.0];
+        let second_raw = vec![1000.0, 1001.0, 1004.0, 1008.0];
+        let first_filtered = vec![0.0, 1.1, 3.9, 8.1];
+        let second_filtered = vec![1000.0, 1001.1, 1003.9, 1008.1];
+
+        let report = filter_quality_from_segments(
+            &[first_raw.clone(), second_raw.clone()],
+            &[first_filtered.clone(), second_filtered.clone()],
+            "raw",
+            "filtered",
+        )
+        .unwrap();
+        let dense = filter_quality_from_arrays(
+            &Array1::from_vec([first_raw, second_raw].concat()),
+            &Array1::from_vec([first_filtered, second_filtered].concat()),
+            "raw",
+            "filtered",
+        )
+        .unwrap();
+
+        assert!(report.roughness_ratio_1st.is_finite());
+        assert!(report.roughness_ratio_2nd.is_finite());
+        assert_ne!(report.roughness_ratio_1st, dense.roughness_ratio_1st);
+        assert_ne!(report.roughness_ratio_2nd, dense.roughness_ratio_2nd);
     }
 }

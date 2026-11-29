@@ -350,6 +350,7 @@ fn story_non_isothermal_method_rejects_missing_heating_rate_metadata() {
             .create_from_synthetic_data(
                 &run.virtual_tga,
                 crate::Kinetics::experimental_kinetics::experiment_series_main::ExperimentMeta {
+                    identity: uuid::Uuid::new_v4().to_string(),
                     id: format!("no_beta_{index}"),
                     heating_rate: None,
                     isothermal_temperature: None,

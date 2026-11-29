@@ -5,6 +5,7 @@
 //! `TGASeries` из сохранённого файла.
 
 use super::*;
+use crate::Kinetics::experimental_kinetics::analysis_results::AnalysisResultCatalog;
 use crate::Kinetics::experimental_kinetics::column_provenance::ColumnProvenance;
 use crate::Kinetics::experimental_kinetics::experiment_series_main::CalibrationSnapshot;
 use crate::Kinetics::experimental_kinetics::one_experiment_dataset::{
@@ -17,6 +18,7 @@ use std::io::Cursor;
 #[derive(Clone, Debug, Default)]
 struct SeriesExperimentRecord {
     id: String,
+    identity: Option<String>,
     heating_rate: Option<f64>,
     isothermal_temperature: Option<f64>,
     thermal_mode: Option<ExperimentThermalMode>,
@@ -52,6 +54,12 @@ pub(super) fn to_csv_series_selected_impl(
     columns_by_experiment: Option<&HashMap<String, Vec<String>>>,
     calibration: Option<CalibrationSnapshot>,
 ) -> Result<(), TGADomainError> {
+    if experiment_ids.is_none() && columns_by_experiment.is_none() {
+        series
+            .analysis_results
+            .validate_parent_links()
+            .map_err(TGADomainError::InvalidOperation)?;
+    }
     let selected_experiments = if let Some(ids) = experiment_ids {
         if ids.is_empty() {
             return Err(TGADomainError::InvalidOperation(
@@ -129,6 +137,15 @@ pub(super) fn to_csv_series_selected_impl(
         Some(calibration) => format!("#META\tCALIBRATION\t{}\t{}", calibration.k, calibration.b),
         None => "#META\tCALIBRATION\tNONE".to_string(),
     }];
+    // Selection exports are data interchange files, not complete session documents.
+    if experiment_ids.is_none() && columns_by_experiment.is_none() {
+        let analysis_json = serde_json::to_string(&series.analysis_results).map_err(|error| {
+            TGADomainError::InvalidOperation(format!(
+                "Failed to serialize analysis results: {error}"
+            ))
+        })?;
+        meta_lines.push(format!("#META\tANALYSIS\t{analysis_json}"));
+    }
     let mut export_columns: Vec<Column> = Vec::new();
     let mut header_counts: HashMap<String, usize> = HashMap::new();
 
@@ -139,8 +156,9 @@ pub(super) fn to_csv_series_selected_impl(
         let exp_id_token = escape_meta_field(&exp_id);
 
         meta_lines.push(format!(
-            "#META\tEXP\t{}\t{}\t{}\t{}\t{}",
+            "#META\tEXP\t{}\t{}\t{}\t{}\t{}\t{}",
             exp_id_token,
+            escape_meta_field(&exp.meta.identity),
             encode_opt_f64(exp.meta.heating_rate),
             encode_opt_f64(exp.meta.isothermal_temperature),
             thermal_mode_tag(exp.meta.resolved_thermal_mode()),
@@ -246,7 +264,7 @@ pub(super) fn to_csv_series_selected_impl(
             e
         ))
     })?;
-    writeln!(file, "# format_version=4").map_err(|e| {
+    writeln!(file, "# format_version=7").map_err(|e| {
         TGADomainError::InvalidOperation(format!(
             "Failed to write series CSV '{}': {}",
             path.display(),
@@ -332,6 +350,8 @@ pub(super) fn from_csv_series_impl(path: &Path) -> Result<TGASeries, TGADomainEr
     let mut format_version = None;
     let mut calibration_snapshot = None;
     let mut calibration_metadata_seen = false;
+    let mut analysis_results = AnalysisResultCatalog::default();
+    let mut analysis_metadata_seen = false;
 
     for line in text.lines() {
         if let Some(version) = line.strip_prefix("# format_version=") {
@@ -346,7 +366,7 @@ pub(super) fn from_csv_series_impl(path: &Path) -> Result<TGASeries, TGADomainEr
                     version, error
                 ))
             })?;
-            if !(1..=4).contains(&parsed) {
+            if !(1..=7).contains(&parsed) {
                 return Err(TGADomainError::InvalidOperation(format!(
                     "Unsupported series CSV format version '{}'",
                     parsed
@@ -362,6 +382,8 @@ pub(super) fn from_csv_series_impl(path: &Path) -> Result<TGASeries, TGADomainEr
                 &mut order,
                 &mut calibration_snapshot,
                 &mut calibration_metadata_seen,
+                &mut analysis_results,
+                &mut analysis_metadata_seen,
             )?;
             continue;
         }
@@ -380,6 +402,11 @@ pub(super) fn from_csv_series_impl(path: &Path) -> Result<TGASeries, TGADomainEr
 
     let mut series = TGASeries::new();
     series.set_calibration_snapshot(calibration_snapshot);
+    series.analysis_results = analysis_results;
+    series
+        .analysis_results
+        .validate_parent_links()
+        .map_err(TGADomainError::InvalidOperation)?;
     for id in order {
         let rec = records.get(&id).cloned().ok_or_else(|| {
             TGADomainError::InvalidOperation(format!(
@@ -489,6 +516,9 @@ pub(super) fn from_csv_series_impl(path: &Path) -> Result<TGASeries, TGADomainEr
         let experiment = TGAExperiment {
             dataset,
             meta: ExperimentMeta {
+                identity: rec
+                    .identity
+                    .unwrap_or_else(|| uuid::Uuid::new_v4().to_string()),
                 id: rec.id,
                 heating_rate: rec.heating_rate,
                 isothermal_temperature: rec.isothermal_temperature,
@@ -510,6 +540,8 @@ fn parse_series_meta_line(
     order: &mut Vec<String>,
     calibration_snapshot: &mut Option<CalibrationSnapshot>,
     calibration_metadata_seen: &mut bool,
+    analysis_results: &mut AnalysisResultCatalog,
+    analysis_metadata_seen: &mut bool,
 ) -> Result<(), TGADomainError> {
     let parts: Vec<&str> = payload.split('\t').collect();
     if parts.is_empty() {
@@ -517,6 +549,19 @@ fn parse_series_meta_line(
     }
 
     match parts[0] {
+        "ANALYSIS" => {
+            if *analysis_metadata_seen || parts.len() != 2 {
+                return Err(TGADomainError::InvalidOperation(
+                    "Invalid or duplicate ANALYSIS metadata".to_string(),
+                ));
+            }
+            *analysis_metadata_seen = true;
+            *analysis_results = serde_json::from_str(parts[1]).map_err(|error| {
+                TGADomainError::InvalidOperation(format!(
+                    "Invalid analysis result metadata: {error}"
+                ))
+            })?;
+        }
         "CALIBRATION" => {
             if *calibration_metadata_seen {
                 return Err(TGADomainError::InvalidOperation(
@@ -550,7 +595,7 @@ fn parse_series_meta_line(
             }
         }
         "EXP" => {
-            if parts.len() != 5 && parts.len() != 6 {
+            if parts.len() != 5 && parts.len() != 6 && parts.len() != 7 {
                 return Err(TGADomainError::InvalidOperation(format!(
                     "Invalid EXP metadata line: '{}'",
                     payload
@@ -567,11 +612,17 @@ fn parse_series_meta_line(
                     ..Default::default()
                 });
             rec.id = id;
-            rec.heating_rate = decode_opt_f64(parts[2])?;
-            rec.isothermal_temperature = decode_opt_f64(parts[3])?;
-            if parts.len() == 6 {
-                rec.thermal_mode = Some(parse_thermal_mode(parts[4])?);
-                rec.comment = decode_opt_string(parts[5])?;
+            let metadata_offset = if parts.len() == 7 {
+                rec.identity = Some(unescape_meta_field(parts[2])?);
+                1
+            } else {
+                0
+            };
+            rec.heating_rate = decode_opt_f64(parts[2 + metadata_offset])?;
+            rec.isothermal_temperature = decode_opt_f64(parts[3 + metadata_offset])?;
+            if parts.len() - metadata_offset == 6 {
+                rec.thermal_mode = Some(parse_thermal_mode(parts[4 + metadata_offset])?);
+                rec.comment = decode_opt_string(parts[5 + metadata_offset])?;
             } else {
                 rec.comment = decode_opt_string(parts[4])?;
             }

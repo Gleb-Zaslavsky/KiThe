@@ -11,6 +11,7 @@ use RustedSciThe::numerical::StiffAPI::StiffSolverKind;
 pub fn solution_to_experiment(sol: IVPSolution, heating_rate: f64, id: &str) -> ExperimentData {
     ExperimentData {
         meta: ExperimentMeta {
+            identity: uuid::Uuid::new_v4().to_string(),
             id: id.to_string(),
             heating_rate: Some(heating_rate),
             isothermal_temperature: None,
@@ -101,6 +102,7 @@ fn test_conversion_grid_build() {
 
         ExperimentData {
             meta: ExperimentMeta {
+                identity: uuid::Uuid::new_v4().to_string(),
                 id: id.to_string(),
                 heating_rate: Some(beta),
                 isothermal_temperature: None,

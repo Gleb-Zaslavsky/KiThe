@@ -218,6 +218,11 @@ impl EquilibriumGuiPlotData {
         self.y_unit
     }
 
+    /// Equilibrium series share the same accepted temperature grid.
+    pub fn len(&self) -> usize {
+        self.x_values.len()
+    }
+
     /// Builds a display-only log10 projection shared by both plot adapters.
     ///
     /// The accepted snapshot and its zeros are untouched. A non-positive
@@ -423,10 +428,6 @@ impl DataSource for EquilibriumGuiPlotData {
         std::iter::once(self.x_label.clone())
             .chain(self.columns.iter().map(|(label, _)| label.clone()))
             .collect()
-    }
-
-    fn len(&self) -> usize {
-        self.x_values.len()
     }
 }
 

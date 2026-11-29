@@ -4,26 +4,13 @@
 The "File Manager" menu provides tools for loading, saving, and managing experiment data.
 
 # Import Data
-Imports raw TXT/CSV files after column binding and typed single-experiment KiThe CSV files. A typed series can be opened as the current document or added to it. Import never sets the destination used by Save. The file browser searches names, sorts directories/files, and filters to CSV/TXT by default; choose All files for other extensions.
+Use **Import Data** for a raw TXT/CSV measurement file with a header row or a typed single-experiment KiThe CSV. For raw data, choose an experiment ID, bind columns and units, select the thermal mode, then click **Import experiment**. Add a typed series here when it should join the current document; use **Open Document** when it should replace the current series. Import never changes the destination used by Save.
 
 # Open Document
 Opens a typed KiThe series CSV as the current document, replacing the current series. If the current document has unsaved changes, choose Save, Discard, or Cancel first. Raw measurement files are imported, not opened as the document.
 
 # New experiment
-Opens a dialog for creating a new experiment. The window consists of two panels: left – file browser, right – metadata.
-
-In the file browser you can navigate disks and folders, select a data file. The selected file is shown in the "File path" field. In metadata you can specify:
-- Experiment identifier (unique name)
-- Heating rate (K/min) – for non‑isothermal experiments
-- Isothermal temperature (K) – for isothermal ones
-- Comment (free text)
-
-Below are column binding blocks:
-- "bind m" – mass column binding: enter column name and choose unit (default mV). The program will interpret that column as mass.
-- "bind T" – temperature column binding (units: °C, K)
-- "bind t" – time column binding (units: s, h)
-
-After filling, click the "Select" button – data will be loaded, metadata saved, bindings applied.
+Creates one experiment from a raw measurement file. Choose a unique experiment ID, set the thermal metadata, bind the time and mass/signal columns, and bind temperature only when it was measured. For an isothermal run without a temperature trace, enter its known temperature in metadata. Review the preview and units, then click **Import experiment**. Likely headers such as `t`, `m`, and `T` may be suggested automatically; verify the bindings before importing.
 
 # Append to experiment
 Adds a second file to an existing experiment after binding its columns. The resulting experiment is added to the current series, or replaces the source experiment when that option is selected.
@@ -34,11 +21,8 @@ Save writes the complete current series to a typed KiThe CSV, including all expe
 # Export CSV / Export TXT
 Exports the whole series, selected experiments, or one experiment with selected columns. Column choices show their classification, unit, and active binding. Export settings and paths are independent of the current document; exporting never changes what Save writes. CSV preserves KiThe metadata, while TXT is plain tab-delimited data for one experiment.
 
-# Manage Data
-Opens the data manager where you can view, edit, and delete loaded experiments.
-
-# Manage Plot
-Opens the plot configuration dialog: choose displayed curves, adjust colors, labels, and other visual parameters.
+# Add Plot
+Opens the plot configuration dialog to add curves. Existing curves have separate Show and Delete controls; hiding a curve does not delete it or its data.
 
 # Plot Editor
 Opens the print-ready plot editor for journal/report figures. It does not change live plots or experiment data.
@@ -47,75 +31,28 @@ Opens the print-ready plot editor for journal/report figures. It does not change
 The "Math" menu contains tools for mathematical data processing: filtering, smoothing, interpolation.
 
 # Hampel filter
-Detects and handles outliers in data. Configurable window size, threshold (sigma), and replacement strategy (median, NaN, drop).
-
-The filter window contains:
-- Column selection (col_name) – dropdown list of columns of the currently selected plot.
-- Parameter window – size of the sliding window for median and MAD calculation.
-- Parameter sigma – threshold value for outlier detection.
-- Strategy selection (ReplaceWithMedian, ReplaceWithNaN, Drop) – how to treat outliers.
-- Field out_col (optional) – name of a new column for the result; if omitted, the result replaces the original column.
-- Buttons "Apply" and "Close".
+Detects outliers in a selected signal using a local median and MAD threshold. Replacement strategies produce a result column; **Drop** removes the affected rows across the entire experiment and requires confirmation. The source signal and output name are explicit. Check the displayed time span as well as the number of points in the window.
 
 # Savitzky Golay
-Applies polynomial smoothing to reduce noise. Parameters: window size, polynomial order, derivative.
-
-The smoothing window contains:
-- Column selection (col) – dropdown list of columns.
-- Parameter window – window size (odd number).
-- Parameter poly_order – polynomial degree.
-- Parameter deriv – derivative order (0 – smoothing, 1 – first derivative, etc.).
-- Parameter delta – step along the X axis for derivative calculation.
-- Field out_col (optional) – name of a new column for the result.
-- Buttons "Apply" and "Close".
+Applies a local polynomial filter to the explicitly selected signal. Derivative order zero smooths the signal; a positive order creates a derivative result and does not rebind it as mass or temperature. A different output name creates a new column; using the source name explicitly replaces it. The window reports the approximate time span covered by the selected point window.
 
 # Rolling mean
-Computes a moving average over a given window. Simplifies data, reducing high‑frequency noise.
-
-The window contains:
-- Column selection (col_name) – dropdown list of columns.
-- Parameter window – window size.
-- Field out_col (optional) – name of a new column.
-- Buttons "Apply" and "Close".
+Computes a moving average for the explicitly selected signal. A different output name creates a new column; using the source name explicitly replaces it. The input rows and other columns are not trimmed as a side effect. The window reports the approximate time span covered by its point count.
 
 # Splines
-Interpolates data using splines (linear, cosine, Bézier). Allows resampling data on a new time grid.
-
-The window contains:
-- Field new_time_col – name of the new time column (default "t_spline").
-- Parameter n_points – number of points in the new grid.
-- Spline type selection (Linear, Cosine, Bezier).
-- For Bezier an additional parameter bezier_tension (tension).
-- Field out_col (optional) – column name for interpolated values.
-- Buttons "Apply" and "Close".
+Resamples the currently selected curve onto a new X grid. The operation creates a fresh X/Y pair and keeps the source columns; existing output names are rejected rather than silently overwritten. Review the generated range and point count before applying.
 
 # LSQ Splines
-Approximates data with least‑squares B‑splines. Configurable spline degree, number of points, and internal knots.
-
-The window contains:
-- Parameter degree – B‑spline degree.
-- Parameter n_points – number of points in the new grid.
-- Parameter n_internal_knots – number of internal knots.
-- Field out_col (optional) – column name for the result.
-- Buttons "Apply" and "Close".
+Fits selected signal columns against one selected X column and evaluates all of them on one shared new grid. Each output gets a fresh column name; source data are retained. Only the schema bindings represented by selected signals are changed, and the new X grid becomes the active time binding. The preview lists the signals and target grid before applying.
 
 # LOWESS
-Locally weighted smoothing (LOESS) for non‑parametric regression. Configurable data fraction, number of iterations, delta parameter.
-
-The window contains:
-- Time column selection (time_col) – dropdown list of columns used as independent variable.
-- List of columns to smooth – checkboxes for each column (except time). For each selected column you can specify an output column name (optional).
-- Parameter fraction – fraction of data used in each local regression window.
-- Parameter iterations – number of robust smoothing iterations.
-- Parameter delta – parameter that speeds up computation.
-- Checkbox parallel – use parallel computation.
-- Buttons "Apply" and "Close".
+Locally weighted regression smoother for one or more selected signals against an explicitly chosen X column. Blank output names generate fresh columns; entering a source name explicitly replaces that signal. Results are plotted against the chosen X column.
 
 ## Kinetic Methods
 The "Kinetic Methods" menu provides a set of methods for thermal decomposition kinetics analysis.
 
 # Isoconversional
-Computes effective activation energy as a function of conversion degree. Available methods: Ozawa‑Flynn‑Wall (OFW), Kissinger‑Akahira‑Sunose (KAS), Friedman, etc. Allows selecting experiments for analysis (all or only selected). The result is saved as a new experiment.
+Series analysis that computes effective activation energy as a function of conversion. The selected method determines the thermal regime: **Friedman Integral** is isothermal and requires at least three isothermal experiments with conversion data and a finite temperature setpoint in metadata; the other listed methods are non-isothermal and require measured temperature columns and heating-rate metadata. Isothermal experiments are rejected by those non-isothermal methods. Choose the full series or a subset; the result is added as a separate experiment with the requested output ID.
 
 The analysis window contains:
 - Method selection (Method) – dropdown list of available methods.
@@ -127,30 +64,47 @@ The analysis window contains:
 # Kissinger
 Determines activation energy from DTG peak temperatures. Uses the dependence of peak temperature on heating rate. Results are displayed in the window (Ea, R²).
 
-The window contains:
-- Result display fields: Ea (kJ/mol) and R².
-- Field "Kinetic expression" for entering an expression (under development).
-- Buttons "Calculate kinetic expression" and "Calculate pre‑exponential factor" (under development).
-- Button "Calculate" – start calculation.
-- Field "System messages" – execution status.
+This is a non-isothermal method for a series with different heating rates. It reports activation energy and fit quality; it does not add a result column or calculate the pre-exponential factor.
 
 # Combined Kinetics Analysis
-Jointly fits model parameters (reaction order n, m) and activation energy by minimizing residuals across all experiments. Allows setting search ranges for n and m, number of steps, conversion degree α range.
+Non-isothermal combined analysis. Jointly searches model parameters n and m and activation energy by minimizing residuals across the eligible experiments. `n_min/max` and `m_min/max` bound the search; `n_steps` and `m_steps` set its coarse grid resolution. `Conversion η min/max` restricts the conversion interval included in the fit and must be given as fractions from 0 to 1. Here η means conversion; it is not relative mass α. `refinement_steps` controls the local refinement around the best coarse-grid candidate. Calculate updates result fields only and does not add a column or experiment.
 
 The window contains:
-- Search parameters: n_min, n_max, n_steps; m_min, m_max, m_steps; alpha_min, alpha_max, refinement_steps.
+- Search parameters: n_min, n_max, n_steps; m_min, m_max, m_steps; Conversion η min/max; refinement_steps.
 - Result display fields: n, m, Ea (kJ/mol), R².
 - Button "Calculate" – start analysis.
 - Field "System messages" – status.
 
 # Criado Master Curve
-Builds a master curve to check how well data match a particular model function f(α). (Under development)
+Unavailable pending scientific validation. It cannot currently be run from this menu.
 
 # Fit Model
-Interactive fitting of a kinetic model to experimental data. (Under development)
+Fits one Y column against one X column in one selected experiment. The experiment and columns named in the form are the fit inputs; selecting a curve in the plot does not substitute for checking those fields. A fit session is associated with its experiment and X column.
+
+## Fit workflow
+
+1. Choose the experiment, X, Y, model, and solver. A custom formula must use the parameter names listed in the form. Check the model equation and parameter estimates after fitting.
+2. **Limit fit range** restricts the measured points used to estimate parameters to the entered X interval. It does not set the later evaluation interval.
+3. **Exclude missing interval from fit** excludes measured points inside the entered gap from parameter estimation. When the interval is truly absent from the data, there are no rows or nulls to remove; the option still defines the interval that can later be evaluated as a gap. If both range controls are enabled, fitting uses points inside the fit range and outside the excluded interval.
+4. Click **Fit**. This adds a new fitted-Y column to the same experiment and plots it. Measured columns are not overwritten. The fitted model and its result remain available for Evaluate.
+5. **Evaluate fitted columns** applies stored fits for the currently selected experiment and X column to a shared new X grid. With the gap option enabled, it evaluates the excluded interval; otherwise the entered start/end bounds define extrapolation. The point count controls the generated grid. Evaluation creates a preview, not rows in the source experiment.
+6. Review the source ID, X column, mode, R2, coefficients, and sample values in Column Manager. **Add reconstructed experiment** commits a separate experiment containing the generated X grid and fitted output columns; it does not merge rows into or change the source. Choose a unique experiment ID. **Discard preview** removes only the evaluated batch; it keeps the fitted sessions.
+
+After a successful fit, use **Save fit** to archive its coefficients, units, model, fit range, quality, and experiment conditions in the current series document. This is separate from **Save** to disk. Refit results remain in memory until explicitly accepted.
+
+## Coefficients Handling
+Open **Kinetic Methods → Coefficients Handling** to inspect accepted parameter results. The catalogue combines coefficients from **Fit Model**, **Combined Kinetics Analysis**, **Kissinger**, and **Sublimation**. Expand a result to review its method and model, conditions, interval, formula, solver, settings, diagnostics, and every named coefficient with its unit. Values are stored with typed roles: unknown and custom parameters are not automatically treated as rate constants. One experiment may retain several independent results, for example fits from different models or intervals.
+
+The lower **Arrhenius analysis** table is a separate optional calculation. It lists only coefficients explicitly typed as rate constants, with a known absolute temperature and a supported time unit. Select the same coefficient and stage from different experiments; alternative fits from one experiment are not independent Arrhenius points. A typical workflow is to fit isothermal experiments at different temperatures, archive their `k` values, and select the desired set. Values in `min^-1` and `h^-1` are normalized to `s^-1`; both the source and normalized rates are shown. Linear slopes, `Ea`, `k0`, and custom parameters are not included unless their recorded role is a rate constant.
+
+**Calculate Arrhenius fit** plots `k(T)` and reports `Ea`, `A`, and `R2` from the regression of `ln(k)` versus `1/T`. Review the selected results, temperatures, and units. **Save Arrhenius result** archives the calculation and its parent results in the current typed document; it does not change measured columns or experiment count. **Save** writes the complete document, and **Open Document** restores the catalogue and source links.
+
+The archive list has an adjustable height and filters for experiment, method/model, and coefficient name. Expand a record for details; Combined entries show their input columns, while Kissinger entries show the heating rates and peak temperatures used. A row that cannot be used for Arrhenius analysis explains why. **Show archived Arrhenius plot** reopens a saved regression as either `k(T)` or `ln(k)` versus `1/T`; source labels come from the historical names stored with the result. The plot summary includes physical stage, point count, temperature range, and `R2` status. This view does not create a synthetic experiment.
+
+R2 describes fit agreement on the data used by the fitting routine; it is not proof that a model is physically correct or that extrapolated values are trustworthy. Inspect the residual behavior and whether the selected interval is supported by the experiment before accepting a reconstruction.
 
 # Is this a sublimation?
-Analyses data for conformity with a sublimation model (zero order). Outputs a verdict with confidence (Yes/Maybe/No) and average values of Ea, k.
+Diagnoses one selected experiment (not a series) against a sublimation model. The analysis uses the selected conversion interval when available, otherwise the full curve; optional X bounds can be entered explicitly. **Calculate** fits the model and keeps the coefficient result and fitted-rate values pending; measured columns are not changed. **Save sublimation result** accepts the coefficients into the catalogue. To add the fitted rate to the experiment, choose an output column name and press **Publish fitted rate column**. An existing name is never overwritten; on conflict, the fit remains available so you can choose another name and retry.
 
 The window contains:
 - Result display fields: Mean Ea (kJ/mol), Mean k, Verdict.
@@ -158,28 +112,37 @@ The window contains:
 - Field "System messages" – status.
 
 # Golden Pipeline
-Automated pipeline for sequential application of several kinetic methods with report generation.
+Applies the configured preprocessing sequence to the experiment identified by the selected plot. The pipeline works on a candidate copy and publishes the result only after every step succeeds; a failed step does not leave a partial output. By default it creates `proceeded_<source-id>` and keeps the source. This new experiment contains the columns created by the pipeline, not a full copy of every input column; inspect it in Column Manager before treating it as a standalone replacement dataset. **Delete old experiment** is off by default and is meaningful only when saving to a new experiment; enable it only when you intentionally want to remove the source after success.
+
+## Processing sequence and settings
+
+1. Check and, if needed, sort rows by the bound time column.
+2. Convert the voltage signal to mass using the calibration line (`k`, `b`), then apply optional time cuts. Cut bounds use the input time units.
+3. Convert time from seconds to hours and shift the first time to zero.
+4. Apply Savitzky-Golay to mass. `Window size` and `Polynomial degree` control smoothing; `Derivative order` is normally zero for smoothing. `Delta` is the sample step expected by the numerical filter, not a time-bound field.
+5. Calculate dimensionless mass and conversion using the initial averaging interval. **Averaging time is in seconds**, even though time has already been converted to hours internally.
+6. Resample the processed mass, dimensionless mass, conversion, and (if measured) temperature on a common LSQ-spline time grid. `Number of points` sets the output grid size; internal knots and degree control the spline fit. Edge rows without a complete resampled result are trimmed before rates are calculated.
+7. For non-isothermal data, calculate temperature rate; calculate conversion and dimensionless-mass rates for both regimes.
+
+An explicitly isothermal experiment can use its metadata setpoint without a measured temperature column; no temperature-rate column is generated in this case. Non-isothermal processing requires a bound measured temperature column. The SG quality report compares filtered mass with its input: roughness ratios below 1 indicate smoother differences, while RMSE and correlation describe change relative to the input. These values do not measure error against an unknown true signal, and they do not report the quality of every pipeline stage. Use individual Math operations when you need to inspect or keep each intermediate result separately.
 
 ## Direct Problem
 The "Direct Problem" menu solves direct kinetic problems: simulating curves from given parameters.
 
-# Solve IVP
-Solves an initial value problem (IVP) for a system of ordinary differential equations describing kinetics. Allows obtaining theoretical mass, rate, etc. curves. (Under development)
+# Simple One-Step Kinetics
+Solves a single-step kinetic IVP for one selected set of parameters and adds the calculated experiment to the current series.
 
-# Solve BVP
-Solves a boundary value problem (BVP) for more complex models, e.g., diffusion processes. (Under development)
+# Complex Direct Problem
+Solves a reaction-network IVP for a comma-separated series of temperatures or heating rates. Each run is added as a separate experiment and can be shown in the live plot window. A shared time interval is used for all runs.
 
 ## Test Options
 The "Test Options" menu is intended for testing and debugging the program.
 
-# Run Tests
-Executes built‑in unit tests to verify correct operation.
-
 # Load testing data
-Loads predefined test data for demonstration.
+After confirmation, replaces the current workspace with the bundled demonstration experiment and clears the current Save target.
 
 # Create synthetic data
-Generates artificial TGA data with given parameters: mode (isothermal/non‑isothermal), kinetic model, noise, outliers. Useful for method validation. The configuration window lets you set number of points, time step, initial temperature, heating rates, model parameters (m0, k0, E, R), and add noise (Gaussian, uniform, drift) and outliers (spikes).
+Generates synthetic TGA datasets for the selected thermal regime and model, with configurable sampling and supported noise options. Use it to exercise GUI workflows and compare processing results; it changes the current workspace by adding generated experiments.
 
 # Show and redact settings
 Opens the program settings window: calibration line (coefficients k, b), number of plot points, logging level. Changes are saved to tgasettings.json.
@@ -193,11 +156,34 @@ Shows this reference guide.
 ## Quick Action Panel
 The Quick Action Panel contains buttons for frequently used operations on selected data.
 
-# Manage Plots
-Opens the plot management dialog (same as the menu item). In the dialog you can create new plots by selecting experiment, X column, and Y column. For each plot you can define a unique configuration. Buttons "Add Plot" add new configurations, "Create All" creates all defined plots.
+# Add Plot
+Opens the plot configuration dialog. Use the separate Show and Delete controls to hide or remove a curve; hiding preserves the curve configuration and data.
 
 # Column Manager
-Opens the data column management dialog. Allows renaming, deleting, creating new columns in the data. You can also change data types and units.
+Opens the data workspace for inspecting one experiment at a time. The experiment selector sets the target for table actions; clicking a column heading selects it for the inspector, while the separate checkbox selects it for bulk deletion. Compare mode is read-only and requires selected experiments to have the same complete, strictly increasing bound-time grid and time unit. It does not interpolate or resample.
+
+## Inspecting data
+
+- **Samples** shows a page of table values. Paging changes only the displayed rows. Search moves to a matching value and does not modify data.
+- **Overview** shows column units and active schema bindings. **Processing** shows source columns and transformation provenance. **Quality** shows computed signal-change metrics where available; those metrics compare columns and are not proof of accuracy relative to unknown truth. **History** lists recorded data operations. **Compare** compares selected columns in one experiment on shared valid source rows.
+- Use the provenance and quality details to verify which source columns and transformations produced a result before using it in a later calculation.
+
+## Editing and deletion
+
+- **Create formula column** adds a new numeric column; it leaves source columns and active bindings unchanged.
+- A cell replacement changes one value after confirmation. **Delete source row** removes that row from every column in the experiment, not just the column used to find it. These data changes can be undone from the action bar.
+- **Delete columns** removes only the checked columns after showing their schema, plot, active-source, and provenance references. Referencing plots and bindings are cleared; derived descendants are not deleted automatically.
+- **Delete experiment** removes the selected experiment and its plots after confirmation. **Delete All** clears the entire workspace after a separate confirmation.
+- Metadata editing changes experiment metadata, not the measurement columns. Time check is diagnostic; **Sort by time** reorders complete rows and does not change values within a row.
+
+## Reconstruction and comparison
+
+An evaluated Fit Model batch appears above the table as a preview. Review its source experiment, X grid, fitted columns, R2, coefficients, and sample values. Adding it creates a separate experiment; it does not fill rows in the source dataset. Discarding the preview does not discard the fitted model sessions.
+
+Compare several experiments only when their bound-time grids and time units match exactly. If they do not, the comparison is unavailable rather than silently aligning data. Use explicit resampling tools to create comparable grids; do not interpret side-by-side rows as time-aligned unless the displayed grid confirms it.
+
+# Formula Column
+In Column Manager, create a numeric output column by entering a formula and binding each variable to a source column in one experiment. The output name is required. The operation adds a new column, requires aligned finite inputs and finite results, and does not change source values or active bindings.
 
 # Golden Pipeline
 Quick access to the golden pipeline.
@@ -227,10 +213,10 @@ Subtracts the minimum time from the time column so that time starts at zero.
 Deletes the selected curve from the plot.
 
 # Calculate relative mass
-Recalculates mass into relative mass (fraction of initial mass). Requires specifying the initial mass in the "Input value" field.
+Calculates dimensionless mass relative to the mean mass up to the nonzero baseline time entered in "Input value". The operation creates a result column and keeps the source mass.
 
 # Calculate conversion
-Computes the conversion degree α (0 to 1). Requires specifying initial and final mass.
+Computes dimensionless conversion from the selected mass source using the mean mass up to the positive baseline time entered in "Input value". The output-name field controls whether the result is added as a new column or replaces a named source column.
 
 # From mV to mg
 Calibrates mass from voltage (mV) using calibration coefficients. Creates a new column with mass in mg.
@@ -267,7 +253,7 @@ Buttons "Add", "Sub", "Mul", "Divide", "ln", "exp" apply the corresponding mathe
 
 1. Open **File Manager > Import Data** for a raw TXT/CSV file with a header row, or use **New Experiment** when you also want to enter experiment metadata. Select the file and bind the time column (`t`), mass/signal column (`m`), and temperature column (`T`) when present. Check the displayed units before importing.
 2. For an isothermal experiment without a measured temperature column, enter its known temperature in the isothermal metadata. A temperature column is not required. If the instrument recorded a nearly constant temperature, bind that column instead; you can calculate its average later.
-3. Click **Import experiment** / **Select**. The standard `m vs t` and, when temperature is bound, `T vs t` plots are created. Inspect the curves before transforming data.
+3. Click **Import experiment**. The standard `m vs t` and, when temperature is bound, `T vs t` plots are created. Inspect the curves before transforming data.
 
 #### Clean and prepare
 
