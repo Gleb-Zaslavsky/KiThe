@@ -788,7 +788,9 @@ mod workflow_help_tests {
 
             match language {
                 HelpLanguage::Eng => {
-                    assert!(text.contains("custom parameters are not automatically treated as rate constants"));
+                    assert!(text.contains(
+                        "custom parameters are not automatically treated as rate constants"
+                    ));
                     assert!(text.contains("same coefficient and stage from different experiments"));
                     assert!(text.contains("isothermal experiments at different temperatures"));
                 }
@@ -946,15 +948,24 @@ mod workflow_help_tests {
             .and_then(|index| options.parsed_help.sections.get(index))
             .expect("coefficients article should be selected");
         assert!(section.title.contains("Coefficients Handling"));
-        assert!(options.parsed_help.raw_markdown.contains("same coefficient and stage"));
-        assert!(options
-            .parsed_help
-            .raw_markdown
-            .contains("Show archived Arrhenius plot"));
-        assert!(options
-            .parsed_help
-            .raw_markdown
-            .contains("Publish fitted rate column"));
+        assert!(
+            options
+                .parsed_help
+                .raw_markdown
+                .contains("same coefficient and stage")
+        );
+        assert!(
+            options
+                .parsed_help
+                .raw_markdown
+                .contains("Show archived Arrhenius plot")
+        );
+        assert!(
+            options
+                .parsed_help
+                .raw_markdown
+                .contains("Publish fitted rate column")
+        );
     }
 
     #[test]

@@ -641,7 +641,10 @@ impl AnalysisResultCatalog {
                         }) {
                             return Err(format!(
                                 "Arrhenius result '{}' references missing rate coefficient '{}' at stage {:?} in parent '{}'",
-                                record.id, component.coefficient_name, component.coefficient_stage, parent
+                                record.id,
+                                component.coefficient_name,
+                                component.coefficient_stage,
+                                parent
                             ));
                         }
                         let factor = match component.source_rate_unit.as_str() {
@@ -906,12 +909,14 @@ mod tests {
             fit_result_id: "f2".into(),
             ..point.clone()
         };
-        assert!(fit_arrhenius(
-            vec!["f".into(), "f2".into()],
-            vec![point.clone(), duplicate_temperature]
-        )
-        .unwrap_err()
-        .contains("distinct temperatures"));
+        assert!(
+            fit_arrhenius(
+                vec!["f".into(), "f2".into()],
+                vec![point.clone(), duplicate_temperature]
+            )
+            .unwrap_err()
+            .contains("distinct temperatures")
+        );
         let invalid = ArrheniusPoint {
             experiment_id: "e2".into(),
             experiment_identity: "uuid-e2".into(),
@@ -1276,10 +1281,12 @@ mod tests {
             panic!("expected Arrhenius fit")
         };
         fit.selected_components[1].coefficient_name = "not-a-parent-coefficient".into();
-        assert!(malformed
-            .validate_parent_links()
-            .unwrap_err()
-            .contains("references missing rate coefficient"));
+        assert!(
+            malformed
+                .validate_parent_links()
+                .unwrap_err()
+                .contains("references missing rate coefficient")
+        );
 
         let json = serde_json::to_string(&catalog).unwrap();
         let restored: AnalysisResultCatalog = serde_json::from_str(&json).unwrap();

@@ -462,11 +462,6 @@ impl ResidualScalingContract {
         &self.scale
     }
 
-    /// Borrows the validated scale factors for internal immutable runners.
-    pub(crate) fn scale(&self) -> &[f64] {
-        &self.scale
-    }
-
     /// Applies the scale to one residual vector.
     pub fn apply_residual(&self, residual: Vec<f64>) -> Result<Vec<f64>, ReactionExtentError> {
         scale_residual_rows(residual, &self.scale)

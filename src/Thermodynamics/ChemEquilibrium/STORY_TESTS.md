@@ -11,6 +11,273 @@ Historical captures created before the backend rename may show `Legacy(LM/NR/TR)
 or `legacy-*`. These labels refer to the same KiThe-native implementations now
 reported as `Native(LM/NR/TR)` and `native-*`; the recorded measurements are unchanged.
 
+## DATA-01/03. Source-Policy Contract
+
+Source resolution now has one explicit contract across `SubsData`, phase
+resolution, equilibrium facade, and candidate selection:
+
+- Empty explicit-source policy uses the loaded repository's deterministic
+  local thermochemistry and transport source lists. Online NIST remains off.
+- `prefer_libraries` is the ordered primary list; `permit_libraries` is the
+  ordered fallback list for still-missing property types. If either is set,
+  their union is the full local allowlist. Canonical overlap stays primary.
+- Component instructions are strict source pins. A missing, incompatible, or
+  malformed pinned record cannot fall through to another source.
+- Candidate discovery's `with_allowed_libraries` is a strict, ordered
+  allowlist, not a soft preference. Its selected records are pinned by the
+  candidate phase plan. Common builder source settings or NIST fallback on
+  `FromElements` now return a typed not-applicable error instead of being
+  silently ignored.
+
+```powershell
+cargo test --lib --no-default-features source_lookup_uses_repository_defaults_and_preserves_explicit_order
+cargo test --lib --no-default-features facade_lookup_policy_uses_repository_order_and_component_pins_win
+cargo test --lib --no-default-features from_elements_rejects_general_lookup_settings_instead_of_ignoring_them
+cargo test --lib --no-default-features explicit_and_from_elements_policies_match_when_the_resolved_universe_matches
+cargo test --lib --no-default-features equilibrium_candidate_selection::tests::
+```
+
+Debug verification on 2026-12-01: focused source-policy and facade tests passed;
+`User_substances_tests` passed 74/74, `User_substances_tests2` 15/15,
+candidate-selection tests 13 passed / 1 ignored, and equilibrium-calculator
+tests 33 passed / 1 ignored. The explicit/automatic matching-universe story
+passed. The capsule's serialized field name `library_preference` is retained
+for compatibility, but now records the candidate allowlist; use
+`EquilibriumCandidatePolicy::allowed_libraries()` in code.
+
+The full thermodynamics debug suite was then rerun after converting two
+deprecated `EasyEquilibrium` tests from direct mutation of the crate-private
+priority map to `set_library_priority`:
+
+```powershell
+cargo test --lib --no-default-features "Thermodynamics::" -- --test-threads=1
+```
+
+Observed: 1,443 passed, 0 failed, 143 ignored. This includes the live NIST
+CO retrieval story; its availability remains an accepted external-service
+risk, not an offline correctness guarantee.
+
+### Injected-repository route parity
+
+```powershell
+cargo test --lib --no-default-features injected_repository_explicit_and_from_elements_routes_match_end_to_end -- --nocapture
+```
+
+The test filters three real NASA-gas payloads (`H2`, `H2O`, `O2`) into a small
+caller-injected repository and builds an explicit H/O element index for them.
+Explicit and `FromElements` requests then use the same ordered gas phase,
+`NASA_gas` source, `H=4/O=2` inventory, feasible numerical seed, 1200 K,
+101325 Pa, and production solver cascade. Assertions compare phase topology,
+per-component library and record identity, element totals, accepted residual
+and balance gates, finite/nonnegative moles, and component-mole parity. The
+automatic route additionally retains candidate-selection provenance; the
+explicit route correctly has none. Debug result: passed.
+
+## DATA-02. Explicit Composition and Element Index
+
+Element discovery uses explicit `composition` payloads only. The NUIG catalog
+is deliberately excluded until its notation has a separately verified parser;
+records without composition are reported by the read-only audit, not inferred
+from species names. `create_elements_base()` now shares the strict composition
+parser used by the audit, and malformed explicit data fails with library and
+substance context before replacing the generated index. Upsert/drop validate
+the prospective index before publication. Multi-file writes stage complete
+JSON outputs and roll back on returned write/rename failures.
+
+### Audit and correctness
+
+```powershell
+cargo test --lib --quiet print_bundled_element_index_audit_table -- --include-ignored --nocapture
+cargo test --lib --quiet story_nasa_compositions_from_production_handlers_match_element_index -- --include-ignored --nocapture
+cargo test --lib --quiet equilibrium_candidate_selection::tests:: -- --nocapture
+cargo test --lib --quiet write_workflow_tests::
+cargo test --lib --no-default-features element_audit_detects_raw_duplicate_and_aliased_canonical_addresses -- --nocapture
+cargo test --lib --no-default-features bundled_thermo_catalog_has_no_duplicate_canonical_source_addresses -- --nocapture
+```
+
+Observed on 2026-11-30:
+
+| Audit | Records | Explicit composition parsed | Composition unavailable | Index pairs | Drift/errors |
+| --- | ---: | ---: | ---: | ---: | --- |
+| Bundled element-index audit, all libraries | 5,472 | 1,130 | 4,342 | 2,474 | 0 missing, stale, malformed, or duplicate index pairs |
+| Production handlers, NASA gas + condensed | 1,130 | 1,130 | 0 | 2,474 expected/indexed | 0 handler errors, missing, stale, or duplicate pairs |
+
+In the all-library audit, the 1,130 explicit compositions are the 748 NASA gas
+and 382 NASA condensed records. The remaining records are composition-less:
+Aramco transport 1,383; CEA 107; NUIG 2,852. This is not a claim that those
+sources have no chemical composition; it means their current stored payloads
+do not provide the explicit data accepted by this index builder.
+
+The selector suite passed 14 tests (one manual release timing probe
+ignored). It covers `SubsetOf`, `ExactSet`, `AnyRequested`, allowlisted
+libraries, intentional extra-element false positives, duplicate-source
+preference order, deterministic results, and truncation reporting. The writer
+suite after transactional publication passed 12 tests (one read-only audit
+print ignored). It covers malformed-composition rejection, normal upsert/drop,
+and failure injection that restores all original bytes after a later install
+failure.
+
+The read-only index audit separately scans raw JSON object keys before the
+normal `Value` deserialization. A fixture with a repeated `CO` key and the
+`Cantera_nasa_base_gas` alias reports three raw entries for canonical address
+`NASA_gas/CO`; the ordinary parsed map would retain only one repeated key.
+This diagnostic adds no work to lookup or equilibrium solve paths.
+
+Two existing facade stories establish route parity without conflating the
+candidate universe with a user-specified species list:
+
+```powershell
+cargo test --lib --quiet explicit_and_from_elements_policies
+```
+
+Observed on 2026-11-30: both tests passed. When the resolved universe matches,
+the explicit and discovered routes use the same NASA gas records and compare
+phase specs, element totals, component amounts, and temperature. A companion
+case deliberately restricts the explicit route to H2/O2 while discovery also
+selects H2O; that is an expected difference in candidate universe, not a
+solver-parity failure.
+
+The publication transaction restores the previous set on returned filesystem
+errors; it is not crash-atomic across process/power loss between renames. No
+bundled catalog content changed.
+
+```powershell
+cargo test --lib --no-default-features library_manager2::write_workflow_tests:: -- --test-threads=1
+```
+
+Writer suite after transactional publication: 13 passed, 1 ignored. The new
+failure-injection case forces the second install to fail after the first file
+was published and verifies all previous bytes are restored with no staging or
+backup files left behind. Separate upsert and drop tests fail journal staging
+and verify all catalog files remain byte-identical. Normal upsert/drop, typed
+source-format journaling, and malformed-composition no-write cases also pass.
+
+### Candidate-cap representability characterization
+
+```powershell
+cargo test --lib --no-default-features candidate_limit_can_remove_the_only_inventory_representable_candidate_set -- --nocapture
+```
+
+An injected three-record NASA-gas repository contains only H2, H2O, and O2.
+For `b(H)=2 mol`, `b(O)=4 mol`, `max_candidates=2` selects H2 and H2O in the
+stable name order and reports O2 as `CandidateLimit`. That selected universe
+cannot satisfy the inventory: the oxygen balance requires four H2O, which
+would consume eight H atoms. At cap 3, O2 remains available and the inventory
+is represented exactly by H2O=1 mol and O2=1.5 mol. This confirms that the cap is
+a hard truncation, not a chemistry-aware ranking and not a representability
+guarantee. No selection algorithm or default was changed. The selector report
+retains the truncation flag and typed rejected rows; downstream callers must
+treat a truncated candidate universe as potentially infeasible.
+
+## DATA-05. Property-Aware NIST Fallback Eligibility
+
+The legacy `get_not_found_substances()` contract remains “both thermochemistry
+and transport are missing.” A new `get_missing_substances_for(property)` query
+reports only completed misses for the requested property; pending and failed
+states are excluded, and results are sorted. `search_substances()` now marks
+each property independently after local lookup, and NIST fallback asks only for
+thermochemistry misses. Thus a local transport hit no longer suppresses
+thermochemistry fallback eligibility.
+
+Fallback retrieval now has a private injectable boundary used only by tests;
+production still uses the NIST handler. An offline Shomate fixture verifies
+that exact Gas, Liquid, and Solid requirements dispatch the corresponding NIST
+phase, while ambiguous `Condensed` is rejected before retrieval. A non-NIST
+source pin is not silently overridden, and a record already resolved from NIST
+is not fetched again. Mixed outcomes retain a
+`NistFallbackFailed` state and record-level context; a later call retries that
+state, while ordinary local-handler failures remain distinct and are not
+masked by NIST fallback. A successful record preserves the existing partial
+success return contract, so full-input completeness remains a separate
+downstream gate: the test passes the partially resolved data through the
+production `calculate_dG0_fun_one_phase()` preparation boundary and verifies
+that it fails with `CalculatorNotAvailable` for the unresolved species before
+solver dispatch.
+It does not run the nonlinear solver. Mixed-outcome state retains the typed
+`SubsDataError` and its source chain through shared `Arc` ownership, while the
+rendered message remains available to the summary API.
+
+```powershell
+cargo test --lib --quiet transport_hit_keeps_thermochemistry_missing_for_property_fallback
+cargo test --lib --quiet Thermodynamics::User_substances_tests::tests::
+cargo test --lib --quiet Thermodynamics::User_substances_error_tests::error_handling_tests::
+cargo test --lib --quiet nist_fallback_tests::
+cargo test --lib --quiet live_nist_fallback_resolves_co_gas_from_webbook
+cargo test --lib --quiet live_nist_fallback_failure_preserves_typed_source
+cargo test --lib --quiet disabled_nist_fallback_never_touches_the_network
+cargo test --lib --quiet exact_state_nist_fallback_fails_closed_without_a_state
+```
+
+Observed on 2026-11-30: the local Aramco-only `CO` regression passed with
+`Transport=Found`, `Thermo=Missing`, `CO` present in the thermo-missing query,
+and absent from the generic both-properties-missing list. The injected
+mixed-outcome test exercises exact phase dispatch, per-record failure and
+retry without NIST/network access. The broader `User_substances` suite passed
+17/17, error suite 32/32, and `User_substances2` suite 15/15. Disabled and
+missing-exact-state tests also passed. The live CO gas fallback passed in
+1.58 s and published NIST thermochemistry with finite temperature ranges and
+Cp/dH/dS payloads. The live invalid-query test passed in 4.28 s and preserved
+typed retrieval sources in both the returned error and per-record state.
+These service integration checks are not timing gates; injected tests remain
+the primary offline correctness coverage.
+
+## DATA-04. Native Temperature-Coverage Discovery
+
+Candidate discovery reads native NASA/NIST coefficient intervals before
+constructing an equilibrium problem. `DBhandlers::thermo_api::temperature_intervals_cover_range`
+is the shared public coverage contract: adjacent intervals may jointly cover a
+continuous discovery request; a real gap is unsupported. It is allocation-free
+and accepts intervals in any order. This does not imply that symbolic P,H may
+use one polynomial across an interval boundary: that separate capability gate
+remains strict.
+
+### Correctness
+
+The focused selector suite checks touching intervals, gaps, out-of-domain
+requests, exact endpoints, one-interval coverage, and a request that lies
+entirely in a later interval while an earlier interval is irrelevant. It also
+compares the lightweight extractor to the native handler for all 1,130 bundled
+NASA records: every record accepted by the current handler matches exactly;
+records rejected by that handler remain unknown to discovery rather than
+being assigned inferred support. A Shomate fixture compares the NIST extractor
+against the NIST handler.
+
+```powershell
+cargo test --lib equilibrium_candidate_selection::tests:: -- --nocapture
+cargo test --lib live_symbolic_ph_rejects_a_native_polynomial_boundary_without_mutating_json -- --ignored --nocapture
+cargo test --lib Thermodynamics::DBhandlers::NISTdata::tests:: -- --nocapture
+```
+
+Observed on 2026-11-30: selector tests passed (12 passed, 1 manual performance
+diagnostic ignored); P,H polynomial-boundary story passed (1 passed); NIST
+handler tests passed (5 passed). The P,H story rejects a 900-1100 K symbolic
+route spanning the native NASA switch at 1000 K, while discovery may report the
+union of adjacent ranges as continuous coverage.
+
+### Release Metadata Microbenchmark
+
+This diagnostic measures only interval screening for the bundled NASA catalog,
+not repository loading, full candidate selection, or equilibrium solve time.
+It is intentionally ignored in the normal test suite and has no timing
+threshold.
+
+```powershell
+cargo test --release --lib report_nasa_candidate_interval_screening_cost -- --ignored --nocapture
+```
+
+Observed on 2026-11-30, 20 passes over 1,126 records:
+
+| Path | Total | Per catalog pass |
+| --- | ---: | ---: |
+| Construct handler, clone payload, deserialize and parse coefficient map | 12.257 ms | 0.613 ms |
+| Read only native interval bounds from borrowed JSON payload | 1.425 ms | 0.071 ms |
+| Ratio | 8.60x faster | 8.60x faster |
+
+This is evidence that the extra preflight check does not carry the full handler
+construction cost. The absolute savings are about 0.54 ms per complete NASA
+catalog scan on this machine; end-to-end impact depends on how many records a
+particular element query screens.
+
 Common command shape:
 
 ```powershell
@@ -9602,3 +9869,135 @@ exact identity, evidence kind, format version and row count for every frozen
 pair, and exact one-to-one coverage of all `.rows.json` files. New auxiliary
 metadata must be classified explicitly; it is not silently ignored or given
 fabricated rows.
+
+## Story 134: FromElements Range Provenance and Physical Acceptance
+
+**Question:** Can offline automatic species discovery carry a traceable source
+selection through P,T and P,H ranges, and does each published point satisfy the
+physical gates using exactly the resolved records?
+
+**Commands (debug):**
+
+```powershell
+cargo test --lib --no-default-features equilibrium_candidate_selection::tests:: -- --nocapture
+cargo test --lib --no-default-features from_elements_pt_and_ph_ranges_retain_matching_source_provenance -- --nocapture
+cargo test --lib --no-default-features equilibrium_calculator::tests::
+cargo test --lib --no-default-features phase_equilibrium_workflow::tests:: -- --nocapture
+cargo test --lib --no-default-features Thermodynamics::DBhandlers::library_audit::tests:: -- --nocapture
+cargo test --lib --no-default-features live_nist_fallback_resolves_co_gas_from_webbook -- --nocapture
+cargo test --lib --no-default-features live_nist_fallback_failure_preserves_typed_source -- --nocapture
+```
+
+**Selector report:** The fixture uses `b(H)=4 mol`, `b(O)=2 mol`, a NASA-gas
+allowlist, temperature range `2400..2600 K`, and `max_candidates=3`. The report
+shows `235` indexed H pairs and `221` indexed O pairs in the queried library.
+It selected `NASA_gas:H`, `NASA_gas:H2`, and `NASA_gas:H2O`; the cap truncated
+the catalog (`745` rejected rows: `739` element-set mismatches and `6`
+candidate-limit rejections). All three selected coefficient sets cover
+`200..1000 K` and `1000..6000 K`. The report's rendered rejection details are
+bounded to 20 rows; the typed report still retains all `745` rejections. Index
+coverage is scoped to the policy's searched libraries and is not a payload
+composition audit.
+
+**Range result:** Both routes used the same exact ordered source-key set and
+the same three-component phase. P,T used `2400, 2500, 2600 K`; P,H used total
+enthalpy targets evaluated from the accepted 2500 K composition at 2500 K and
+2550 K, with bounds `2300..2700 K`. All points had finite nonnegative published
+moles, residual `<1e-6`, relative elemental balance `<1e-7`, and P,H enthalpy
+error within the existing per-point acceptance limit. The P,H temperatures
+were `2500.000 K` and `2550.000 K`; enthalpy errors were `-3.113e-4 J` and
+`8.106e-5 J`; residuals were `4.616e-8` and `4.737e-8`; relative balances
+were `9.250e-9` and `1.069e-8`. The resolved-source table reports exact
+`NASA_gas` record keys per phase/property and `NIST fallback=disabled`.
+`Pending` transport rows mean transport was not queried, not that thermochemistry
+is missing.
+
+**Suite outcomes:** selector tests `13 passed, 1 ignored`; phase-equilibrium
+workflow tests `36 passed`; calculator-facade tests `32 passed, 1 ignored`;
+DBhandler library-audit tests `2 passed, 3 ignored`
+(the three full-catalog stress stories remain intentionally ignored); both live
+NIST success and typed-failure tests passed. The live checks are ordinary
+network-dependent tests, not offline guarantees or timing gates. A neighboring
+real multiphase resolver fixture was corrected to screen the actual `300..600
+K` solution interval instead of requesting `300..3000 K`, which properly
+excluded its liquid NASA record while the fixture itself solves only at 350 K
+and 550 K.
+
+**Limitations:** This proves consistency between the automatic selector and
+resolved offline range workflow for this H/O fixture; it does not establish
+equivalence against a separately declared species universe, broad database
+coverage, or online fallback inside element-index discovery. Candidate cap
+selection remains deterministic catalog ordering, not a claim that the first
+three species are globally optimal for every inventory.
+
+## Story 135: P,H Entry-Path Physical Parity
+
+**Question:** Do the one-shot P,H point, a one-target P,H range, and a prepared
+P,H session preserve the same accepted physical state when they use identical
+species, initial moles, pressure, enthalpy target, temperature seed, bounds, and
+monolithic solve mode?
+
+**Command (debug):**
+
+```powershell
+cargo test --lib --no-default-features ph_point_range_and_prepared_entry_paths_preserve_the_same_physical_result -- --nocapture --test-threads=1
+```
+
+**Checks:** All three entry paths must meet the existing enthalpy acceptance,
+`residual_l2 < 1e-6`, and absolute elemental-balance error `< 1e-7`. Their
+temperatures must agree within `1e-5 K`; each component mole amount must agree
+within `max(1e-10 mol, 1e-7 * |n_reference|)`. The test prints per-route
+temperature, enthalpy error, residual, balance error, and maximum mole delta.
+
+## Story 136: Prepared Row-Scale Reuse
+
+**Question:** Can prepared nonlinear callbacks reuse the already validated
+row-scaling contract instead of cloning and revalidating its scale vector on
+each residual/Jacobian evaluation, without changing scaled equations or
+accepted physical states?
+
+**Commands (debug):**
+
+```powershell
+cargo test --lib --no-default-features phase_equilibrium_problem_tests:: -- --test-threads=1
+cargo test --lib --no-default-features equilibrium_problem_tests:: -- --test-threads=1
+```
+
+**Result:** The prepared bridge suite passed `35/35`, including legacy-LM
+scaled/unscaled physical-state parity, multi-start ordering and tie behavior,
+cancellation, dimension rejection, and finite-difference agreement for the
+scaled Jacobian. The runner now retains one `ResidualScalingContract` per
+solve. This removes repeated scale-vector allocation and validation; no
+wall-time speedup is claimed without a paired benchmark.
+
+## Story 137: Small-Scale P,H Entry-Path Parity and Audit Semantics
+
+**Question:** Do one-shot P,H, one-target range, and prepared-session routes
+publish equivalent physical results at small elemental inventory scales, and
+do the associated audit counters identify proactive preconditioning versus
+recovery after a failed physical solve?
+
+**Commands (debug):**
+
+```powershell
+cargo test --lib --no-default-features elemental_monolithic_ph_normalization_matches_all_three_facade_paths -- --nocapture --test-threads=1
+cargo test --lib --no-default-features catalog_structure_fingerprint_distinguishes_same_size_record_sets -- --nocapture --test-threads=1
+cargo test --lib --no-default-features duplicate_lower_priority_record_does_not_count_as_candidate_truncation -- --nocapture --test-threads=1
+```
+
+**Result:** At both inventory factors `1e-2` and `1e-6`, all three P,H entry
+paths passed enthalpy, residual, relative physical-balance, temperature, and
+scaled composition checks. Temperatures were `2499.999999993 K`; the maximum
+reported residual was `6.745e-15` and maximum relative balance error was
+`4.235e-16`. One-shot and range evidence correctly identifies
+`SmallScalePreconditioning`; the prepared session follows its own prepared
+path and carries no such trigger. This is a route-policy/telemetry distinction,
+not an observed physical-result regression on this fixture.
+
+The structural catalog fingerprint distinguishes consistent same-size
+catalogs with different record identities. Capsule schema version was bumped
+to 3 because the fingerprint's meaning is now faithful to its documented
+structural identity. Range telemetry and GUI output now show proactive
+preconditioning and numerical recovery as separate counts. Duplicate records
+from lower-priority libraries are rejected before applying the candidate cap,
+so they no longer create false truncation evidence.

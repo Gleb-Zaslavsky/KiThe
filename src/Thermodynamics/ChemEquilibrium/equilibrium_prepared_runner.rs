@@ -381,24 +381,27 @@ impl PreparedEquilibriumRunner {
             }
             self.prepared.residual(values)
         };
-        let scale = if self.settings.scaling_flag {
-            Some(self.prepared.residual_scaling_contract()?.scale().to_vec())
+        let scaling = if self.settings.scaling_flag {
+            Some(self.prepared.residual_scaling_contract()?)
         } else {
             None
         };
-        let scaled_residual = |values: &[f64]| match &scale {
-            Some(scale) => self.prepared.scaled_residual(values, scale),
-            None => residual(values),
+        let scaled_residual = |values: &[f64]| {
+            let raw = residual(values)?;
+            match &scaling {
+                Some(contract) => contract.apply_residual(raw),
+                None => Ok(raw),
+            }
         };
         let uses_legacy = backends
             .iter()
             .any(|backend| matches!(backend, SolverBackend::Native(_)));
         let jacobian = if uses_legacy {
             Some(|values: &[f64]| {
-                if let Some(scale) = &scale {
-                    self.prepared.scaled_jacobian(values, scale)
-                } else {
-                    self.prepared.jacobian(values)
+                let raw = self.prepared.jacobian(values)?;
+                match &scaling {
+                    Some(contract) => contract.apply_jacobian(raw),
+                    None => Ok(raw),
                 }
             })
         } else {

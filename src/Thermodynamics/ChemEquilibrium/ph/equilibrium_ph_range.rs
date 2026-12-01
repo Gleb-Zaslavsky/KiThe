@@ -27,6 +27,7 @@ use crate::Thermodynamics::ChemEquilibrium::equilibrium_ph_workflow::{
     recover_resolved_ph_after_numerical_failure, solve_resolved_ph,
 };
 use crate::Thermodynamics::ChemEquilibrium::equilibrium_timing::EquilibriumTimingMode;
+use crate::Thermodynamics::ChemEquilibrium::phase_equilibrium_solution::ExtensiveNormalizationTrigger;
 use crate::Thermodynamics::ChemEquilibrium::phase_equilibrium_workflow::{
     EquilibriumSolveOptions, PhaseControlPolicy,
 };
@@ -125,6 +126,7 @@ pub struct PhRangePointReport {
     formulation_builds: usize,
     formulation_reuses: usize,
     extensive_normalization_recovery: bool,
+    small_scale_preconditioning: bool,
     solve_path: PhSolvePath,
     fallback_reason: Option<PhFallbackReason>,
 }
@@ -183,6 +185,12 @@ impl PhRangePointReport {
     /// Whether this point was published after normalized extensive recovery.
     pub fn used_extensive_normalization_recovery(&self) -> bool {
         self.extensive_normalization_recovery
+    }
+
+    /// Whether this point used proactive small-inventory preconditioning
+    /// before its first nonlinear solve.
+    pub fn used_small_scale_preconditioning(&self) -> bool {
+        self.small_scale_preconditioning
     }
 
     /// Numerical route that accepted this point.
@@ -256,6 +264,8 @@ pub struct PhRangeSolveReport {
     formulation_builds: usize,
     formulation_reuses: usize,
     extensive_normalization_recoveries: usize,
+    small_scale_preconditioned_points: usize,
+    numerical_normalization_recoveries: usize,
     point_timing: PhRangeDurationSummary,
     total: Duration,
 }
@@ -291,11 +301,23 @@ impl PhRangeSolveReport {
         self.formulation_reuses
     }
 
-    /// Number of accepted points recovered through normalized extensive
-    /// coordinates. Recovery is point-local and never becomes continuation
-    /// state in its own representation.
+    /// Number of accepted points that used normalized extensive coordinates,
+    /// including both proactive small-scale preconditioning and reactive
+    /// numerical recovery. Use the split counters to distinguish the causes.
     pub fn extensive_normalization_recoveries(&self) -> usize {
         self.extensive_normalization_recoveries
+    }
+
+    /// Number of accepted points proactively preconditioned for small
+    /// physical inventories, without a preceding failed physical solve.
+    pub fn small_scale_preconditioned_points(&self) -> usize {
+        self.small_scale_preconditioned_points
+    }
+
+    /// Number of accepted points normalized after a classified numerical
+    /// failure in physical coordinates.
+    pub fn numerical_normalization_recoveries(&self) -> usize {
+        self.numerical_normalization_recoveries
     }
 
     /// Aggregate point timing summary.
@@ -554,6 +576,8 @@ impl<'a> PhRangeRequest<'a> {
         let mut formulation_builds = 0usize;
         let mut formulation_reuses = 0usize;
         let mut extensive_normalization_recoveries = 0usize;
+        let mut small_scale_preconditioned_points = 0usize;
+        let mut numerical_normalization_recoveries = 0usize;
         let small_scale_preconditioning = self
             .prototype
             .needs_small_scale_ph_preconditioning()
@@ -707,11 +731,23 @@ impl<'a> PhRangeRequest<'a> {
             transitions += point_transitions;
             formulation_builds += solution.report().fixed_formulation_builds();
             formulation_reuses += solution.report().fixed_formulation_reuses();
-            let point_recovered = solution
-                .equilibrium()
-                .extensive_normalization_recovery()
-                .is_some();
+            let normalization_evidence = solution.equilibrium().extensive_normalization_recovery();
+            let point_recovered = normalization_evidence.is_some();
+            let point_preconditioned = normalization_evidence.is_some_and(|evidence| {
+                matches!(
+                    &evidence.trigger,
+                    ExtensiveNormalizationTrigger::SmallScalePreconditioning { .. }
+                )
+            });
+            let point_numerical_recovery = normalization_evidence.is_some_and(|evidence| {
+                matches!(
+                    &evidence.trigger,
+                    ExtensiveNormalizationTrigger::NumericalFailure { .. }
+                )
+            });
             extensive_normalization_recoveries += usize::from(point_recovered);
+            small_scale_preconditioned_points += usize::from(point_preconditioned);
+            numerical_normalization_recoveries += usize::from(point_numerical_recovery);
             durations.push(elapsed);
             points.push(PhRangePoint {
                 report: PhRangePointReport {
@@ -725,6 +761,7 @@ impl<'a> PhRangeRequest<'a> {
                     formulation_builds: solution.report().fixed_formulation_builds(),
                     formulation_reuses: solution.report().fixed_formulation_reuses(),
                     extensive_normalization_recovery: point_recovered,
+                    small_scale_preconditioning: point_preconditioned,
                     solve_path: solution.report().solve_path(),
                     fallback_reason: solution.report().fallback_reason().cloned(),
                 },
@@ -743,6 +780,8 @@ impl<'a> PhRangeRequest<'a> {
             formulation_builds,
             formulation_reuses,
             extensive_normalization_recoveries,
+            small_scale_preconditioned_points,
+            numerical_normalization_recoveries,
             point_timing: summarize_durations(&durations),
             total: started.elapsed(),
         };

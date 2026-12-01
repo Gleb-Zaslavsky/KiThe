@@ -2104,11 +2104,7 @@ impl TGADataset {
                 height
             )));
         }
-        if data
-            .iter()
-            .flatten()
-            .any(|value| !value.is_finite())
-        {
+        if data.iter().flatten().any(|value| !value.is_finite()) {
             return Err(TGADomainError::InvalidColumnValues {
                 column: name.to_string(),
                 details: "derived values must be finite or null".to_string(),

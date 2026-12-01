@@ -1,7 +1,7 @@
 use super::support::{click_menu_entry, empty_app, import_csv, with_app};
 use crate::Kinetics::experimental_kinetics::analysis_results::AnalysisResultKind;
-use crate::Kinetics::experimental_kinetics::math::fitting::CustomFitBackend;
 use crate::Kinetics::experimental_kinetics::experiment_series_main::TGASeries;
+use crate::Kinetics::experimental_kinetics::math::fitting::CustomFitBackend;
 use eframe::egui;
 use egui_kittest::kittest::Queryable;
 use tempfile::tempdir;
@@ -149,19 +149,23 @@ fn story_custom_formula_input_fit_reports_parameters_and_publishes_curve() {
         assert_eq!(set.model, "Custom formula");
         assert_eq!(set.solver.as_deref(), Some("LM"));
         assert_eq!(set.formula.as_deref(), Some("a*exp(-k*x)+b"));
-        assert!(set.settings.iter().any(|(key, value)| {
-            key == "initial_guess_used" && value == "2;0.3;0.5"
-        }));
+        assert!(
+            set.settings
+                .iter()
+                .any(|(key, value)| { key == "initial_guess_used" && value == "2;0.3;0.5" })
+        );
         let range = set.range.as_ref().unwrap();
         assert_eq!((range.start, range.end), (1.0, 6.0));
         assert_eq!(set.coefficients.len(), 3);
         assert!(record.source_experiments[0].experiment_identity.len() > 20);
-        assert!(harness
-            .state()
-            .app
-            .kinetic_methods_state
-            .fit_saved_session_keys
-            .contains(&("custom_fit".into(), "t".into(), "m".into())));
+        assert!(
+            harness
+                .state()
+                .app
+                .kinetic_methods_state
+                .fit_saved_session_keys
+                .contains(&("custom_fit".into(), "t".into(), "m".into()))
+        );
         assert!(harness.query_by_label("Save fit").is_none());
 
         let file = tempfile::NamedTempFile::new().unwrap();
@@ -180,12 +184,14 @@ fn story_custom_formula_input_fit_reports_parameters_and_publishes_curve() {
 
         replace_text(harness, "Output column:", "custom_fitted_mass_second");
         click_fit(harness);
-        assert!(harness
-            .state()
-            .app
-            .kinetic_methods_state
-            .fit_model_status
-            .starts_with("Fit added"));
+        assert!(
+            harness
+                .state()
+                .app
+                .kinetic_methods_state
+                .fit_model_status
+                .starts_with("Fit added")
+        );
         assert!(harness.query_by_label("Save fit").is_some());
         harness.get_by_label("Save fit").click_accesskit();
         harness.run();
@@ -275,7 +281,8 @@ fn two_exponential_varpro_coefficients_keep_component_roles_and_fit_interval() {
             state.fit_model_x_col = "t".into();
             state.fit_model_y_col = "m".into();
             state.fit_model_output_col = "fitted_two_exp".into();
-            state.fit_model_model = crate::Kinetics::experimental_kinetics::math::fitting::FittingModelName::TwoExp;
+            state.fit_model_model =
+                crate::Kinetics::experimental_kinetics::math::fitting::FittingModelName::TwoExp;
             state.fit_model_initial_guess = "1,0.5,1,0.2".into();
             state.fit_training_range_enabled = true;
             state.fit_training_start = 0.5;
@@ -284,7 +291,13 @@ fn two_exponential_varpro_coefficients_keep_component_roles_and_fit_interval() {
         harness.run();
         click_fit(harness);
 
-        let result = harness.state().app.kinetic_methods_state.fit_model_result.as_ref().unwrap();
+        let result = harness
+            .state()
+            .app
+            .kinetic_methods_state
+            .fit_model_result
+            .as_ref()
+            .unwrap();
         assert_eq!(result.model_name, "TwoExp");
         assert!(result.method.to_ascii_uppercase().contains("VARPRO"));
         assert!(result.r2 > 0.999_99, "two-exponential R2={}", result.r2);
@@ -305,7 +318,9 @@ fn two_exponential_varpro_coefficients_keep_component_roles_and_fit_interval() {
                 )
                 .unwrap();
             let index = series.index_by_id("two_exp").unwrap();
-            series.set_experiment_id(index, "renamed_after_fit").unwrap();
+            series
+                .set_experiment_id(index, "renamed_after_fit")
+                .unwrap();
             let replacement_dataset = series
                 .get_experiment_by_id("renamed_after_fit")
                 .unwrap()
@@ -321,7 +336,11 @@ fn two_exponential_varpro_coefficients_keep_component_roles_and_fit_interval() {
                 )
                 .unwrap();
             assert_ne!(
-                series.get_experiment_by_id("two_exp").unwrap().meta.identity,
+                series
+                    .get_experiment_by_id("two_exp")
+                    .unwrap()
+                    .meta
+                    .identity,
                 original_identity
             );
             original_identity
@@ -351,10 +370,18 @@ fn two_exponential_varpro_coefficients_keep_component_roles_and_fit_interval() {
                 && condition.value == 500.0
                 && condition.unit == "K"
         }));
-        assert!(set.solver.as_deref().unwrap().to_ascii_uppercase().contains("VARPRO"));
-        assert!(set.settings.iter().any(|(key, value)| {
-            key == "initial_guess_used" && value == "0.5;0.2"
-        }));
+        assert!(
+            set.solver
+                .as_deref()
+                .unwrap()
+                .to_ascii_uppercase()
+                .contains("VARPRO")
+        );
+        assert!(
+            set.settings
+                .iter()
+                .any(|(key, value)| { key == "initial_guess_used" && value == "0.5;0.2" })
+        );
         assert_eq!(
             set.range.as_ref().map(|range| (range.start, range.end)),
             Some((0.5, 9.5))
@@ -365,17 +392,21 @@ fn two_exponential_varpro_coefficients_keep_component_roles_and_fit_interval() {
             ("b", "amplitude", "component 2"),
             ("k", "rate constant", "component 2"),
         ] {
-            assert!(set.coefficients.iter().any(|coefficient| {
-                coefficient.name == name
-                    && coefficient.role.as_deref() == Some(role)
-                    && coefficient.stage.as_deref() == Some(stage)
-            }), "missing typed {name} coefficient for {stage}");
+            assert!(
+                set.coefficients.iter().any(|coefficient| {
+                    coefficient.name == name
+                        && coefficient.role.as_deref() == Some(role)
+                        && coefficient.stage.as_deref() == Some(stage)
+                }),
+                "missing typed {name} coefficient for {stage}"
+            );
         }
-        assert!(set
-            .coefficients
-            .iter()
-            .filter(|coefficient| coefficient.role.as_deref() == Some("rate constant"))
-            .all(|coefficient| coefficient.unit == "s^-1"));
+        assert!(
+            set.coefficients
+                .iter()
+                .filter(|coefficient| coefficient.role.as_deref() == Some("rate constant"))
+                .all(|coefficient| coefficient.unit == "s^-1")
+        );
         let file = tempfile::NamedTempFile::new().unwrap();
         series.to_csv_series(file.path()).unwrap();
         let reopened = TGASeries::from_csv_series(file.path()).unwrap();

@@ -918,10 +918,7 @@ impl TGADataset {
                 return Err(err);
             }
         }
-        let mut new_columns = aligned_output_columns
-            .iter()
-            .cloned()
-            .collect::<Vec<_>>();
+        let mut new_columns = aligned_output_columns.iter().cloned().collect::<Vec<_>>();
         if isothermal_temperature.is_none() {
             new_columns.push("dT/dt".to_string());
         }

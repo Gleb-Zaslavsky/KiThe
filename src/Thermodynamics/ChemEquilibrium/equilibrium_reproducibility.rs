@@ -31,7 +31,7 @@ fn sha256_hex(bytes: &[u8]) -> String {
 }
 
 /// Current JSON-compatible capsule schema.
-pub const EQUILIBRIUM_REPRODUCIBILITY_SCHEMA_VERSION: u32 = 2;
+pub const EQUILIBRIUM_REPRODUCIBILITY_SCHEMA_VERSION: u32 = 3;
 pub const THERMO_DATA_CONTENT_MANIFEST_SCHEMA_VERSION: u32 = 1;
 
 /// A pinned content hash for one bundled input to thermo-catalog resolution.
@@ -233,7 +233,8 @@ pub struct EquilibriumCandidateSelectionSnapshot {
     pub requested_elements: Vec<String>,
     /// Element-search mode label.
     pub element_mode: String,
-    /// Library preference order used by selection.
+    /// Ordered candidate-library allowlist used by selection. The serialized
+    /// field name is retained for existing reproducibility capsules.
     pub library_preference: Vec<String>,
     /// Optional physical-state filter applied during selection.
     pub physical_states: Option<Vec<String>>,
@@ -479,12 +480,16 @@ fn find_obsolete_stability_field(value: &serde_json::Value) -> Option<String> {
 impl ThermoCatalogSnapshot {
     /// Projects a repository consistency report into an immutable snapshot.
     ///
-    /// Derives a stable structural fingerprint from the indexed/unique/payload
-    /// counts plus every duplicate, missing, and orphan record identity, then
-    /// retains the discrete counts and the consistency flag. No repository I/O
-    /// is performed; the snapshot only captures already-collected evidence.
+    /// Derives a stable structural fingerprint from canonical record identities
+    /// and index anomalies, then retains discrete counts and the consistency
+    /// flag. This identifies catalog structure, not thermodynamic coefficients.
+    /// No repository I/O is performed; the snapshot captures an existing report.
     fn from_report(report: &ThermoCatalogConsistencyReport) -> Self {
         let mut identities = Vec::new();
+        identities.push(format!(
+            "record-identities={:016x}",
+            report.record_identity_fingerprint()
+        ));
         identities.push(format!("indexed={}", report.indexed_pair_count()));
         identities.push(format!("unique={}", report.unique_indexed_pair_count()));
         identities.push(format!("payload={}", report.payload_pair_count()));
@@ -533,7 +538,7 @@ impl EquilibriumCandidateSelectionSnapshot {
         Self {
             requested_elements: report.requested_elements().to_vec(),
             element_mode: format!("{:?}", policy.element_mode()),
-            library_preference: policy.library_preference().to_vec(),
+            library_preference: policy.allowed_libraries().to_vec(),
             physical_states: policy
                 .physical_states()
                 .map(|states| states.iter().map(|state| format!("{state:?}")).collect()),
@@ -689,6 +694,33 @@ mod tests {
             round_trip.phase_stability_semantics,
             PhaseStabilitySemantics::CanonicalTpdV1
         );
+    }
+
+    #[test]
+    fn catalog_structure_fingerprint_distinguishes_same_size_record_sets() {
+        fn snapshot(record_key: &str) -> ThermoCatalogSnapshot {
+            let repository = crate::Thermodynamics::thermo_lib_api::ThermoRepository::from_parts(
+                vec![("NASA_gas".into(), record_key.into())],
+                std::collections::HashMap::from([(
+                    "NASA_gas".into(),
+                    std::collections::HashMap::from([(record_key.into(), serde_json::json!({}))]),
+                )]),
+                std::collections::HashMap::new(),
+                vec!["NASA_gas".into()],
+                std::collections::HashMap::new(),
+                std::collections::HashMap::new(),
+                vec!["NASA_gas".into()],
+                Vec::new(),
+            );
+            ThermoCatalogSnapshot::from_report(&repository.consistency_report())
+        }
+
+        let h2o = snapshot("H2O");
+        let co2 = snapshot("CO2");
+        assert_eq!(h2o.indexed_pair_count, co2.indexed_pair_count);
+        assert_eq!(h2o.payload_pair_count, co2.payload_pair_count);
+        assert!(h2o.consistent && co2.consistent);
+        assert_ne!(h2o.structure_fingerprint, co2.structure_fingerprint);
     }
 
     #[test]

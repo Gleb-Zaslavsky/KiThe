@@ -287,6 +287,7 @@ pub struct ThermoCatalogConsistencyReport {
     duplicate_index_pairs: Vec<(String, String)>,
     indexed_without_payload: Vec<(String, String)>,
     payload_without_index: Vec<(String, String)>,
+    record_identity_fingerprint: u64,
 }
 
 impl ThermoCatalogConsistencyReport {
@@ -318,6 +319,12 @@ impl ThermoCatalogConsistencyReport {
     /// Payload records that have no corresponding address-index entry.
     pub fn payload_without_index(&self) -> &[(String, String)] {
         &self.payload_without_index
+    }
+
+    /// Stable fingerprint of canonical `(library, record_key)` identities
+    /// present in either the address index or payload.
+    pub fn record_identity_fingerprint(&self) -> u64 {
+        self.record_identity_fingerprint
     }
 
     /// Whether the index and payload are exactly aligned after alias
@@ -429,6 +436,11 @@ impl ThermoRepository {
             .difference(&indexed_pairs)
             .cloned()
             .collect::<Vec<_>>();
+        let record_identity_fingerprint = fingerprint_catalog_identities(
+            indexed_pairs
+                .union(&payload_pairs)
+                .map(|(library, key)| (library.as_str(), key.as_str())),
+        );
 
         ThermoCatalogConsistencyReport {
             indexed_pair_count,
@@ -437,8 +449,28 @@ impl ThermoRepository {
             duplicate_index_pairs,
             indexed_without_payload,
             payload_without_index,
+            record_identity_fingerprint,
         }
     }
+}
+
+fn fingerprint_catalog_identities<'a>(
+    identities: impl IntoIterator<Item = (&'a str, &'a str)>,
+) -> u64 {
+    fn feed(hash: &mut u64, bytes: &[u8]) {
+        for byte in bytes {
+            *hash = (*hash ^ u64::from(*byte)).wrapping_mul(0x0000_0100_0000_01b3);
+        }
+    }
+
+    let mut hash = 0xcbf2_9ce4_8422_2325_u64;
+    for (library, key) in identities {
+        feed(&mut hash, &(library.len() as u64).to_le_bytes());
+        feed(&mut hash, library.as_bytes());
+        feed(&mut hash, &(key.len() as u64).to_le_bytes());
+        feed(&mut hash, key.as_bytes());
+    }
+    hash
 }
 
 fn resolve_thermo_record_from_catalog(
@@ -2516,6 +2548,7 @@ mod tests {
         assert_eq!(report.indexed_pair_count(), 3);
         assert_eq!(report.unique_indexed_pair_count(), 2);
         assert_eq!(report.payload_pair_count(), 2);
+        assert_ne!(report.record_identity_fingerprint(), 0);
         assert_eq!(
             report.duplicate_index_pairs(),
             &[("NASA_gas".into(), "H2".into())]

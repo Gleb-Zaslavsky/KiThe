@@ -1995,14 +1995,18 @@ pub mod tests {
             )
             .unwrap();
         assert_eq!(
-            updated.numeric_column_values_with_nulls("fit_signal").unwrap(),
+            updated
+                .numeric_column_values_with_nulls("fit_signal")
+                .unwrap(),
             vec![Some(1.0), None, Some(3.0)]
         );
         assert_eq!(updated.frame.clone().collect().unwrap().height(), 3);
-        assert!(updated
-            .history_of_operations
-            .feed_text()
-            .contains("add_optional_column_from_vec"));
+        assert!(
+            updated
+                .history_of_operations
+                .feed_text()
+                .contains("add_optional_column_from_vec")
+        );
 
         let mut restored = updated;
         restored.undo_last().unwrap();
@@ -2014,23 +2018,25 @@ pub mod tests {
     fn optional_numeric_column_rejects_length_mismatch_and_non_finite_values() {
         let csv = make_csv(3, 720);
         let ds = ds_from_csv(&csv);
-        assert!(ds
-            .clone()
-            .add_optional_column_from_vec(
-                "bad_length",
-                Unit::Dimensionless,
-                ColumnNature::FittedCurve,
-                vec![Some(1.0), Some(2.0)],
-            )
-            .is_err());
-        assert!(ds
-            .add_optional_column_from_vec(
+        assert!(
+            ds.clone()
+                .add_optional_column_from_vec(
+                    "bad_length",
+                    Unit::Dimensionless,
+                    ColumnNature::FittedCurve,
+                    vec![Some(1.0), Some(2.0)],
+                )
+                .is_err()
+        );
+        assert!(
+            ds.add_optional_column_from_vec(
                 "bad_value",
                 Unit::Dimensionless,
                 ColumnNature::FittedCurve,
                 vec![Some(1.0), Some(f64::INFINITY), None],
             )
-            .is_err());
+            .is_err()
+        );
     }
 
     #[test]

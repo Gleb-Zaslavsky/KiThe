@@ -331,6 +331,36 @@ pub struct NASAdata {
 }
 
 impl NASAdata {
+    /// Reads only the temperature bounds from a serialized NASA record.
+    ///
+    /// Candidate discovery uses this lightweight path to avoid constructing a
+    /// thermochemistry handler and parsing polynomial coefficients for every
+    /// catalog record. Full validation remains the responsibility of
+    /// `from_serde` and `parse_coefficients` before a record is used.
+    pub fn temperature_intervals_from_payload(data: &Value) -> Option<Vec<(f64, f64)>> {
+        let coefficients = data.get("Cp")?.as_array()?;
+        let bounds = match coefficients.len() {
+            25 => &[0, 1, 2, 3][..],
+            17 => &[0, 1, 2][..],
+            9 => &[0, 1][..],
+            _ => return None,
+        };
+        let temperatures = bounds
+            .iter()
+            .map(|&index| coefficients.get(index)?.as_f64())
+            .collect::<Option<Vec<_>>>()?;
+        let intervals = temperatures
+            .windows(2)
+            .map(|pair| (pair[0], pair[1]))
+            .collect::<Vec<_>>();
+        intervals
+            .iter()
+            .all(|(lower, upper)| {
+                lower.is_finite() && upper.is_finite() && *lower > 0.0 && lower <= upper
+            })
+            .then_some(intervals)
+    }
+
     ///initialize fields
     pub fn new() -> Self {
         let input = NASAinput {
@@ -1133,5 +1163,18 @@ impl ThermoCalculator for NASAdata {
             return Err(ThermoError::InvalidTemperatureRange);
         }
         Ok(bounds)
+    }
+
+    fn valid_temperature_intervals(&self) -> Result<Vec<(f64, f64)>, ThermoError> {
+        let mut intervals: Vec<_> = self.coeffs_map.values().map(|coeffs| coeffs.T).collect();
+        intervals.sort_by(|left, right| left.0.total_cmp(&right.0));
+        if intervals.is_empty()
+            || intervals.iter().any(|(lower, upper)| {
+                !lower.is_finite() || !upper.is_finite() || *lower <= 0.0 || lower > upper
+            })
+        {
+            return Err(ThermoError::InvalidTemperatureRange);
+        }
+        Ok(intervals)
     }
 }

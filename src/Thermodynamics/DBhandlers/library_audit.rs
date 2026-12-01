@@ -374,10 +374,127 @@ fn failure(
 
 #[cfg(test)]
 mod tests {
-    use std::collections::HashMap;
+    use std::collections::{BTreeSet, HashMap};
     use std::sync::Arc;
 
     use super::*;
+
+    #[test]
+    #[ignore = "full NASA composition/index audit; included in DBhandlers campaign"]
+    fn story_nasa_compositions_from_production_handlers_match_element_index() {
+        use crate::Thermodynamics::DBhandlers::thermo_api::create_thermal_by_name;
+        use tabled::{builder::Builder, settings::Style};
+
+        let database = ThermoData::try_new().expect("bundled thermo repository loads");
+        let mut expected = BTreeSet::new();
+        let mut table = Builder::default();
+        table.push_record([
+            "Library",
+            "Records",
+            "Composition parsed",
+            "Composition absent",
+            "Handler errors",
+            "Index pairs",
+        ]);
+        let mut total_records = 0usize;
+        let mut total_parsed = 0usize;
+        let mut total_absent = 0usize;
+        let mut total_errors = 0usize;
+
+        for library in ["NASA_gas", "NASA_cond"] {
+            let records = database
+                .LibThermoData
+                .get(library)
+                .unwrap_or_else(|| panic!("missing bundled library {library}"));
+            let mut parsed = 0usize;
+            let mut absent = 0usize;
+            let mut errors = Vec::new();
+            for (key, payload) in records {
+                let mut handler = create_thermal_by_name(library);
+                if let Err(error) = handler.from_serde(payload.clone()) {
+                    errors.push(format!("{library}/{key}: deserialize: {error}"));
+                    continue;
+                }
+                match handler.get_composition() {
+                    Ok(Some(composition)) => {
+                        parsed += 1;
+                        for element in composition.keys() {
+                            expected.insert((
+                                element.clone(),
+                                key.to_string(),
+                                library.to_string(),
+                            ));
+                        }
+                    }
+                    Ok(None) => absent += 1,
+                    Err(error) => errors.push(format!("{library}/{key}: composition: {error}")),
+                }
+            }
+            let index_pairs = database
+                .ElementsData
+                .values()
+                .flatten()
+                .filter(|pair| pair.len() == 2 && pair[1] == library)
+                .count();
+            table.push_record([
+                library.to_string(),
+                records.len().to_string(),
+                parsed.to_string(),
+                absent.to_string(),
+                errors.len().to_string(),
+                index_pairs.to_string(),
+            ]);
+            total_records += records.len();
+            total_parsed += parsed;
+            total_absent += absent;
+            total_errors += errors.len();
+            for error in errors.iter().take(20) {
+                println!("HANDLER ERROR {error}");
+            }
+            assert!(errors.is_empty(), "{library} handler errors: {errors:?}");
+        }
+
+        let mut observed = BTreeSet::new();
+        let mut duplicate_pairs = Vec::new();
+        for (element, pairs) in database.ElementsData.iter() {
+            for pair in pairs.iter().filter(|pair| pair.len() == 2) {
+                if pair[1] == "NASA_gas" || pair[1] == "NASA_cond" {
+                    let entry = (element.clone(), pair[0].clone(), pair[1].clone());
+                    if !observed.insert(entry.clone()) {
+                        duplicate_pairs.push(entry);
+                    }
+                }
+            }
+        }
+        let missing: Vec<_> = expected.difference(&observed).cloned().collect();
+        let stale: Vec<_> = observed.difference(&expected).cloned().collect();
+        println!(
+            "NASA composition audit via production handlers:\n{}",
+            table.build().with(Style::rounded())
+        );
+        println!(
+            "Overall: records={total_records}, parsed={total_parsed}, absent={total_absent}, handler_errors={total_errors}, expected_pairs={}, indexed_pairs={}, missing={}, stale={}, duplicates={}",
+            expected.len(),
+            observed.len(),
+            missing.len(),
+            stale.len(),
+            duplicate_pairs.len(),
+        );
+        for entry in missing.iter().chain(stale.iter()).take(40) {
+            println!("INDEX MISMATCH {entry:?}");
+        }
+        assert_eq!(
+            total_parsed, total_records,
+            "every NASA record should expose composition"
+        );
+        assert_eq!(total_absent, 0, "NASA records should not omit composition");
+        assert!(missing.is_empty(), "element index misses {missing:?}");
+        assert!(stale.is_empty(), "element index has stale pairs {stale:?}");
+        assert!(
+            duplicate_pairs.is_empty(),
+            "duplicate index pairs {duplicate_pairs:?}"
+        );
+    }
 
     #[test]
     fn record_audit_keeps_location_and_continues_after_middle_payload_failure() {

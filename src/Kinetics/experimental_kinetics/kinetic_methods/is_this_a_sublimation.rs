@@ -659,12 +659,10 @@ mod tests {
             .unwrap();
         let revision = series.document_revision();
 
-        assert!(SublimationMethod::push_fitted_rates_to_series_as(
-            &results,
-            &mut series,
-            "mass"
-        )
-        .is_err());
+        assert!(
+            SublimationMethod::push_fitted_rates_to_series_as(&results, &mut series, "mass")
+                .is_err()
+        );
         assert_eq!(series.document_revision(), revision);
         assert_eq!(
             series
@@ -684,10 +682,12 @@ mod tests {
             "fitted_rate_interval_a",
         )
         .unwrap();
-        assert!(series
-            .list_of_columns(ids[0])
-            .unwrap()
-            .contains(&"fitted_rate_interval_a".to_string()));
+        assert!(
+            series
+                .list_of_columns(ids[0])
+                .unwrap()
+                .contains(&"fitted_rate_interval_a".to_string())
+        );
     }
 
     #[test]

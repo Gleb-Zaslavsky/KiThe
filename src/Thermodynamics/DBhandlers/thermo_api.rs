@@ -263,7 +263,56 @@ pub trait ThermoCalculator {
     /// source record.  This is metadata about the record, not a user-selected
     /// fitting interval.
     fn valid_temperature_interval(&self) -> Result<(f64, f64), ThermoError>;
+    /// Returns each native coefficient interval without merging gaps.
+    fn valid_temperature_intervals(&self) -> Result<Vec<(f64, f64)>, ThermoError>;
 }
+
+/// Returns whether a union of native coefficient intervals continuously covers
+/// a requested temperature range.
+///
+/// Endpoints are inclusive, so adjacent intervals such as `[200, 1000]` and
+/// `[1000, 6000]` cover `[900, 1500]`. Any gap, malformed interval, invalid
+/// requested bound, or empty interval set returns `false`. The check accepts
+/// intervals in any order and does not allocate or modify the input slice.
+pub fn temperature_intervals_cover_range(
+    intervals: &[(f64, f64)],
+    requested_lower: f64,
+    requested_upper: f64,
+) -> bool {
+    if !requested_lower.is_finite()
+        || !requested_upper.is_finite()
+        || requested_lower <= 0.0
+        || requested_lower > requested_upper
+        || intervals.is_empty()
+        || intervals.iter().any(|(lower, upper)| {
+            !lower.is_finite() || !upper.is_finite() || *lower <= 0.0 || lower > upper
+        })
+    {
+        return false;
+    }
+    if requested_lower == requested_upper {
+        return intervals
+            .iter()
+            .any(|(lower, upper)| *lower <= requested_lower && *upper >= requested_upper);
+    }
+
+    let mut covered_until = requested_lower;
+    loop {
+        if covered_until >= requested_upper {
+            return true;
+        }
+        let furthest = intervals
+            .iter()
+            .filter(|(lower, upper)| *lower <= covered_until && *upper >= covered_until)
+            .map(|(_, upper)| *upper)
+            .fold(covered_until, f64::max);
+        if furthest <= covered_until {
+            return false;
+        }
+        covered_until = furthest;
+    }
+}
+
 #[derive(Clone, Debug)]
 #[enum_dispatch(ThermoCalculator)]
 pub enum ThermoEnum {
@@ -320,5 +369,83 @@ mod error_conversion_tests {
         .into();
         assert!(matches!(&setup, ThermoError::ParserSetupError(_)));
         assert!(setup.source().is_some());
+    }
+}
+
+#[cfg(test)]
+mod temperature_interval_tests {
+    use super::temperature_intervals_cover_range;
+
+    #[test]
+    fn coverage_accepts_single_adjacent_overlapping_and_unsorted_intervals() {
+        assert!(temperature_intervals_cover_range(
+            &[(200.0, 1000.0)],
+            200.0,
+            1000.0
+        ));
+        assert!(temperature_intervals_cover_range(
+            &[(200.0, 1000.0), (1000.0, 6000.0)],
+            900.0,
+            1500.0
+        ));
+        assert!(temperature_intervals_cover_range(
+            &[(600.0, 1600.0), (200.0, 1000.0)],
+            300.0,
+            1500.0
+        ));
+        assert!(temperature_intervals_cover_range(
+            &[(200.0, 300.0), (400.0, 2000.0)],
+            500.0,
+            1500.0
+        ));
+    }
+
+    #[test]
+    fn coverage_rejects_gaps_out_of_domain_and_malformed_inputs() {
+        assert!(!temperature_intervals_cover_range(
+            &[(200.0, 900.0), (1000.0, 6000.0)],
+            300.0,
+            1500.0
+        ));
+        assert!(!temperature_intervals_cover_range(
+            &[(200.0, 300.0), (400.0, 2000.0)],
+            350.0,
+            1500.0
+        ));
+        assert!(!temperature_intervals_cover_range(
+            &[(200.0, 1000.0)],
+            1000.1,
+            1500.0
+        ));
+        assert!(!temperature_intervals_cover_range(
+            &[(0.0, 1000.0)],
+            100.0,
+            500.0
+        ));
+        assert!(!temperature_intervals_cover_range(
+            &[(800.0, 200.0)],
+            100.0,
+            500.0
+        ));
+        assert!(!temperature_intervals_cover_range(&[], 100.0, 500.0));
+        assert!(!temperature_intervals_cover_range(
+            &[(200.0, 1000.0)],
+            0.0,
+            500.0
+        ));
+        assert!(!temperature_intervals_cover_range(
+            &[(200.0, 1000.0)],
+            700.0,
+            600.0
+        ));
+    }
+
+    #[test]
+    fn inclusive_single_temperature_at_a_shared_endpoint_is_covered() {
+        assert!(temperature_intervals_cover_range(
+            &[(200.0, 1000.0), (1000.0, 6000.0)],
+            1000.0,
+            1000.0
+        ));
     }
 }

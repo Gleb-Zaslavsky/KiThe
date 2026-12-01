@@ -432,7 +432,11 @@ impl EquilibriumCalculatorBuilder {
         self
     }
 
-    /// Selects preferred local libraries in lookup order.
+    /// Selects primary local libraries in caller-supplied lookup order.
+    ///
+    /// If either this list or `permit_libraries` is non-empty, the union of
+    /// those lists is the complete local-source allowlist. Permitted sources
+    /// are searched only for properties not found in the primary list.
     pub fn prefer_libraries<I, S>(mut self, libraries: I) -> Self
     where
         I: IntoIterator<Item = S>,
@@ -442,7 +446,9 @@ impl EquilibriumCalculatorBuilder {
         self
     }
 
-    /// Restricts resolution to the supplied local libraries when non-empty.
+    /// Selects fallback local libraries, searched in caller order after all
+    /// primary libraries. If either source list is non-empty, libraries outside
+    /// their union are excluded.
     pub fn permit_libraries<I, S>(mut self, libraries: I) -> Self
     where
         I: IntoIterator<Item = S>,
@@ -1306,6 +1312,15 @@ impl EquilibriumCalculatorBuilder {
             phase_plan,
         } = &self.species_universe_policy
         {
+            if !self.library_priorities.is_empty()
+                || !self.permitted_libraries.is_empty()
+                || self.component_library_instructions.is_some()
+                || self.nist_fallback_policy.enabled()
+            {
+                return Err(
+                    EquilibriumCalculatorError::LookupPolicyNotApplicableToElementDiscovery,
+                );
+            }
             if !self.phases.is_empty() {
                 return Err(EquilibriumCalculatorError::ConflictingSpeciesUniverseDeclarations);
             }
@@ -1767,6 +1782,10 @@ pub enum EquilibriumCalculatorError {
     MissingElementInventoryForNumericalSeed,
     #[error("FromElements species-universe policy cannot be combined with explicit phases")]
     ConflictingSpeciesUniverseDeclarations,
+    #[error(
+        "general lookup preferences, component pins, and NIST fallback do not apply to FromElements; configure candidate allowed_libraries and phase-plan source pins instead"
+    )]
+    LookupPolicyNotApplicableToElementDiscovery,
     #[error("equilibrium calculator requires initial moles")]
     MissingInitialMoles,
     #[error(
@@ -1828,7 +1847,8 @@ impl From<PhRangeError> for EquilibriumCalculatorError {
 mod tests {
     use super::*;
     use crate::Thermodynamics::ChemEquilibrium::equilibrium_candidate_selection::{
-        CandidateSelectionError, CandidateTemperatureRange, EquilibriumCandidatePhaseAssignment,
+        CandidateRejectionReason, CandidateSelectionError, CandidateTemperatureRange,
+        CandidateTemperatureSupport, EquilibriumCandidatePhaseAssignment,
         EquilibriumCandidatePhasePlan, EquilibriumCandidatePolicy, EquilibriumCandidateSelector,
     };
     use crate::Thermodynamics::ChemEquilibrium::equilibrium_log_moles::Solvers;
@@ -1839,6 +1859,7 @@ mod tests {
     use crate::Thermodynamics::ChemEquilibrium::equilibrium_temperature_postprocessing::TemperatureResamplingGrid;
     use crate::Thermodynamics::ChemEquilibrium::phase_equilibrium_problem::PhaseEquilibriumInputKind;
     use crate::Thermodynamics::ChemEquilibrium::phase_equilibrium_solution::ExtensiveNormalizationTrigger;
+    use crate::Thermodynamics::User_substances::{LibraryPriority, WhatIsFound};
     use std::time::Duration;
 
     const PRESSURE_PA: f64 = 101_325.0;
@@ -2088,7 +2109,7 @@ mod tests {
         let inventory = ElementInventory::from_amounts([("H", 4.0), ("O", 2.0)])
             .expect("element inventory must validate");
         let candidate_policy = EquilibriumCandidatePolicy::default()
-            .with_library_preference(vec!["NASA_gas".into()])
+            .with_allowed_libraries(vec!["NASA_gas".into()])
             .with_temperature_range(300.0, 1_200.0)
             .unwrap()
             .with_max_candidates(3)
@@ -2133,13 +2154,233 @@ mod tests {
     }
 
     #[test]
+    fn from_elements_pt_and_ph_ranges_retain_matching_source_provenance() {
+        let repository = ThermoData::try_default_repository()
+            .expect("bundled repository must load for offline automatic selection");
+        let inventory = ElementInventory::from_amounts([("H", 4.0), ("O", 2.0)])
+            .expect("element inventory must validate");
+
+        let make_policy_and_plan =
+            |lower, upper| {
+                let policy = EquilibriumCandidatePolicy::default()
+                    .with_allowed_libraries(vec!["NASA_gas".into()])
+                    .with_temperature_range(lower, upper)
+                    .unwrap()
+                    .with_max_candidates(3)
+                    .unwrap();
+                let selection = EquilibriumCandidateSelector::new(Arc::clone(&repository))
+                    .select_inventory(&inventory, policy.clone())
+                    .expect("offline catalog selection must succeed");
+                assert!(selection.render_table().contains("CandidateLimit"));
+                if lower == 2_400.0 {
+                    println!("P,T candidate audit:\n{}", selection.render_table());
+                }
+                assert_eq!(selection.selected().len(), 3);
+                assert!(selection.is_truncated());
+                assert!(selection.rejected().iter().any(
+                    |candidate| candidate.reason() == &CandidateRejectionReason::CandidateLimit
+                ));
+                assert!(
+                    selection
+                        .selected()
+                        .iter()
+                        .all(|candidate| candidate.temperature_support()
+                            == CandidateTemperatureSupport::Supported)
+                );
+                let source_keys = selection
+                    .selected()
+                    .iter()
+                    .map(|candidate| {
+                        (
+                            candidate.library().to_string(),
+                            candidate.record_key().to_string(),
+                        )
+                    })
+                    .collect::<Vec<_>>();
+                let phase_plan = EquilibriumCandidatePhasePlan::new(vec![
+                    EquilibriumCandidatePhaseAssignment::ideal_gas(
+                        PhaseId::new(Some("gas".into())),
+                        selection
+                            .selected()
+                            .iter()
+                            .map(|candidate| candidate.record_key().to_string())
+                            .collect(),
+                    ),
+                ]);
+                (policy, phase_plan, source_keys)
+            };
+
+        let (pt_policy, pt_plan, pt_sources) = make_policy_and_plan(2_400.0, 2_600.0);
+        let pt_range = match EquilibriumCalculator::builder()
+            .species_universe_policy(EquilibriumSpeciesUniversePolicy::FromElements {
+                candidate_policy: pt_policy,
+                phase_plan: pt_plan,
+            })
+            .element_inventory(inventory.clone())
+            .with_repository(Arc::clone(&repository))
+            .offline_only()
+            .pressure_pa(PRESSURE_PA)
+            .reference_pressure_pa(REFERENCE_PRESSURE_PA)
+            .over_temperature_range(vec![2_400.0, 2_500.0, 2_600.0])
+            .unwrap()
+            .solve()
+            .expect("element-discovered offline P,T range must solve")
+        {
+            EquilibriumCalculatorOutcome::PtRange(range) => range,
+            other => panic!("expected element-discovered P,T range, got {other:?}"),
+        };
+        assert_eq!(pt_range.solution().points().len(), 3);
+        for point in pt_range.solution().points() {
+            let solution = point.solution();
+            let validation = solution.accepted_solution().validation();
+            let relative_balance = validation.max_abs_element_balance_error / 4.0;
+            assert!(validation.residual_l2_norm.is_finite());
+            assert!(validation.residual_l2_norm < 1.0e-6);
+            assert!(relative_balance < 1.0e-7);
+            assert!(
+                solution
+                    .component_moles()
+                    .iter()
+                    .all(|moles| moles.is_finite() && *moles >= 0.0)
+            );
+            println!(
+                "P,T accepted: T={:.3} K residual={:.3e} relative_balance={:.3e}",
+                solution.conditions().temperature(),
+                validation.residual_l2_norm,
+                relative_balance,
+            );
+            let selection = solution
+                .build_report()
+                .candidate_selection()
+                .expect("accepted automatic P,T point must retain candidate evidence");
+            let sources = selection
+                .selected()
+                .iter()
+                .map(|candidate| {
+                    (
+                        candidate.library().to_string(),
+                        candidate.record_key().to_string(),
+                    )
+                })
+                .collect::<Vec<_>>();
+            assert_eq!(sources, pt_sources);
+        }
+
+        let pt_point = &pt_range.solution().points()[1];
+        let resolved_table = pt_range.resolved().report().render_table();
+        println!("Resolved P,T source report:\n{resolved_table}");
+        assert!(resolved_table.contains("NIST fallback=disabled"));
+        assert!(resolved_table.contains("Pending means the property was not queried"));
+        assert!(resolved_table.contains("Thermo"));
+        for (_, record_key) in &pt_sources {
+            assert!(resolved_table.contains(record_key));
+        }
+        let thermochemistry =
+            ResolvedThermochemistry::from_resolved_system(pt_range.resolved()).unwrap();
+        let enthalpy_model = thermochemistry.enthalpy_model();
+        let targets = [2_500.0, 2_550.0]
+            .into_iter()
+            .map(|temperature| {
+                enthalpy_model
+                    .evaluate_total(pt_point.solution().component_moles(), temperature)
+                    .expect("resolved NASA coefficients must evaluate enthalpy")
+            })
+            .collect::<Vec<_>>();
+
+        let (ph_policy, ph_plan, ph_sources) = make_policy_and_plan(2_300.0, 2_700.0);
+        assert_eq!(
+            pt_sources, ph_sources,
+            "both routes must use the same exact records"
+        );
+        let ph_range = match EquilibriumCalculator::builder()
+            .species_universe_policy(EquilibriumSpeciesUniversePolicy::FromElements {
+                candidate_policy: ph_policy,
+                phase_plan: ph_plan,
+            })
+            .element_inventory(inventory)
+            .with_repository(repository)
+            .offline_only()
+            .pressure_pa(PRESSURE_PA)
+            .reference_pressure_pa(REFERENCE_PRESSURE_PA)
+            .over_enthalpy_range(
+                targets.clone(),
+                2_500.0,
+                TemperatureBounds::new(2_300.0, 2_700.0).unwrap(),
+            )
+            .unwrap()
+            .ph_solve_mode(PhSolveMode::NestedTemperature)
+            .solve()
+            .expect("element-discovered offline P,H range must solve")
+        {
+            EquilibriumCalculatorOutcome::PhRange(range) => range,
+            other => panic!("expected element-discovered P,H range, got {other:?}"),
+        };
+        assert_eq!(ph_range.solution().points().len(), targets.len());
+
+        let mut published_sources = Vec::new();
+        for point in ph_range.solution().points() {
+            let solution = point.solution();
+            let equilibrium = solution.equilibrium();
+            let build_report = equilibrium.build_report();
+            assert_eq!(
+                build_report.input_kind(),
+                PhaseEquilibriumInputKind::ElementInventory
+            );
+            assert_eq!(build_report.element_totals(), [4.0, 2.0]);
+            assert!(solution.enthalpy_error().abs() <= solution.enthalpy_error_limit_joules());
+            let validation = equilibrium.accepted_solution().validation();
+            let relative_balance = validation.max_abs_element_balance_error / 4.0;
+            assert!(validation.residual_l2_norm.is_finite());
+            assert!(validation.residual_l2_norm < 1.0e-6);
+            assert!(relative_balance < 1.0e-7);
+            assert!(
+                equilibrium
+                    .component_moles()
+                    .iter()
+                    .all(|moles| moles.is_finite() && *moles >= 0.0)
+            );
+            println!(
+                "P,H accepted: T={:.3} K enthalpy_error={:.3e} J residual={:.3e} relative_balance={:.3e}",
+                solution.temperature(),
+                solution.enthalpy_error(),
+                validation.residual_l2_norm,
+                relative_balance,
+            );
+            let selection = build_report
+                .candidate_selection()
+                .expect("accepted automatic range point must retain candidate evidence");
+            let sources = selection
+                .selected()
+                .iter()
+                .map(|candidate| {
+                    (
+                        candidate.library().to_string(),
+                        candidate.record_key().to_string(),
+                    )
+                })
+                .collect::<Vec<_>>();
+            assert_eq!(sources, pt_sources);
+            published_sources = sources;
+            assert_eq!(ph_range.resolved().phase_specs()[0].components().len(), 3);
+        }
+        let resolution_table = ph_range.resolved().report().render_table();
+        println!("Resolved P,H source report:\n{resolution_table}");
+        assert!(resolution_table.contains("NIST fallback=disabled"));
+        assert!(resolution_table.contains("Pending means the property was not queried"));
+        for (_, record_key) in &pt_sources {
+            assert!(resolution_table.contains(record_key));
+        }
+        assert_eq!(published_sources, pt_sources);
+    }
+
+    #[test]
     fn from_elements_facade_derives_point_temperature_screening_when_policy_omits_range() {
         let repository = ThermoData::try_default_repository()
             .expect("bundled repository must load for automatic universe selection");
         let inventory = ElementInventory::from_amounts([("H", 4.0), ("O", 2.0)])
             .expect("element inventory must validate");
         let candidate_policy = EquilibriumCandidatePolicy::default()
-            .with_library_preference(vec!["NASA_gas".into()])
+            .with_allowed_libraries(vec!["NASA_gas".into()])
             .with_max_candidates(3)
             .unwrap();
         let selection = EquilibriumCandidateSelector::new(Arc::clone(&repository))
@@ -3187,13 +3428,185 @@ mod tests {
     }
 
     #[test]
+    fn elemental_monolithic_ph_normalization_matches_all_three_facade_paths() {
+        let reference = match gas_point_builder()
+            .at_temperature(2_500.0)
+            .solve()
+            .expect("reference P,T state must solve")
+        {
+            EquilibriumCalculatorOutcome::PtPoint(point) => point,
+            other => panic!("expected reference P,T point, got {other:?}"),
+        };
+        let thermochemistry = ResolvedThermochemistry::from_resolved_system(reference.resolved())
+            .expect("reference state must provide thermochemistry");
+        let base_enthalpy = thermochemistry
+            .enthalpy_model()
+            .evaluate_total(reference.solution().component_moles(), 2_500.0)
+            .expect("reference total enthalpy must evaluate");
+        let bounds = TemperatureBounds::new(2_100.0, 2_900.0).unwrap();
+        let mut temperature_options = PhTemperatureSolveOptions::default();
+        temperature_options.scaled_enthalpy_tolerance = 1.0e-7;
+
+        let builder = |scale: f64| {
+            EquilibriumCalculator::builder()
+                .single_ideal_gas(["H2", "O2", "H2O"])
+                .unwrap()
+                .element_inventory(
+                    ElementInventory::from_amounts([("H", 4.0 * scale), ("O", 2.0 * scale)])
+                        .unwrap(),
+                )
+                .prefer_libraries(["NASA_gas"])
+                .offline_only()
+                .pressure_pa(PRESSURE_PA)
+                .reference_pressure_pa(REFERENCE_PRESSURE_PA)
+                .ph_solve_mode(PhSolveMode::Monolithic)
+                .ph_temperature_options(temperature_options.clone())
+                .solver_policy(SolverPolicy::Single(SolverBackend::Native(Solvers::LM)))
+                .unwrap()
+        };
+
+        for scale in [1.0e-2, 1.0e-6] {
+            let target = base_enthalpy * scale;
+            let one_shot = match builder(scale)
+                .at_total_enthalpy(TotalEnthalpyJoules::new(target).unwrap(), 2_500.0, bounds)
+                .solve()
+                .expect("one-shot normalized-first P,H point must solve")
+            {
+                EquilibriumCalculatorOutcome::PhPoint(point) => point,
+                other => panic!("expected one-shot P,H point, got {other:?}"),
+            };
+            let range = match builder(scale)
+                .over_enthalpy_range(vec![target], 2_500.0, bounds)
+                .unwrap()
+                .solve()
+                .expect("one-target normalized-first P,H range must solve")
+            {
+                EquilibriumCalculatorOutcome::PhRange(range) => range,
+                other => panic!("expected P,H range, got {other:?}"),
+            };
+            assert_eq!(range.solution().points().len(), 1);
+            assert_eq!(
+                range
+                    .solution()
+                    .report()
+                    .small_scale_preconditioned_points(),
+                1
+            );
+            assert_eq!(
+                range
+                    .solution()
+                    .report()
+                    .numerical_normalization_recoveries(),
+                0
+            );
+            let range_point = range.solution().points()[0].solution();
+            assert!(
+                range.solution().points()[0]
+                    .report()
+                    .used_small_scale_preconditioning()
+            );
+
+            let mut prepared = builder(scale)
+                .at_total_enthalpy(TotalEnthalpyJoules::new(target).unwrap(), 2_500.0, bounds)
+                .prepare_ph_session()
+                .expect("prepared P,H session must build");
+            let prepared_point = prepared
+                .solve_at_total_enthalpy(TotalEnthalpyJoules::new(target).unwrap())
+                .expect("prepared P,H point must solve");
+
+            let routes = [
+                ("one-shot", one_shot.solution()),
+                ("one-target range", range_point),
+                ("prepared", prepared_point.solution()),
+            ];
+            for (name, solution) in routes {
+                let equilibrium = solution.equilibrium();
+                let validation = equilibrium.accepted_solution().validation();
+                let relative_balance = validation.max_abs_element_balance_error / (6.0 * scale);
+                assert!(
+                    solution.enthalpy_error().abs() <= solution.enthalpy_error_limit_joules(),
+                    "{name} scale={scale:e}: enthalpy error={} limit={}",
+                    solution.enthalpy_error(),
+                    solution.enthalpy_error_limit_joules()
+                );
+                assert!(
+                    validation.residual_l2_norm < 1.0e-6,
+                    "{name} scale={scale:e}: residual={}",
+                    validation.residual_l2_norm
+                );
+                assert!(
+                    relative_balance < 1.0e-6,
+                    "{name} scale={scale:e}: relative balance={relative_balance:e}"
+                );
+                assert!(
+                    (solution.temperature() - 2_500.0).abs() < 1.0e-4,
+                    "{name} scale={scale:e}: T={}",
+                    solution.temperature()
+                );
+                assert_eq!(
+                    equilibrium.build_report().element_totals(),
+                    [4.0 * scale, 2.0 * scale]
+                );
+                assert!(
+                    equilibrium
+                        .component_moles()
+                        .iter()
+                        .all(|moles| moles.is_finite() && *moles >= 0.0)
+                );
+                println!(
+                    "scale={scale:.0e} route={name} T={:.9} K enthalpy_error={:.3e} J residual={:.3e} relative_balance={relative_balance:.3e} normalization={:?}",
+                    solution.temperature(),
+                    solution.enthalpy_error(),
+                    validation.residual_l2_norm,
+                    equilibrium
+                        .extensive_normalization_recovery()
+                        .map(|evidence| &evidence.trigger),
+                );
+            }
+            for component_index in 0..3 {
+                let expected = reference.solution().component_moles()[component_index] * scale;
+                for (name, solution) in routes {
+                    let actual = solution.equilibrium().component_moles()[component_index];
+                    let tolerance = 1.0e-10_f64.max(expected.abs() * 1.0e-5);
+                    assert!(
+                        (actual - expected).abs() <= tolerance,
+                        "{name} scale={scale:e}, component={component_index}: {actual:e} vs {expected:e}"
+                    );
+                }
+            }
+            for (route_index, (_, solution)) in routes.iter().enumerate().skip(1) {
+                assert!(
+                    (solution.temperature() - routes[0].1.temperature()).abs() <= 1.0e-5,
+                    "route {} temperature differs at scale={scale:e}",
+                    route_index
+                );
+                for (component_index, (actual, expected)) in solution
+                    .equilibrium()
+                    .component_moles()
+                    .iter()
+                    .zip(routes[0].1.equilibrium().component_moles())
+                    .enumerate()
+                {
+                    let tolerance = 1.0e-10_f64.max(expected.abs() * 1.0e-7);
+                    assert!(
+                        (actual - expected).abs() <= tolerance,
+                        "route {} component {} differs at scale={scale:e}: {actual:e} vs {expected:e}",
+                        route_index,
+                        component_index
+                    );
+                }
+            }
+        }
+    }
+
+    #[test]
     fn explicit_and_from_elements_policies_have_different_universes_when_explicit_is_restricted() {
         let repository = ThermoData::try_default_repository()
             .expect("bundled repository must load for automatic universe selection");
         let inventory = ElementInventory::from_amounts([("H", 4.0), ("O", 2.0)])
             .expect("element inventory must validate");
         let candidate_policy = EquilibriumCandidatePolicy::default()
-            .with_library_preference(vec!["NASA_gas".into()])
+            .with_allowed_libraries(vec!["NASA_gas".into()])
             .with_temperature_range(300.0, 1_200.0)
             .unwrap()
             .with_max_candidates(3)
@@ -3235,6 +3648,22 @@ mod tests {
             EquilibriumCalculatorOutcome::PtPoint(point) => point,
             other => panic!("expected an automatic P,T point, got {other:?}"),
         };
+        let automatic_phase_data = automatic
+            .resolved()
+            .phase_data()
+            .values()
+            .next()
+            .expect("automatic phase data should be present");
+        for component in automatic.resolved().phase_specs()[0].components() {
+            assert_eq!(
+                automatic_phase_data
+                    .get_search_result(component, WhatIsFound::Thermo)
+                    .expect("candidate-selected component must retain thermo provenance")
+                    .library(),
+                "NASA_gas",
+                "FromElements must resolve the exact library selected and pinned by candidate policy"
+            );
+        }
         let explicit = match EquilibriumCalculator::builder()
             .single_ideal_gas(["H2", "O2"])
             .expect("restricted explicit phase must validate")
@@ -3275,7 +3704,7 @@ mod tests {
         let inventory = ElementInventory::from_amounts([("H", 4.0), ("O", 2.0)])
             .expect("element inventory must validate");
         let candidate_policy = EquilibriumCandidatePolicy::default()
-            .with_library_preference(vec!["NASA_gas".into()])
+            .with_allowed_libraries(vec!["NASA_gas".into()])
             .with_temperature_range(300.0, 1_200.0)
             .unwrap()
             .with_max_candidates(3)
@@ -3354,6 +3783,355 @@ mod tests {
             .abs()
                 < 1.0e-10
         );
+    }
+
+    #[test]
+    fn injected_repository_explicit_and_from_elements_routes_match_end_to_end() {
+        let bundled = ThermoData::try_default_repository()
+            .expect("bundled NASA records provide the small deterministic fixture");
+        let substances = ["H2", "H2O", "O2"];
+        let bundled_gas = bundled
+            .LibThermoData
+            .get("NASA_gas")
+            .expect("bundled NASA gas library must exist");
+        let fixture_records = substances
+            .iter()
+            .map(|name| {
+                (
+                    (*name).to_string(),
+                    bundled_gas
+                        .get(*name)
+                        .unwrap_or_else(|| panic!("bundled NASA gas record missing: {name}"))
+                        .clone(),
+                )
+            })
+            .collect::<HashMap<_, _>>();
+        let fixture_repository = Arc::new(ThermoRepository::from_parts(
+            substances
+                .iter()
+                .map(|name| ("NASA_gas".into(), (*name).into()))
+                .collect(),
+            HashMap::from([("NASA_gas".into(), fixture_records)]),
+            HashMap::from([
+                (
+                    "H".into(),
+                    vec![
+                        vec!["H2".into(), "NASA_gas".into()],
+                        vec!["H2O".into(), "NASA_gas".into()],
+                    ],
+                ),
+                (
+                    "O".into(),
+                    vec![
+                        vec!["H2O".into(), "NASA_gas".into()],
+                        vec!["O2".into(), "NASA_gas".into()],
+                    ],
+                ),
+            ]),
+            vec!["NASA_gas".into()],
+            HashMap::new(),
+            HashMap::new(),
+            vec!["NASA_gas".into()],
+            Vec::new(),
+        ));
+        let inventory = ElementInventory::from_amounts([("H", 4.0), ("O", 2.0)])
+            .expect("fixture inventory must validate");
+        let candidate_policy = EquilibriumCandidatePolicy::default()
+            .with_allowed_libraries(vec!["NASA_gas".into()])
+            .with_temperature_range(300.0, 1_200.0)
+            .unwrap()
+            .with_max_candidates(3)
+            .unwrap();
+        let selection = EquilibriumCandidateSelector::new(Arc::clone(&fixture_repository))
+            .select_inventory(&inventory, candidate_policy.clone())
+            .expect("fixture discovery must succeed");
+        let selected_components = selection
+            .selected()
+            .iter()
+            .map(|candidate| candidate.record_key().to_string())
+            .collect::<Vec<_>>();
+        assert_eq!(selected_components, ["H2", "H2O", "O2"]);
+        assert!(!selection.is_truncated());
+
+        let phase_id = PhaseId::new(Some("gas".into()));
+        let phase_spec = PhaseSpec::ideal_gas(phase_id.clone(), selected_components.clone())
+            .expect("fixture phase must validate");
+        let layout = MultiphaseEquilibriumLayout::new(vec![phase_spec])
+            .expect("fixture layout must validate");
+        let seed = MultiphaseInitialComposition::from_dense(&layout, vec![1.0, 1.0, 0.5])
+            .expect("same explicit feasible seed must validate");
+        let phase_plan = EquilibriumCandidatePhasePlan::new(vec![
+            EquilibriumCandidatePhaseAssignment::ideal_gas(phase_id, selected_components.clone()),
+        ]);
+
+        let automatic = match EquilibriumCalculator::builder()
+            .species_universe_policy(EquilibriumSpeciesUniversePolicy::FromElements {
+                candidate_policy,
+                phase_plan,
+            })
+            .element_inventory(inventory.clone())
+            .element_numerical_seed(seed.clone())
+            .with_repository(Arc::clone(&fixture_repository))
+            .offline_only()
+            .pressure_pa(PRESSURE_PA)
+            .reference_pressure_pa(REFERENCE_PRESSURE_PA)
+            .at_temperature(1_200.0)
+            .production_cascade()
+            .solve()
+            .expect("injected FromElements route must solve")
+        {
+            EquilibriumCalculatorOutcome::PtPoint(point) => point,
+            other => panic!("expected injected automatic P,T point, got {other:?}"),
+        };
+        let explicit = match EquilibriumCalculator::builder()
+            .ideal_gas_phase("gas", selected_components)
+            .expect("matching explicit phase must validate")
+            .element_inventory(inventory)
+            .element_numerical_seed(seed)
+            .prefer_libraries(["NASA_gas"])
+            .offline_only()
+            .with_repository(fixture_repository)
+            .pressure_pa(PRESSURE_PA)
+            .reference_pressure_pa(REFERENCE_PRESSURE_PA)
+            .at_temperature(1_200.0)
+            .production_cascade()
+            .solve()
+            .expect("injected explicit route must solve")
+        {
+            EquilibriumCalculatorOutcome::PtPoint(point) => point,
+            other => panic!("expected injected explicit P,T point, got {other:?}"),
+        };
+
+        assert_eq!(
+            automatic.resolved().phase_specs(),
+            explicit.resolved().phase_specs()
+        );
+        for resolved in [automatic.resolved(), explicit.resolved()] {
+            let phase_data = resolved
+                .phase_data()
+                .values()
+                .next()
+                .expect("single injected phase data must be present");
+            for component in ["H2", "H2O", "O2"] {
+                let source = phase_data
+                    .get_search_result(component, WhatIsFound::Thermo)
+                    .expect("each component must resolve from the fixture");
+                assert_eq!(source.library(), "NASA_gas");
+                assert_eq!(source.record_key(), component);
+            }
+        }
+        assert!(
+            automatic
+                .solution()
+                .build_report()
+                .candidate_selection()
+                .is_some()
+        );
+        assert!(
+            explicit
+                .solution()
+                .build_report()
+                .candidate_selection()
+                .is_none()
+        );
+        for solution in [automatic.solution(), explicit.solution()] {
+            let validation = solution.accepted_solution().validation();
+            assert!(validation.residual_l2_norm.is_finite());
+            assert!(validation.residual_l2_norm < 1.0e-6);
+            assert!(validation.max_abs_element_balance_error / 4.0 < 1.0e-7);
+            assert!(
+                solution
+                    .component_moles()
+                    .iter()
+                    .all(|moles| moles.is_finite() && *moles >= 0.0)
+            );
+        }
+        assert_eq!(
+            automatic.solution().build_report().element_totals(),
+            explicit.solution().build_report().element_totals()
+        );
+        assert_eq!(
+            automatic.solution().component_moles().len(),
+            explicit.solution().component_moles().len()
+        );
+        for (automatic_moles, explicit_moles) in automatic
+            .solution()
+            .component_moles()
+            .iter()
+            .zip(explicit.solution().component_moles())
+        {
+            assert!((automatic_moles - explicit_moles).abs() < 1.0e-10);
+        }
+        assert!(
+            (automatic.solution().conditions().temperature()
+                - explicit.solution().conditions().temperature())
+            .abs()
+                < 1.0e-12
+        );
+    }
+
+    #[test]
+    fn facade_lookup_policy_uses_repository_order_and_component_pins_win() {
+        let repository =
+            ThermoData::try_default_repository().expect("bundled offline repository must load");
+        let source_library = |builder: EquilibriumCalculatorBuilder, substance: &str| {
+            let resolved = builder
+                .with_repository(Arc::clone(&repository))
+                .offline_only()
+                .resolve_system()
+                .expect("lookup policy should resolve H2O");
+            let data = resolved
+                .phase_data()
+                .values()
+                .next()
+                .expect("single declared phase lookup data should be present");
+            data.get_search_result(substance, WhatIsFound::Thermo)
+                .expect("thermochemistry result should be present")
+                .library()
+                .to_string()
+        };
+        let h2o_phase = || {
+            EquilibriumCalculator::builder()
+                .single_ideal_gas(["H2O"])
+                .expect("H2O gas phase should validate")
+        };
+
+        let default_source = source_library(h2o_phase(), "H2O");
+        assert_eq!(default_source, "NASA_gas");
+
+        let configured_priority = source_library(
+            h2o_phase().prefer_libraries(["NASA_gas", "nuig_thermo"]),
+            "H2O",
+        );
+        assert_eq!(configured_priority, "NASA_gas");
+        let alias_priority = source_library(
+            h2o_phase().prefer_libraries(["Cantera_nasa_base_gas"]),
+            "H2O",
+        );
+        assert_eq!(
+            alias_priority, "NASA_gas",
+            "explicit lookup aliases must resolve to the canonical catalog source"
+        );
+
+        let overlap = EquilibriumCalculator::builder()
+            .single_ideal_gas(["H2O"])
+            .unwrap()
+            .prefer_libraries(["NASA_gas"])
+            .permit_libraries(["Cantera_nasa_base_gas", "nuig_thermo"])
+            .with_repository(Arc::clone(&repository))
+            .offline_only()
+            .resolve_system()
+            .expect("overlapping lookup lists should still resolve");
+        let overlap_data = overlap.phase_data().values().next().unwrap();
+        let overlap_result = overlap_data
+            .get_search_result("H2O", WhatIsFound::Thermo)
+            .unwrap();
+        assert_eq!(overlap_result.library(), "NASA_gas");
+        assert_eq!(
+            overlap_result.priority_type(),
+            LibraryPriority::Priority,
+            "overlapping sources remain in the primary list"
+        );
+
+        let fallback = EquilibriumCalculator::builder()
+            .single_ideal_gas(["H2O"])
+            .unwrap()
+            .prefer_libraries(["NASA_cond"])
+            .permit_libraries(["NASA_gas"])
+            .with_repository(Arc::clone(&repository))
+            .offline_only()
+            .resolve_system()
+            .expect("permitted sources should fill missing phase-compatible properties");
+        let fallback_result = fallback
+            .phase_data()
+            .values()
+            .next()
+            .unwrap()
+            .get_search_result("H2O", WhatIsFound::Thermo)
+            .unwrap();
+        assert_eq!(fallback_result.library(), "NASA_gas");
+        assert_eq!(fallback_result.priority_type(), LibraryPriority::Permitted);
+
+        let pinned = EquilibriumCalculator::builder()
+            .single_ideal_gas(["H2O"])
+            .unwrap()
+            .prefer_libraries(["nuig_thermo"])
+            .component_library_instructions([("H2O".to_string(), "NASA_gas".to_string())])
+            .with_repository(Arc::clone(&repository))
+            .offline_only()
+            .resolve_system()
+            .expect("explicit component pin should resolve");
+        let pinned_data = pinned.phase_data().values().next().unwrap();
+        assert_eq!(
+            pinned_data
+                .get_search_result("H2O", WhatIsFound::Thermo)
+                .unwrap()
+                .library(),
+            "NASA_gas",
+            "component-specific source pin should override library priorities"
+        );
+
+        let missing_pin = EquilibriumCalculator::builder()
+            .single_ideal_gas(["H2O"])
+            .unwrap()
+            .permit_libraries(["NASA_gas"])
+            .component_library_instructions([("H2O".to_string(), "NASA_cond".to_string())])
+            .with_repository(repository)
+            .offline_only()
+            .resolve_system();
+        assert!(
+            missing_pin.is_err(),
+            "a missing or phase-incompatible hard pin must not fall through to NASA_gas"
+        );
+    }
+
+    #[test]
+    fn from_elements_rejects_general_lookup_settings_instead_of_ignoring_them() {
+        let from_elements = || {
+            EquilibriumCalculator::builder()
+                .species_universe_policy(EquilibriumSpeciesUniversePolicy::FromElements {
+                    candidate_policy: EquilibriumCandidatePolicy::default(),
+                    phase_plan: EquilibriumCandidatePhasePlan::new(Vec::new()),
+                })
+                .element_inventory(
+                    ElementInventory::from_amounts([("H", 2.0)])
+                        .expect("element inventory must validate"),
+                )
+                .offline_only()
+                .pressure_pa(PRESSURE_PA)
+                .reference_pressure_pa(REFERENCE_PRESSURE_PA)
+                .at_temperature(1_200.0)
+        };
+        let cases = [
+            (
+                "preferred libraries",
+                from_elements().prefer_libraries(["NASA_gas"]),
+            ),
+            (
+                "permitted libraries",
+                from_elements().permit_libraries(["NASA_gas"]),
+            ),
+            (
+                "component pin",
+                from_elements().component_library_instructions([("H2".into(), "NASA_gas".into())]),
+            ),
+            (
+                "NIST fallback",
+                from_elements().with_exact_state_nist_fallback(),
+            ),
+        ];
+        for (setting, builder) in cases {
+            let error = builder
+                .resolve_system()
+                .expect_err("FromElements must not silently ignore general lookup policy");
+            assert!(
+                matches!(
+                    error,
+                    EquilibriumCalculatorError::LookupPolicyNotApplicableToElementDiscovery
+                ),
+                "unexpected error for {setting}: {error}"
+            );
+        }
     }
 
     #[test]
@@ -3587,6 +4365,113 @@ mod tests {
         );
         assert!(!first.solution().report().timing().gibbs_snapshot_reused());
         assert!(second.solution().report().timing().gibbs_snapshot_reused());
+    }
+
+    #[test]
+    fn ph_point_range_and_prepared_entry_paths_preserve_the_same_physical_result() {
+        let reference = match gas_point_builder()
+            .at_temperature(2_500.0)
+            .solve()
+            .expect("reference P,T state must solve")
+        {
+            EquilibriumCalculatorOutcome::PtPoint(point) => point,
+            other => panic!("expected reference P,T point, got {other:?}"),
+        };
+        let thermochemistry = ResolvedThermochemistry::from_resolved_system(reference.resolved())
+            .expect("reference state must provide thermochemistry");
+        let target = thermochemistry
+            .enthalpy_model()
+            .evaluate_total(reference.solution().component_moles(), 2_500.0)
+            .expect("reference total enthalpy must evaluate");
+        let bounds = TemperatureBounds::new(2_100.0, 2_900.0).unwrap();
+        let target_value = TotalEnthalpyJoules::new(target).unwrap();
+
+        let one_shot = match gas_point_builder()
+            .at_total_enthalpy(target_value, 2_500.0, bounds)
+            .ph_solve_mode(PhSolveMode::Monolithic)
+            .solve()
+            .expect("one-shot P,H point must solve")
+        {
+            EquilibriumCalculatorOutcome::PhPoint(point) => point,
+            other => panic!("expected one-shot P,H point, got {other:?}"),
+        };
+        let range = match gas_point_builder()
+            .over_enthalpy_range(vec![target], 2_500.0, bounds)
+            .expect("single-target enthalpy range must validate")
+            .ph_solve_mode(PhSolveMode::Monolithic)
+            .solve()
+            .expect("single-point P,H range must solve")
+        {
+            EquilibriumCalculatorOutcome::PhRange(range) => range,
+            other => panic!("expected P,H range, got {other:?}"),
+        };
+        assert_eq!(range.solution().points().len(), 1);
+        let range_point = range.solution().points()[0].solution();
+
+        let mut prepared = gas_point_builder()
+            .at_total_enthalpy(target_value, 2_500.0, bounds)
+            .ph_solve_mode(PhSolveMode::Monolithic)
+            .prepare_ph_session()
+            .expect("prepared P,H session must build");
+        let prepared_point = prepared
+            .solve_at_total_enthalpy(target_value)
+            .expect("prepared P,H target must solve");
+
+        let solutions = [one_shot.solution(), range_point, prepared_point.solution()];
+        let route_names = ["one-shot", "single-point range", "prepared session"];
+        let baseline = solutions[0];
+        let baseline_moles = baseline.equilibrium().component_moles();
+        let baseline_validation = baseline.equilibrium().accepted_solution().validation();
+        for (route_index, solution) in solutions.iter().enumerate() {
+            let equilibrium = solution.equilibrium();
+            let validation = equilibrium.accepted_solution().validation();
+            let max_mole_delta = equilibrium
+                .component_moles()
+                .iter()
+                .zip(baseline_moles.iter())
+                .map(|(actual, expected)| (actual - expected).abs())
+                .fold(0.0_f64, f64::max);
+            assert!(solution.temperature().is_finite());
+            assert!(solution.enthalpy_error().abs() <= solution.enthalpy_error_limit_joules());
+            assert!(validation.residual_l2_norm.is_finite());
+            assert!(validation.residual_l2_norm < 1.0e-6);
+            assert!(validation.max_abs_element_balance_error < 1.0e-7);
+            assert_eq!(equilibrium.component_moles().len(), baseline_moles.len());
+            assert!(
+                (solution.temperature() - baseline.temperature()).abs() <= 1.0e-5,
+                "route {route_index} temperature differs: {} vs {}",
+                solution.temperature(),
+                baseline.temperature()
+            );
+            for (component, (actual, expected)) in equilibrium
+                .component_moles()
+                .iter()
+                .zip(baseline_moles.iter())
+                .enumerate()
+            {
+                let tolerance = 1.0e-10_f64.max(expected.abs() * 1.0e-7);
+                assert!(
+                    (actual - expected).abs() <= tolerance,
+                    "route {route_index}, component {component}: {actual} vs {expected}"
+                );
+            }
+            assert!(
+                (validation.max_abs_element_balance_error
+                    - baseline_validation.max_abs_element_balance_error)
+                    .abs()
+                    <= 1.0e-7
+            );
+            assert_eq!(solution.target_enthalpy(), target);
+            println!(
+                "P,H route={} T={:.9} K enthalpy_error={:.3e} J residual={:.3e} max_balance={:.3e} max_mole_delta={:.3e}",
+                route_names[route_index],
+                solution.temperature(),
+                solution.enthalpy_error(),
+                validation.residual_l2_norm,
+                validation.max_abs_element_balance_error,
+                max_mole_delta,
+            );
+        }
     }
 
     #[test]

@@ -390,7 +390,7 @@ fn build_candidate_policy(
                 }
             }
         }
-        policy = policy.with_library_preference(libraries);
+        policy = policy.with_allowed_libraries(libraries);
     }
     Ok(policy)
 }
@@ -1184,7 +1184,7 @@ mod tests {
         };
         let policy = build_candidate_policy(&candidate, &lookup).expect("policy validates");
         assert_eq!(
-            policy.library_preference(),
+            policy.allowed_libraries(),
             &["NASA_cond".to_string(), "NIST".to_string()]
         );
     }

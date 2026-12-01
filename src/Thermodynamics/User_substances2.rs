@@ -23,7 +23,8 @@
 //! subs_data.calculate_all_pairs()?;
 //! ```
 
-use crate::Thermodynamics::DBhandlers::thermo_api::{ThermoCalculator, ThermoEnum};
+use crate::Thermodynamics::DBhandlers::NISTdata::NISTdata;
+use crate::Thermodynamics::DBhandlers::thermo_api::{ThermoCalculator, ThermoEnum, ThermoError};
 use crate::Thermodynamics::DBhandlers::transport_api::{
     TransportCalculator, TransportEnum, TransportError,
 };
@@ -43,6 +44,7 @@ use tabled::settings::Style;
 use tabled::{Table, Tabled};
 
 use std::collections::{HashMap, HashSet};
+use std::sync::Arc;
 
 /// One row in the typed search summary report.
 #[derive(Clone, Debug, PartialEq, Eq, Tabled)]
@@ -810,6 +812,15 @@ impl SubsData {
                             priority: "-".to_string(),
                             calculator: "-".to_string(),
                         },
+                        PropertySearchState::NistFallbackFailed(message) => SearchSummaryRow {
+                            substance: substance.clone(),
+                            property: property_name.to_string(),
+                            state: format!("NIST fallback failed: {}", message.message()),
+                            library: "-".to_string(),
+                            record_key: "-".to_string(),
+                            priority: "-".to_string(),
+                            calculator: "-".to_string(),
+                        },
                         PropertySearchState::Found(result) => SearchSummaryRow {
                             substance: substance.clone(),
                             property: property_name.to_string(),
@@ -906,12 +917,31 @@ impl SubsData {
     /// physical state.
     ///
     pub fn if_not_found_go_nist(&mut self, policy: NistFallbackPolicy) -> SubsDataResult<()> {
-        use crate::Thermodynamics::DBhandlers::NIST_parser::{Phase, SearchType};
+        use crate::Thermodynamics::DBhandlers::NIST_parser::SearchType;
+        self.if_not_found_go_nist_with(policy, |substance, phase| {
+            let mut nist = NISTdata::new();
+            nist.renew_base(substance.to_string(), SearchType::All, phase)?;
+            Ok(nist)
+        })
+    }
+
+    fn if_not_found_go_nist_with<F>(
+        &mut self,
+        policy: NistFallbackPolicy,
+        mut retrieve: F,
+    ) -> SubsDataResult<()>
+    where
+        F: FnMut(
+            &str,
+            crate::Thermodynamics::DBhandlers::NIST_parser::Phase,
+        ) -> Result<NISTdata, ThermoError>,
+    {
+        use crate::Thermodynamics::DBhandlers::NIST_parser::Phase;
         if matches!(policy, NistFallbackPolicy::Disabled) {
             return Ok(());
         }
 
-        let not_found_substances = self.get_not_found_substances();
+        let not_found_substances = self.thermochemistry_fallback_candidates();
         if not_found_substances.is_empty() {
             return Ok(());
         }
@@ -948,61 +978,69 @@ impl SubsData {
             {
                 continue;
             }
-            let mut calculator = self.create_calculator("NIST")?;
-            if let CalculatorType::Thermo(thermo) = &mut calculator {
-                let requested_state = match policy {
-                    NistFallbackPolicy::ExactRequestedState => {
-                        self.substance_physical_state(&substance)
-                    }
-                    NistFallbackPolicy::LegacyGasDefault => self
-                        .substance_physical_state(&substance)
-                        .or_else(|| self.map_of_phases.get(&substance).and_then(|state| *state)),
-                    NistFallbackPolicy::Disabled => unreachable!("disabled policy returned early"),
-                };
-                let phase = match (policy, requested_state) {
-                    (_, Some(Phases::Gas)) => Phase::Gas,
-                    (_, Some(Phases::Solid)) => Phase::Solid,
-                    (_, Some(Phases::Liquid)) => Phase::Liquid,
-                    (NistFallbackPolicy::LegacyGasDefault, None)
-                    | (NistFallbackPolicy::LegacyGasDefault, Some(Phases::Condensed)) => Phase::Gas,
-                    (NistFallbackPolicy::ExactRequestedState, None)
-                    | (NistFallbackPolicy::ExactRequestedState, Some(Phases::Condensed)) => {
-                        let error = SubsDataError::nist_retrieval_failed(
+            let requested_state = match policy {
+                NistFallbackPolicy::ExactRequestedState => {
+                    self.substance_physical_state(&substance)
+                }
+                NistFallbackPolicy::LegacyGasDefault => self
+                    .substance_physical_state(&substance)
+                    .or_else(|| self.map_of_phases.get(&substance).and_then(|state| *state)),
+                NistFallbackPolicy::Disabled => unreachable!("disabled policy returned early"),
+            };
+            let phase = match (policy, requested_state) {
+                (_, Some(Phases::Gas)) => Phase::Gas,
+                (_, Some(Phases::Solid)) => Phase::Solid,
+                (_, Some(Phases::Liquid)) => Phase::Liquid,
+                (NistFallbackPolicy::LegacyGasDefault, None)
+                | (NistFallbackPolicy::LegacyGasDefault, Some(Phases::Condensed)) => Phase::Gas,
+                (NistFallbackPolicy::ExactRequestedState, None)
+                | (NistFallbackPolicy::ExactRequestedState, Some(Phases::Condensed)) => {
+                    let reason = "exact physical-state NIST fallback requires an explicit gas, liquid, or solid requirement";
+                    self.mark_thermo_fallback_failed(
+                        &substance,
+                        SubsDataError::nist_retrieval_failed(substance.clone(), reason),
+                    );
+                    if first_error.is_none() {
+                        first_error = Some(SubsDataError::nist_retrieval_failed(
                             substance.clone(),
-                            "exact physical-state NIST fallback requires an explicit gas, liquid, or solid requirement",
-                        );
-                        if first_error.is_none() {
-                            first_error = Some(error);
-                        }
-                        continue;
+                            reason,
+                        ));
                     }
-                    (NistFallbackPolicy::Disabled, _) => {
-                        unreachable!("disabled policy returned early")
-                    }
-                };
+                    continue;
+                }
+                (NistFallbackPolicy::Disabled, _) => {
+                    unreachable!("disabled policy returned early")
+                }
+            };
 
-                match thermo.renew_base(substance.clone(), SearchType::All, phase) {
-                    Ok(()) => {
-                        found_any = true;
-                        self.store_search_result(
-                            &substance,
-                            WhatIsFound::Thermo,
-                            "NIST".to_string(),
-                            LibraryPriority::Permitted,
-                            serde_json::Value::Null,
-                            CalculatorType::Thermo(thermo.clone()),
-                            true,
-                        );
-                    }
-                    Err(e) => {
-                        let error = SubsDataError::nist_retrieval_failed_with_source(
+            match retrieve(&substance, phase) {
+                Ok(thermo) => {
+                    found_any = true;
+                    self.store_search_result(
+                        &substance,
+                        WhatIsFound::Thermo,
+                        "NIST".to_string(),
+                        LibraryPriority::Permitted,
+                        serde_json::Value::Null,
+                        CalculatorType::Thermo(ThermoEnum::NIST(thermo)),
+                        true,
+                    );
+                }
+                Err(source) => {
+                    let source = Arc::new(source);
+                    let reason = source.to_string();
+                    let state_error = SubsDataError::nist_retrieval_failed_with_source(
+                        substance.clone(),
+                        reason.clone(),
+                        Arc::clone(&source),
+                    );
+                    self.mark_thermo_fallback_failed(&substance, state_error);
+                    if first_error.is_none() {
+                        first_error = Some(SubsDataError::nist_retrieval_failed_with_source(
                             substance.clone(),
-                            e.to_string(),
-                            e,
-                        );
-                        if first_error.is_none() {
-                            first_error = Some(error);
-                        }
+                            reason,
+                            source,
+                        ));
                     }
                 }
             }
@@ -1018,5 +1056,235 @@ impl SubsData {
                 )
             }))
         }
+    }
+
+    fn mark_thermo_fallback_failed(&mut self, substance: &str, error: SubsDataError) {
+        let state = self
+            .search_states
+            .entry(substance.to_string())
+            .or_insert_with(crate::Thermodynamics::User_substances::SubstanceSearchState::new);
+        state.mark_nist_fallback_failed(WhatIsFound::Thermo, error);
+        self.sync_search_state_view(substance);
+    }
+
+    fn thermochemistry_fallback_candidates(&self) -> Vec<String> {
+        let mut candidates = self.get_missing_substances_for(WhatIsFound::Thermo);
+        candidates.extend(self.search_states.iter().filter_map(|(substance, state)| {
+            state
+                .thermo()
+                .is_nist_fallback_failed()
+                .then(|| substance.clone())
+        }));
+        candidates.sort();
+        candidates.dedup();
+        candidates
+    }
+}
+
+#[cfg(test)]
+mod nist_fallback_tests {
+    use super::*;
+    use crate::Thermodynamics::DBhandlers::NIST_parser::Phase;
+    use crate::Thermodynamics::User_substances::Phases;
+    use serde_json::json;
+    use std::error::Error;
+
+    fn local_nist_fixture() -> NISTdata {
+        let mut data = NISTdata::new();
+        data.from_serde(json!({
+            "T": [[200.0, 6000.0]],
+            "cp": [[30.0, 1.0, 0.0, 0.0, 0.0, -10.0, 20.0, 0.0]],
+            "dh": 0.0,
+            "ds": 0.0,
+            "molar_mass": 28.0
+        }))
+        .expect("local Shomate fixture should deserialize");
+        data.parse_coefficients()
+            .expect("local Shomate fixture should parse");
+        data
+    }
+
+    #[test]
+    fn live_nist_fallback_resolves_co_gas_from_webbook() {
+        let mut data = SubsData::new();
+        data.substances = vec!["CO".into()];
+        data.set_library_priority("NASA_gas".into(), LibraryPriority::Priority);
+        data.set_substance_physical_state("CO".into(), Phases::Gas);
+        data.insert_not_found_if_absent("CO");
+
+        data.if_not_found_go_nist(NistFallbackPolicy::ExactRequestedState)
+            .expect("live NIST fallback should retrieve CO gas thermochemistry");
+
+        let state = data
+            .get_substance_search_state("CO")
+            .expect("fallback records a per-substance search state");
+        let result = state
+            .result(WhatIsFound::Thermo)
+            .expect("successful live lookup publishes thermochemistry");
+        assert_eq!(result.library(), "NIST");
+        assert_eq!(result.record_key(), "CO");
+
+        let Some(CalculatorType::Thermo(ThermoEnum::NIST(nist))) = result.calculator() else {
+            panic!("NIST fallback should publish an initialized NIST calculator");
+        };
+        let intervals = nist
+            .input
+            .T
+            .as_ref()
+            .expect("WebBook gas data should include temperature ranges");
+        assert!(!intervals.is_empty());
+        assert!(intervals.iter().all(|range| {
+            range.len() == 2 && range.iter().all(|temperature| temperature.is_finite())
+        }));
+        assert!(
+            nist.input
+                .cp
+                .as_ref()
+                .is_some_and(|coefficients| !coefficients.is_empty())
+        );
+        assert!(nist.input.dh.is_some());
+        assert!(nist.input.ds.is_some());
+    }
+
+    #[test]
+    fn injected_fallback_records_mixed_outcomes_without_network_access() {
+        let mut data = SubsData::new();
+        data.substances = vec![
+            "Xe".into(),
+            "CO".into(),
+            "SolidCase".into(),
+            "Condensed".into(),
+            "Pinned".into(),
+            "AlreadyFound".into(),
+        ];
+        data.set_library_priority("NASA_gas".into(), LibraryPriority::Priority);
+        data.set_substance_physical_state("CO".into(), Phases::Gas);
+        data.set_substance_physical_state("Xe".into(), Phases::Liquid);
+        data.set_substance_physical_state("SolidCase".into(), Phases::Solid);
+        data.set_substance_physical_state("Condensed".into(), Phases::Condensed);
+        data.explicit_search_instructions
+            .insert("Pinned".into(), "NASA_gas".into());
+        for substance in ["CO", "Xe", "SolidCase", "Condensed", "Pinned"] {
+            data.insert_not_found_if_absent(substance);
+        }
+        data.store_search_result(
+            "AlreadyFound",
+            WhatIsFound::Thermo,
+            "NIST".into(),
+            LibraryPriority::Permitted,
+            serde_json::Value::Null,
+            CalculatorType::Thermo(ThermoEnum::NIST(local_nist_fixture())),
+            true,
+        );
+
+        let mut calls = Vec::new();
+        data.if_not_found_go_nist_with(NistFallbackPolicy::ExactRequestedState, |name, phase| {
+            calls.push((name.to_string(), phase));
+            if matches!(name, "CO" | "SolidCase") {
+                Ok(local_nist_fixture())
+            } else {
+                Err(ThermoError::CalculationError(
+                    "fixture retrieval failure".into(),
+                ))
+            }
+        })
+        .expect("one successful record preserves the existing partial-success contract");
+
+        assert_eq!(calls.len(), 3);
+        assert!(calls.contains(&("CO".into(), Phase::Gas)));
+        assert!(calls.contains(&("Xe".into(), Phase::Liquid)));
+        assert!(calls.contains(&("SolidCase".into(), Phase::Solid)));
+        assert!(!calls.iter().any(|(name, _)| name == "Pinned"));
+        assert!(!calls.iter().any(|(name, _)| name == "Condensed"));
+        assert!(!calls.iter().any(|(name, _)| name == "AlreadyFound"));
+
+        let co = data.get_substance_search_state("CO").unwrap();
+        assert!(matches!(
+            co.thermo(),
+            PropertySearchState::Found(result) if result.library() == "NIST"
+        ));
+        let solid = data.get_substance_search_state("SolidCase").unwrap();
+        assert!(matches!(
+            solid.thermo(),
+            PropertySearchState::Found(result) if result.library() == "NIST"
+        ));
+        let xe = data.get_substance_search_state("Xe").unwrap();
+        assert!(xe.thermo().is_nist_fallback_failed());
+        assert!(xe.failure(WhatIsFound::Thermo).is_some_and(|message| {
+            message.contains("Xe") && message.contains("fixture retrieval failure")
+        }));
+        let typed_xe_error = xe
+            .nist_fallback_error(WhatIsFound::Thermo)
+            .expect("mixed-outcome state retains the typed retrieval failure");
+        assert!(matches!(
+            typed_xe_error,
+            SubsDataError::NistRetrievalFailed { substance, .. } if substance == "Xe"
+        ));
+        assert!(
+            typed_xe_error
+                .source()
+                .is_some_and(|source| source.to_string().contains("fixture retrieval failure"))
+        );
+        let condensed = data.get_substance_search_state("Condensed").unwrap();
+        assert!(condensed.thermo().is_nist_fallback_failed());
+        assert!(
+            condensed.failure(WhatIsFound::Thermo).is_some_and(
+                |message| message.contains("requires an explicit gas, liquid, or solid")
+            )
+        );
+        let pinned = data.get_substance_search_state("Pinned").unwrap();
+        assert!(pinned.thermo().is_missing());
+        assert_eq!(
+            data.get_missing_substances_for(WhatIsFound::Thermo),
+            vec!["Pinned".to_string()]
+        );
+
+        let preparation_error = data
+            .calculate_dG0_fun_one_phase()
+            .err()
+            .expect("partial fallback must not build a complete Gibbs input");
+        assert!(matches!(
+            preparation_error,
+            SubsDataError::CalculatorNotAvailable { substance, calc_type }
+                if substance == "Xe" && calc_type == "Thermo"
+        ));
+
+        let mut retry_calls = Vec::new();
+        data.if_not_found_go_nist_with(NistFallbackPolicy::ExactRequestedState, |name, phase| {
+            retry_calls.push((name.to_string(), phase));
+            Ok(local_nist_fixture())
+        })
+        .expect("a failed fallback record remains retryable");
+        assert_eq!(retry_calls, vec![("Xe".into(), Phase::Liquid)]);
+        let xe = data.get_substance_search_state("Xe").unwrap();
+        assert!(matches!(
+            xe.thermo(),
+            PropertySearchState::Found(result) if result.library() == "NIST"
+        ));
+    }
+
+    #[test]
+    fn injected_all_failure_preserves_typed_source_without_network_access() {
+        use std::error::Error;
+
+        let mut data = SubsData::new();
+        data.substances = vec!["CO".into()];
+        data.set_library_priority("NASA_gas".into(), LibraryPriority::Priority);
+        data.set_substance_physical_state("CO".into(), Phases::Gas);
+        data.insert_not_found_if_absent("CO");
+
+        let error = data
+            .if_not_found_go_nist_with(NistFallbackPolicy::ExactRequestedState, |_, _| {
+                Err(ThermoError::CalculationError(
+                    "injected retrieval failure".into(),
+                ))
+            })
+            .expect_err("all failed retrievals should return a typed error");
+
+        let source = error.source().expect("fallback error keeps its source");
+        assert!(error.to_string().contains("Failed to retrieve NIST data"));
+        assert!(source.to_string().contains("injected retrieval failure"));
+        let state = data.get_substance_search_state("CO").unwrap();
+        assert!(state.thermo().is_nist_fallback_failed());
     }
 }

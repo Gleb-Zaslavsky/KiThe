@@ -251,9 +251,7 @@ mod easy_equilibrium_tests {
     fn test_easy_equilibrium_basic() {
         let subs = vec!["H2".to_string(), "H".to_string()];
         let mut subdata = SubsData::new();
-        subdata
-            .library_priorities
-            .insert("NASA_gas".to_string(), LibraryPriority::Priority);
+        subdata.set_library_priority("NASA_gas".to_string(), LibraryPriority::Priority);
         subdata
             .map_of_phases
             .insert(subs[0].clone(), Some(Phases::Gas));
@@ -283,9 +281,7 @@ mod easy_equilibrium_tests {
     fn test_easy_equilibrium_basic2() {
         let subs = vec!["N2".to_string(), "N".to_string()];
         let mut subdata = SubsData::new();
-        subdata
-            .library_priorities
-            .insert("NASA_gas".to_string(), LibraryPriority::Priority);
+        subdata.set_library_priority("NASA_gas".to_string(), LibraryPriority::Priority);
         subdata
             .map_of_phases
             .insert(subs[0].clone(), Some(Phases::Gas));

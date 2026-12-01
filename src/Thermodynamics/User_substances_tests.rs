@@ -1892,6 +1892,37 @@ mod tests2 {
     }
 
     #[test]
+    fn transport_hit_keeps_thermochemistry_missing_for_property_fallback() {
+        let mut user_subs = SubsData::new();
+        user_subs.substances = vec!["CO".to_string()];
+        user_subs.library_priorities.clear();
+        user_subs.set_library_priority("Aramco_transport".to_string(), LibraryPriority::Priority);
+
+        user_subs
+            .search_substances()
+            .expect("local transport lookup should succeed");
+
+        let state = user_subs
+            .get_substance_search_state("CO")
+            .expect("CO search state should be recorded");
+        assert!(state.transport().is_resolved());
+        assert!(state.thermo().is_missing());
+        assert_eq!(
+            user_subs.get_missing_substances_for(WhatIsFound::Thermo),
+            vec!["CO".to_string()]
+        );
+        assert!(
+            user_subs
+                .get_missing_substances_for(WhatIsFound::Transport)
+                .is_empty()
+        );
+        assert!(
+            user_subs.get_not_found_substances().is_empty(),
+            "generic not-found remains the intersection where both properties are missing"
+        );
+    }
+
+    #[test]
     fn test_extract_thermal_coeffs() {
         let mut user_subs = create_test_subsdata();
         let _ = user_subs.search_substances().unwrap();
@@ -2409,7 +2440,7 @@ mod tests2 {
         assert_eq!(matrix[(1, 1)], 2.0); // O in O2
 
         // H2O should have 2 H atoms and 1 O atom
-        assert_eq!(matrix[(2, 0)], 2.0); // H in H2O 
+        assert_eq!(matrix[(2, 0)], 2.0); // H in H2O
         assert_eq!(matrix[(2, 1)], 1.0); // O in H2O
     }
 
@@ -2788,9 +2819,11 @@ mod additional_error_tests {
 
 #[cfg(test)]
 mod logging_tests {
-    use crate::Thermodynamics::User_substances::{LibraryPriority, Phases, SubsData};
+    use crate::Thermodynamics::User_substances::{LibraryPriority, Phases, SubsData, WhatIsFound};
     use crate::Thermodynamics::User_substances_error::ExceptionLogger;
+    use crate::Thermodynamics::thermo_lib_api::{ThermoData, ThermoRepository};
     use std::collections::HashMap;
+    use std::sync::Arc;
 
     #[test]
     fn test_logging_non_existent_substances() {
@@ -3096,5 +3129,68 @@ mod logging_tests {
 
         println!("\n=== With Calculator Logging ===");
         subs_data.logger.print_pretty_table();
+    }
+
+    #[test]
+    fn source_lookup_uses_repository_defaults_and_preserves_explicit_order() {
+        let repository = ThermoData::try_default_repository()
+            .expect("bundled thermochemistry repository should load");
+        let mut default_lookup = SubsData::from_thermo_repository(repository.clone());
+        default_lookup.substances = vec!["H2O".into()];
+        default_lookup
+            .map_of_phases
+            .insert("H2O".into(), Some(Phases::Gas));
+        default_lookup
+            .search_substances()
+            .expect("empty source policy should search repository defaults");
+        assert_eq!(
+            default_lookup
+                .get_search_result("H2O", WhatIsFound::Thermo)
+                .expect("repository defaults should resolve H2O")
+                .library(),
+            "NASA_gas"
+        );
+
+        let payload = repository.LibThermoData["NASA_gas"]["H2O"].clone();
+        let fixture_repository = Arc::new(ThermoRepository::from_parts(
+            vec![
+                ("NASA_cond".into(), "H2O".into()),
+                ("NASA_gas".into(), "H2O".into()),
+            ],
+            HashMap::from([
+                (
+                    "NASA_cond".into(),
+                    HashMap::from([("H2O".into(), payload.clone())]),
+                ),
+                ("NASA_gas".into(), HashMap::from([("H2O".into(), payload)])),
+            ]),
+            HashMap::new(),
+            vec!["NASA_cond".into(), "NASA_gas".into()],
+            HashMap::new(),
+            HashMap::new(),
+            vec!["NASA_cond".into(), "NASA_gas".into()],
+            Vec::new(),
+        ));
+        let mut ordered_lookup = SubsData::from_thermo_repository(fixture_repository);
+        ordered_lookup.substances = vec!["H2O".into()];
+        ordered_lookup.set_multiple_library_priorities(
+            vec!["NASA_cond".into(), "NASA_gas".into()],
+            LibraryPriority::Priority,
+        );
+        assert_eq!(
+            ordered_lookup.ordered_lookup_libraries().0,
+            ["NASA_cond", "NASA_gas"],
+            "search order follows the caller's source order"
+        );
+        ordered_lookup
+            .search_substances()
+            .expect("both fixture sources contain a valid H2O record");
+        assert_eq!(
+            ordered_lookup
+                .get_search_result("H2O", WhatIsFound::Thermo)
+                .expect("ordered source should resolve H2O")
+                .library(),
+            "NASA_cond"
+        );
     }
 }

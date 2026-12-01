@@ -2143,7 +2143,9 @@ fn materialize_fit_columns_many(
         }
     }
     if x_values.is_empty() {
-        return Err(TGADomainError::EmptyColumn(format!("valid {x_col}/Y pairs")));
+        return Err(TGADomainError::EmptyColumn(format!(
+            "valid {x_col}/Y pairs"
+        )));
     }
     if y_cols.iter().any(|name| name == x_col) {
         y_values.insert(x_col.to_string(), x_values.clone());
@@ -2225,7 +2227,9 @@ fn materialize_fit_columns_for_fit(
         }
     }
     if paired_x.is_empty() {
-        return Err(TGADomainError::EmptyColumn(format!("valid {x_col}/{y_col} pairs")));
+        return Err(TGADomainError::EmptyColumn(format!(
+            "valid {x_col}/{y_col} pairs"
+        )));
     }
     Ok((paired_x, paired_y, aligned_x, skipped_null_rows))
 }
@@ -3098,12 +3102,12 @@ mod tests {
         let (mut series, exp_id, _, _) = single_component_fit_series();
         series
             .try_mutate_by_id(&exp_id, |experiment| {
-                experiment.dataset.frame = experiment.dataset.frame.clone().with_columns([
-                    when(col("time").eq(lit(0.0)).or(col("time").eq(lit(59.5))))
-                        .then(lit(NULL))
-                        .otherwise(col("mass"))
-                        .alias("mass"),
-                ]);
+                experiment.dataset.frame = experiment.dataset.frame.clone().with_columns([when(
+                    col("time").eq(lit(0.0)).or(col("time").eq(lit(59.5))),
+                )
+                .then(lit(NULL))
+                .otherwise(col("mass"))
+                .alias("mass")]);
                 Ok(())
             })
             .expect("null derivative edges should be injected");
@@ -3132,13 +3136,15 @@ mod tests {
             .unwrap();
         assert_eq!(fitted.len(), source_height);
         assert!(fitted.iter().all(Option::is_some));
-        assert!(experiment
-            .dataset
-            .numeric_column_values_with_nulls("mass")
-            .unwrap()
-            .first()
-            .unwrap()
-            .is_none());
+        assert!(
+            experiment
+                .dataset
+                .numeric_column_values_with_nulls("mass")
+                .unwrap()
+                .first()
+                .unwrap()
+                .is_none()
+        );
     }
 
     #[test]
@@ -3219,12 +3225,12 @@ mod tests {
         let (mut series, exp_id, _, _) = single_component_fit_series();
         series
             .try_mutate_by_id(&exp_id, |experiment| {
-                experiment.dataset.frame = experiment.dataset.frame.clone().with_columns([
-                    when(col("time").eq(lit(0.0)).or(col("time").eq(lit(59.5))))
-                        .then(lit(NULL))
-                        .otherwise(col("mass"))
-                        .alias("mass"),
-                ]);
+                experiment.dataset.frame = experiment.dataset.frame.clone().with_columns([when(
+                    col("time").eq(lit(0.0)).or(col("time").eq(lit(59.5))),
+                )
+                .then(lit(NULL))
+                .otherwise(col("mass"))
+                .alias("mass")]);
                 Ok(())
             })
             .expect("null input edges should be injected");
@@ -3291,8 +3297,14 @@ mod tests {
             .numeric_column_values_with_nulls("fit_mass")
             .unwrap();
         assert_eq!(times.len(), fitted.len());
-        assert!(fitted[2].is_none(), "null X must remain null in fitted output");
-        assert!(fitted[4].is_some(), "null measured Y still has a fitted prediction");
+        assert!(
+            fitted[2].is_none(),
+            "null X must remain null in fitted output"
+        );
+        assert!(
+            fitted[4].is_some(),
+            "null measured Y still has a fitted prediction"
+        );
     }
 
     #[test]
@@ -3346,19 +3358,21 @@ mod tests {
                 Ok(())
             })
             .expect("monotone X with a repeated coordinate should be prepared");
-        let repeated = series.fit_column_for_evaluation(
-            fit_request(&exp_id, FittingModelName::Linear),
-        );
+        let repeated =
+            series.fit_column_for_evaluation(fit_request(&exp_id, FittingModelName::Linear));
         assert!(repeated.is_ok(), "non-strict monotonicity is sufficient");
 
         series
             .try_mutate_by_id(&exp_id, |experiment| {
-                experiment.dataset.frame = experiment.dataset.frame.clone().with_columns([
-                    when(col("time").eq(lit(1.5)))
-                        .then(lit(10.0))
-                        .otherwise(col("time"))
-                        .alias("time"),
-                ]);
+                experiment.dataset.frame =
+                    experiment
+                        .dataset
+                        .frame
+                        .clone()
+                        .with_columns([when(col("time").eq(lit(1.5)))
+                            .then(lit(10.0))
+                            .otherwise(col("time"))
+                            .alias("time")]);
                 Ok(())
             })
             .expect("non-monotone X should be prepared");
@@ -3373,27 +3387,35 @@ mod tests {
         let (mut series, exp_id, _, _) = single_component_fit_series();
         series
             .try_mutate_by_id(&exp_id, |experiment| {
-                experiment.dataset.frame = experiment.dataset.frame.clone().with_columns([
-                    when(col("time").gt(lit(1.0)))
-                        .then(lit(NULL))
-                        .otherwise(col("mass"))
-                        .alias("mass"),
-                ]);
+                experiment.dataset.frame =
+                    experiment
+                        .dataset
+                        .frame
+                        .clone()
+                        .with_columns([when(col("time").gt(lit(1.0)))
+                            .then(lit(NULL))
+                            .otherwise(col("mass"))
+                            .alias("mass")]);
                 Ok(())
             })
             .expect("input should be reduced to two valid pairs");
-        assert!(series
-            .fit_column_for_evaluation(fit_request(&exp_id, FittingModelName::Linear))
-            .is_ok());
+        assert!(
+            series
+                .fit_column_for_evaluation(fit_request(&exp_id, FittingModelName::Linear))
+                .is_ok()
+        );
 
         series
             .try_mutate_by_id(&exp_id, |experiment| {
-                experiment.dataset.frame = experiment.dataset.frame.clone().with_columns([
-                    when(col("time").gt(lit(0.0)))
-                        .then(lit(NULL))
-                        .otherwise(col("mass"))
-                        .alias("mass"),
-                ]);
+                experiment.dataset.frame =
+                    experiment
+                        .dataset
+                        .frame
+                        .clone()
+                        .with_columns([when(col("time").gt(lit(0.0)))
+                            .then(lit(NULL))
+                            .otherwise(col("mass"))
+                            .alias("mass")]);
                 Ok(())
             })
             .expect("input should be reduced below the linear fit minimum");
@@ -3405,20 +3427,25 @@ mod tests {
         let (mut series, exp_id, _, _) = single_component_fit_series();
         series
             .try_mutate_by_id(&exp_id, |experiment| {
-                experiment.dataset.frame = experiment.dataset.frame.clone().with_columns([
-                    when(col("time").eq(lit(1.0)))
-                        .then(lit(f64::INFINITY))
-                        .otherwise(col("mass"))
-                        .alias("mass"),
-                ]);
+                experiment.dataset.frame =
+                    experiment
+                        .dataset
+                        .frame
+                        .clone()
+                        .with_columns([when(col("time").eq(lit(1.0)))
+                            .then(lit(f64::INFINITY))
+                            .otherwise(col("mass"))
+                            .alias("mass")]);
                 Ok(())
             })
             .expect("non-finite input should be prepared");
-        assert!(series
-            .fit_column_for_evaluation(fit_request(&exp_id, FittingModelName::Linear))
-            .unwrap_err()
-            .to_string()
-            .contains("non-finite"));
+        assert!(
+            series
+                .fit_column_for_evaluation(fit_request(&exp_id, FittingModelName::Linear))
+                .unwrap_err()
+                .to_string()
+                .contains("non-finite")
+        );
     }
 
     #[test]

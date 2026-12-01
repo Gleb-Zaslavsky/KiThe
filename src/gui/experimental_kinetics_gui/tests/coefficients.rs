@@ -1,14 +1,13 @@
 use super::support::{click_menu_entry, empty_app, with_app};
-use crate::gui::experimental_kinetics_gui::model::PlotModel;
 use crate::Kinetics::experimental_kinetics::analysis_results::{
     AnalysisRange, AnalysisResultCatalog, AnalysisResultKind, AnalysisResultRecord,
-    AnalysisSourceRef,
-    ArrheniusFitRecord, ArrheniusPoint, CoefficientValue, ParameterSetRecord,
+    AnalysisSourceRef, ArrheniusFitRecord, ArrheniusPoint, CoefficientValue, ParameterSetRecord,
 };
 use crate::Kinetics::experimental_kinetics::experiment_series_main::TGASeries;
 use crate::Kinetics::experimental_kinetics::testing_mod::{
     AdvancedTGAConfig, ExperimentMode, KineticModel,
 };
+use crate::gui::experimental_kinetics_gui::model::PlotModel;
 use egui_kittest::kittest::Queryable;
 
 fn prepare_nonisothermal_app(seed: u64) -> (super::support::StoryState, Vec<String>) {
@@ -72,14 +71,18 @@ fn assert_typed_save_open(
     assert_eq!(restored.len(), model.series.len());
     let record = restored.analysis_results().records().last().unwrap();
     assert_eq!(record.source_experiments.len(), expected_sources);
-    assert!(record
-        .source_experiments
-        .iter()
-        .all(|source| !source.experiment_identity.is_empty()));
-    assert!(record
-        .source_experiments
-        .iter()
-        .all(|source| !source.experiment_id_snapshot.is_empty()));
+    assert!(
+        record
+            .source_experiments
+            .iter()
+            .all(|source| !source.experiment_identity.is_empty())
+    );
+    assert!(
+        record
+            .source_experiments
+            .iter()
+            .all(|source| !source.experiment_id_snapshot.is_empty())
+    );
     for source in &record.source_experiments {
         let original = model
             .series
@@ -273,11 +276,10 @@ fn archived_arrhenius_plot_survives_typed_open_and_uses_historical_sources() {
             AnalysisResultKind::ParameterSet(_) => None,
         })
         .unwrap();
-    let r_squared = archived_fit
-        .r_squared_log_space
-        .map_or_else(|| format!("undefined ({:?})", archived_fit.r_squared_status), |value| {
-            format!("{value:.6} ({:?})", archived_fit.r_squared_status)
-        });
+    let r_squared = archived_fit.r_squared_log_space.map_or_else(
+        || format!("undefined ({:?})", archived_fit.r_squared_status),
+        |value| format!("{value:.6} ({:?})", archived_fit.r_squared_status),
+    );
     let summary = format!(
         "Sources: iso-500, iso-600 | Physical stage: first-order stage | N=2 | T=[500.000, 600.000] K | R²(log k)={r_squared}"
     );
@@ -317,12 +319,14 @@ fn archived_arrhenius_plot_survives_typed_open_and_uses_historical_sources() {
         harness.get_by_label("Show archived Arrhenius plot").click();
         harness.run();
 
-        assert!(harness
-            .state()
-            .app
-            .kinetic_methods_state
-            .coefficients_archive_plot_result_id
-            .is_some());
+        assert!(
+            harness
+                .state()
+                .app
+                .kinetic_methods_state
+                .coefficients_archive_plot_result_id
+                .is_some()
+        );
         harness
             .get_by_label("Archived Arrhenius plot")
             .scroll_to_me();
@@ -554,17 +558,20 @@ fn coefficients_table_renders_multiple_parameters_and_series_sources() {
             .get_by_label("Settings: grid=coarse-to-fine, input_columns=conversion=eta; conversion_rate=deta_dt; temperature=temperature")
             .rect();
         let _inputs = harness
-            .get_by_label("Inputs: conversion=eta; conversion_rate=deta_dt; temperature=temperature")
+            .get_by_label(
+                "Inputs: conversion=eta; conversion_rate=deta_dt; temperature=temperature",
+            )
             .rect();
         let _arrhenius_blocker = harness
-            .get_by_label("Not available as Arrhenius input: no coefficient is typed as a rate constant.")
+            .get_by_label(
+                "Not available as Arrhenius input: no coefficient is typed as a rate constant.",
+            )
             .rect();
         let _diagnostics = harness.get_by_label("Diagnostics: R2=9.800000e-1 1").rect();
         let _m = harness.get_by_label("m").rect();
         let _n = harness.get_by_label("n").rect();
-        let kissinger = harness.get_by_label(
-            "result-3 | beta-1, beta-2 | Kissinger | Peak-temperature regression",
-        );
+        let kissinger = harness
+            .get_by_label("result-3 | beta-1, beta-2 | Kissinger | Peak-temperature regression");
         kissinger.scroll_to_me();
         harness.run();
         harness
@@ -689,9 +696,11 @@ fn arrhenius_selection_uses_an_explicit_rate_component_not_a_dec_exp_model_name(
             .get_by_label("Select result-3 · p · component 1")
             .click();
         harness.run();
-        assert!(harness
-            .query_by_label("Select result-1 · custom · un-staged")
-            .is_none());
+        assert!(
+            harness
+                .query_by_label("Select result-1 · custom · un-staged")
+                .is_none()
+        );
         harness
             .get_by_label("Select result-2 · k · component 2")
             .click();
@@ -843,12 +852,16 @@ fn kissinger_and_sublimation_results_are_explicitly_saved_to_the_series_catalog(
             .analysis_results()
             .records();
         assert_eq!(records.len(), 2);
-        assert!(records
-            .iter()
-            .any(|record| record.source_experiment_id.as_deref() == Some("ramp-series")));
-        assert!(records
-            .iter()
-            .any(|record| record.source_experiment_id.as_deref() == Some("exp-500")));
+        assert!(
+            records
+                .iter()
+                .any(|record| record.source_experiment_id.as_deref() == Some("ramp-series"))
+        );
+        assert!(
+            records
+                .iter()
+                .any(|record| record.source_experiment_id.as_deref() == Some("exp-500"))
+        );
         assert!(harness.state().app.model.series.document_revision() > 0);
     });
 }
@@ -1013,12 +1026,14 @@ fn kissinger_calculate_save_open_keeps_actual_ea_and_source_identity() {
     harness.get_by_label("Save Kissinger result").click();
     harness.run();
     assert!(harness.query_by_label("Save Kissinger result").is_none());
-    assert!(harness
-        .state()
-        .app
-        .kinetic_methods_state
-        .kissinger_pending_result
-        .is_none());
+    assert!(
+        harness
+            .state()
+            .app
+            .kinetic_methods_state
+            .kissinger_pending_result
+            .is_none()
+    );
     let restored = assert_typed_save_open(&harness.state().app.model, "Kissinger", ids.len());
     let AnalysisResultKind::ParameterSet(restored_set) = restored.kind else {
         panic!("expected restored Kissinger parameters");
@@ -1090,32 +1105,38 @@ fn sublimation_calculate_save_open_keeps_actual_fit_range_and_source_identity() 
     harness.run();
     harness.get_by_label("Publish fitted rate column").click();
     harness.run();
-    assert!(harness
-        .state()
-        .app
-        .kinetic_methods_state
-        .sublimation_status
-        .starts_with("Error:"));
-    assert!(harness
-        .state()
-        .app
-        .kinetic_methods_state
-        .sublimation_pending_result
-        .is_some());
-    assert!(harness
-        .state()
-        .app
-        .model
-        .series
-        .get_experiment_by_id(&id)
-        .unwrap()
-        .dataset
-        .frame
-        .clone()
-        .collect()
-        .unwrap()
-        .column("fitted_sublim_rate")
-        .is_err());
+    assert!(
+        harness
+            .state()
+            .app
+            .kinetic_methods_state
+            .sublimation_status
+            .starts_with("Error:")
+    );
+    assert!(
+        harness
+            .state()
+            .app
+            .kinetic_methods_state
+            .sublimation_pending_result
+            .is_some()
+    );
+    assert!(
+        harness
+            .state()
+            .app
+            .model
+            .series
+            .get_experiment_by_id(&id)
+            .unwrap()
+            .dataset
+            .frame
+            .clone()
+            .collect()
+            .unwrap()
+            .column("fitted_sublim_rate")
+            .is_err()
+    );
 
     harness
         .state_mut()
@@ -1132,23 +1153,35 @@ fn sublimation_calculate_save_open_keeps_actual_fit_range_and_source_identity() 
         .series
         .get_experiment_by_id(&id)
         .unwrap();
-    assert!(experiment
-        .dataset
-        .schema
-        .columns
-        .contains_key("fitted_rate_interval_a"));
-    assert_eq!(harness.state().app.model.plots.iter().filter(|plot| {
-        plot.experiment_id == id && plot.y_name == "fitted_rate_interval_a"
-    }).count(), 1);
+    assert!(
+        experiment
+            .dataset
+            .schema
+            .columns
+            .contains_key("fitted_rate_interval_a")
+    );
+    assert_eq!(
+        harness
+            .state()
+            .app
+            .model
+            .plots
+            .iter()
+            .filter(|plot| { plot.experiment_id == id && plot.y_name == "fitted_rate_interval_a" })
+            .count(),
+        1
+    );
 
     harness.get_by_label("Save sublimation result").click();
     harness.run();
-        assert!(harness.query_by_label("Save sublimation result").is_none());
-        assert!(harness
+    assert!(harness.query_by_label("Save sublimation result").is_none());
+    assert!(
+        harness
             .state()
             .app
             .kinetic_methods_state
             .sublimation_pending_result
-            .is_none());
+            .is_none()
+    );
     assert_typed_save_open(&harness.state().app.model, "Sublimation diagnosis", 1);
 }

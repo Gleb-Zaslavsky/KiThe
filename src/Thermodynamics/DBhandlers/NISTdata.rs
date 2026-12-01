@@ -287,6 +287,32 @@ pub struct NISTdata {
 }
 
 impl NISTdata {
+    /// Reads only the temperature bounds from a serialized NIST record.
+    ///
+    /// Candidate discovery uses this lightweight path to avoid constructing a
+    /// thermochemistry handler and parsing coefficient tables for every
+    /// catalog record. Full validation remains the responsibility of
+    /// `from_serde` and `parse_coefficients` before a record is used.
+    pub fn temperature_intervals_from_payload(data: &Value) -> Option<Vec<(f64, f64)>> {
+        let intervals = data
+            .get("T")?
+            .as_array()?
+            .iter()
+            .map(|interval| {
+                let bounds = interval.as_array()?;
+                if bounds.len() != 2 {
+                    return None;
+                }
+                Some((bounds[0].as_f64()?, bounds[1].as_f64()?))
+            })
+            .collect::<Option<Vec<_>>>()?;
+        (!intervals.is_empty()
+            && intervals.iter().all(|(lower, upper)| {
+                lower.is_finite() && upper.is_finite() && *lower > 0.0 && lower <= upper
+            }))
+        .then_some(intervals)
+    }
+
     pub fn new() -> Self {
         let input = NistInput::new();
         Self {
@@ -1017,6 +1043,19 @@ impl ThermoCalculator for NISTdata {
             return Err(ThermoError::InvalidTemperatureRange);
         }
         Ok(bounds)
+    }
+
+    fn valid_temperature_intervals(&self) -> Result<Vec<(f64, f64)>, ThermoError> {
+        let mut intervals: Vec<_> = self.coeffs_map.values().map(|coeffs| coeffs.T).collect();
+        intervals.sort_by(|left, right| left.0.total_cmp(&right.0));
+        if intervals.is_empty()
+            || intervals.iter().any(|(lower, upper)| {
+                !lower.is_finite() || !upper.is_finite() || *lower <= 0.0 || lower > upper
+            })
+        {
+            return Err(ThermoError::InvalidTemperatureRange);
+        }
+        Ok(intervals)
     }
 }
 

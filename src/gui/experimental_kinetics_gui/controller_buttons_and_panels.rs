@@ -201,12 +201,7 @@ impl TopDropDownMenues {
         ui.separator();
         mathematics.show_windows(ui.ctx(), model);
         // Show any open Kinetic Methods windows
-        let _ = KineticMethods::show_windows(
-            ui,
-            model,
-            kinetic_methods,
-            new_experiment_dialog,
-        );
+        let _ = KineticMethods::show_windows(ui, model, kinetic_methods, new_experiment_dialog);
     }
 
     fn menu_button_with_shortcut(
@@ -3677,8 +3672,17 @@ mod tests {
 
         assert_eq!(std::fs::read(&document_path).unwrap(), original);
         assert!(dialog.pending_file_write.is_none());
-        assert!(dialog.last_error.as_deref().unwrap().contains("cannot overwrite"));
-        assert_eq!(dialog.current_document_path.as_deref(), Some(document_path.as_path()));
+        assert!(
+            dialog
+                .last_error
+                .as_deref()
+                .unwrap()
+                .contains("cannot overwrite")
+        );
+        assert_eq!(
+            dialog.current_document_path.as_deref(),
+            Some(document_path.as_path())
+        );
     }
 
     #[test]
@@ -3697,17 +3701,26 @@ mod tests {
 
         dialog.export_coefficient_table(&mut model, output.into());
 
-        assert_eq!(std::fs::read_to_string(&export_path).unwrap(), "previous contents");
+        assert_eq!(
+            std::fs::read_to_string(&export_path).unwrap(),
+            "previous contents"
+        );
         assert!(dialog.pending_file_write.is_some());
         dialog.pending_file_write = None;
-        assert_eq!(std::fs::read_to_string(&export_path).unwrap(), "previous contents");
+        assert_eq!(
+            std::fs::read_to_string(&export_path).unwrap(),
+            "previous contents"
+        );
 
         dialog.test_next_save_file = Some(export_path.clone());
         dialog.export_coefficient_table(&mut model, output.into());
         dialog.confirm_pending_file_write(&mut model);
 
         assert_eq!(std::fs::read_to_string(&export_path).unwrap(), output);
-        assert_eq!(dialog.current_document_path.as_deref(), Some(document_path.as_path()));
+        assert_eq!(
+            dialog.current_document_path.as_deref(),
+            Some(document_path.as_path())
+        );
         assert!(dialog.last_error.is_none());
     }
 

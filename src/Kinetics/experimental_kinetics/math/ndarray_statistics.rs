@@ -752,7 +752,10 @@ pub fn filter_quality_from_segments(
         filtered_values.extend_from_slice(filtered);
         raw_d1.extend(raw.windows(2).map(|pair| pair[1] - pair[0]));
         filtered_d1.extend(filtered.windows(2).map(|pair| pair[1] - pair[0]));
-        raw_d2.extend(raw.windows(3).map(|triple| triple[2] - 2.0 * triple[1] + triple[0]));
+        raw_d2.extend(
+            raw.windows(3)
+                .map(|triple| triple[2] - 2.0 * triple[1] + triple[0]),
+        );
         filtered_d2.extend(
             filtered
                 .windows(3)

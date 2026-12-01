@@ -114,32 +114,35 @@ mod error_handling_tests {
     }
 
     #[test]
-    fn test_nist_fallback_failure_preserves_source() {
+    fn live_nist_fallback_failure_preserves_typed_source() {
         let mut subs_data = SubsData::new();
         subs_data.substances = vec!["bad name".to_string()];
         subs_data.set_library_priority("NASA_gas".to_string(), LibraryPriority::Priority);
+        subs_data.set_substance_physical_state("bad name".to_string(), Phases::Gas);
         subs_data.insert_not_found_if_absent("bad name");
 
-        let result = subs_data.if_not_found_go_NIST();
+        let result = subs_data.if_not_found_go_nist(NistFallbackPolicy::ExactRequestedState);
         let error = result.expect_err("the invalid NIST query should fail");
 
-        let source = error
-            .source()
-            .expect("NIST fallback failures should preserve the nested source");
+        assert!(matches!(
+            &error,
+            SubsDataError::NistRetrievalFailed { substance, .. } if substance == "bad name"
+        ));
         assert!(
-            source.to_string().contains("Failed to retrieve NIST data"),
-            "unexpected NIST fallback source: {}",
-            source
+            error.source().is_some(),
+            "returned error keeps source chain"
         );
-        assert!(
-            source
-                .source()
-                .expect("the wrapped NIST error should remain accessible")
-                .to_string()
-                .contains("Substance not found"),
-            "unexpected nested NIST source: {}",
-            source
-        );
+        let state = subs_data
+            .get_substance_search_state("bad name")
+            .expect("failed lookup remains inspectable");
+        let stored_error = state
+            .nist_fallback_error(crate::Thermodynamics::User_substances::WhatIsFound::Thermo)
+            .expect("failed record retains its typed error");
+        assert!(matches!(
+            stored_error,
+            SubsDataError::NistRetrievalFailed { substance, .. } if substance == "bad name"
+        ));
+        assert!(stored_error.source().is_some());
     }
 
     #[test]

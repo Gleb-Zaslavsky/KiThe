@@ -20,6 +20,8 @@ use crate::Thermodynamics::User_substances2::SearchSummaryReport;
 use crate::Thermodynamics::phase_layout::{PhaseId, SystemLayout};
 use crate::Thermodynamics::physical_state::NistFallbackPolicy;
 use crate::Thermodynamics::physical_state::PhysicalState;
+use tabled::settings::Style;
+use tabled::{Table, Tabled};
 
 use super::SubstanceSystemFactoryError;
 
@@ -245,6 +247,47 @@ impl ResolvedPhaseSystemReport {
     /// Finds lookup provenance for one phase identity.
     pub fn phase(&self, phase: &PhaseId) -> Option<&PhaseResolutionSummary> {
         self.phases.iter().find(|summary| summary.phase == *phase)
+    }
+
+    /// Renders the resolved source records and property-level lookup states.
+    pub fn render_table(&self) -> String {
+        #[derive(Tabled)]
+        struct Row {
+            phase: String,
+            substance: String,
+            property: String,
+            state: String,
+            library: String,
+            record_key: String,
+            priority: String,
+            calculator: String,
+        }
+
+        let rows = self
+            .phases
+            .iter()
+            .flat_map(|phase| {
+                phase.search.rows().iter().map(|search| Row {
+                    phase: format!("{:?}", phase.phase),
+                    substance: search.substance().to_string(),
+                    property: search.property().to_string(),
+                    state: search.state().to_string(),
+                    library: search.library().to_string(),
+                    record_key: search.record_key().to_string(),
+                    priority: search.priority().to_string(),
+                    calculator: search.calculator().to_string(),
+                })
+            })
+            .collect::<Vec<_>>();
+        let fallback = if self.nist_fallback_policy.enabled() {
+            format!("enabled ({:?})", self.nist_fallback_policy)
+        } else {
+            "disabled".to_string()
+        };
+        format!(
+            "Resolved phase thermochemistry; NIST fallback={fallback}\nPending means the property was not queried, not that a record is missing.\n{}",
+            Table::new(rows).with(Style::modern_rounded())
+        )
     }
 }
 

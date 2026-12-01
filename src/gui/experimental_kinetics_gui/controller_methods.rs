@@ -2,13 +2,13 @@
 //!
 //! Each menu item opens a dedicated popup window for a kinetic-analysis workflow.
 
-use crate::gui::experimental_kinetics_gui::controller_buttons_and_panels::NewExperimentDialogState;
-use crate::gui::experimental_kinetics_gui::help_view::contextual_help_link;
-use crate::gui::experimental_kinetics_gui::model::{PlotModel, TGAGUIError};
 use crate::Kinetics::experimental_kinetics::analysis_results::{
-    fit_arrhenius, AnalysisRange, AnalysisResultKind, AnalysisResultRecord, AnalysisSourceRef,
-    ArrheniusPoint, CoefficientValue, ParameterSetRecord,
+    AnalysisRange, AnalysisResultKind, AnalysisResultRecord, AnalysisSourceRef, ArrheniusPoint,
+    CoefficientValue, ParameterSetRecord, fit_arrhenius,
 };
+use crate::Kinetics::experimental_kinetics::experiment_series_main::TGASeries;
+use crate::Kinetics::experimental_kinetics::kinetic_methods::KineticMethod;
+use crate::Kinetics::experimental_kinetics::kinetic_methods::Kissinger::Kissinger;
 use crate::Kinetics::experimental_kinetics::kinetic_methods::combined::CombinedKineticAnalysis;
 use crate::Kinetics::experimental_kinetics::kinetic_methods::is_this_a_sublimation::{
     IsThisASublimationResult, SublimationMethod, SublimationResult,
@@ -16,14 +16,15 @@ use crate::Kinetics::experimental_kinetics::kinetic_methods::is_this_a_sublimati
 use crate::Kinetics::experimental_kinetics::kinetic_methods::isoconversion::{
     IsoconversionalKineticMethod, IsoconversionalMethod,
 };
-use crate::Kinetics::experimental_kinetics::kinetic_methods::KineticMethod;
-use crate::Kinetics::experimental_kinetics::kinetic_methods::Kissinger::Kissinger;
 use crate::Kinetics::experimental_kinetics::math::fitting::{
-    evaluate_fit_batch, CustomFitBackend, CustomFitDefinition, CustomVarProBasis, FitColumnRequest,
-    FitColumnResult, FitColumnSession, FitEvaluationMode, FittedEvaluationBatch, FittingModelName,
+    CustomFitBackend, CustomFitDefinition, CustomVarProBasis, FitColumnRequest, FitColumnResult,
+    FitColumnSession, FitEvaluationMode, FittedEvaluationBatch, FittingModelName,
+    evaluate_fit_batch,
 };
 use crate::Kinetics::experimental_kinetics::one_experiment_dataset::TGADomainError;
-use crate::Kinetics::experimental_kinetics::experiment_series_main::TGASeries;
+use crate::gui::experimental_kinetics_gui::controller_buttons_and_panels::NewExperimentDialogState;
+use crate::gui::experimental_kinetics_gui::help_view::contextual_help_link;
+use crate::gui::experimental_kinetics_gui::model::{PlotModel, TGAGUIError};
 use eframe::egui;
 use std::collections::HashSet;
 
@@ -354,11 +355,9 @@ mod document_lifecycle_tests {
         let original = state.combined_pending_result.clone();
         let mut series = TGASeries::new();
 
-        let error = KineticMethods::accept_pending_result(
-            &mut series,
-            &mut state.combined_pending_result,
-        )
-        .unwrap_err();
+        let error =
+            KineticMethods::accept_pending_result(&mut series, &mut state.combined_pending_result)
+                .unwrap_err();
 
         assert!(error.contains("missing-parent"));
         assert_eq!(state.combined_pending_result, original);
@@ -371,11 +370,8 @@ mod document_lifecycle_tests {
             .parent_result_ids
             .clear();
         assert_eq!(
-            KineticMethods::accept_pending_result(
-                &mut series,
-                &mut state.combined_pending_result,
-            )
-            .unwrap(),
+            KineticMethods::accept_pending_result(&mut series, &mut state.combined_pending_result,)
+                .unwrap(),
             "pending"
         );
         assert!(state.combined_pending_result.is_none());
@@ -385,11 +381,9 @@ mod document_lifecycle_tests {
     #[test]
     fn replacing_document_clears_saved_fit_session_markers() {
         let mut state = KineticMethodsWindowState::default();
-        state.fit_saved_session_keys.insert((
-            "old-exp".into(),
-            "time".into(),
-            "mass".into(),
-        ));
+        state
+            .fit_saved_session_keys
+            .insert(("old-exp".into(), "time".into(), "mass".into()));
 
         state.on_document_replaced();
 

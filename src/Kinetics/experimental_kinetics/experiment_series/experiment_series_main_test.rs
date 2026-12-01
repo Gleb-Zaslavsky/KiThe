@@ -203,27 +203,31 @@ mod tests {
         series
             .rename_column("a", "temperature", "temperature_renamed")
             .unwrap();
-        assert!(series
-            .get_experiment_by_id("a")
-            .unwrap()
-            .dataset
-            .schema
-            .columns
-            .contains_key("temperature_renamed"));
+        assert!(
+            series
+                .get_experiment_by_id("a")
+                .unwrap()
+                .dataset
+                .schema
+                .columns
+                .contains_key("temperature_renamed")
+        );
 
         series.undo_last("a").unwrap();
         let exp = series.get_experiment_by_id("a").unwrap();
         assert!(exp.dataset.schema.columns.contains_key("temperature"));
-        assert!(!exp
-            .dataset
-            .schema
-            .columns
-            .contains_key("temperature_renamed"));
-        assert!(exp
-            .dataset
-            .history_of_operations
-            .feed_text()
-            .contains("undo_last"));
+        assert!(
+            !exp.dataset
+                .schema
+                .columns
+                .contains_key("temperature_renamed")
+        );
+        assert!(
+            exp.dataset
+                .history_of_operations
+                .feed_text()
+                .contains("undo_last")
+        );
     }
 
     #[test]
@@ -341,14 +345,16 @@ mod tests {
                 .len(),
             original_history
         );
-        assert!(unchanged
-            .dataset
-            .frame
-            .clone()
-            .collect()
-            .unwrap()
-            .column("partial_column")
-            .is_err());
+        assert!(
+            unchanged
+                .dataset
+                .frame
+                .clone()
+                .collect()
+                .unwrap()
+                .column("partial_column")
+                .is_err()
+        );
     }
 
     #[test]
@@ -480,11 +486,13 @@ mod tests {
                 .abs()
                 < 1e-12
         );
-        assert!(series
-            .get_experiment_by_id("ops")
-            .unwrap()
-            .dataset
-            .can_undo());
+        assert!(
+            series
+                .get_experiment_by_id("ops")
+                .unwrap()
+                .dataset
+                .can_undo()
+        );
         series.undo_last("ops").unwrap();
 
         series.filter_rows("ops", col("time").lt(lit(0.5))).unwrap();
@@ -690,13 +698,24 @@ mod tests {
             .apply_golden_pipeline("gapped_source", golden_cfg(true, false))
             .unwrap();
 
-        let output = series.get_experiment_by_id("proceeded_gapped_source").unwrap();
+        let output = series
+            .get_experiment_by_id("proceeded_gapped_source")
+            .unwrap();
         let output_frame = output.dataset.frame.clone().collect().unwrap();
         assert!(output_frame.height() > 0);
-        assert!(output_frame.height() < 300, "rate edge nulls should be removed together");
+        assert!(
+            output_frame.height() < 300,
+            "rate edge nulls should be removed together"
+        );
         assert!(output_frame.column("time_splined").unwrap().null_count() == 0);
         assert!(output_frame.column("lsq_spline_mass").unwrap().null_count() == 0);
-        assert!(output_frame.column("lsq_spline_alpha").unwrap().null_count() == 0);
+        assert!(
+            output_frame
+                .column("lsq_spline_alpha")
+                .unwrap()
+                .null_count()
+                == 0
+        );
         assert!(output_frame.column("lsq_spline_eta").unwrap().null_count() == 0);
         assert!(output_frame.column("dalpha_dt").unwrap().null_count() == 0);
         assert!(output_frame.column("deta_dt").unwrap().null_count() == 0);
@@ -763,13 +782,15 @@ mod tests {
                 .len(),
             source_history
         );
-        assert!(series
-            .get_experiment_by_id("exp1")
-            .unwrap()
-            .dataset
-            .schema
-            .eta
-            .is_none());
+        assert!(
+            series
+                .get_experiment_by_id("exp1")
+                .unwrap()
+                .dataset
+                .schema
+                .eta
+                .is_none()
+        );
     }
 
     #[test]
@@ -881,11 +902,12 @@ mod tests {
             exp.meta.resolved_thermal_mode(),
             ExperimentThermalMode::Isothermal
         );
-        assert!(exp
-            .dataset
-            .history_of_operations
-            .feed_text()
-            .contains("from_csv_series"));
+        assert!(
+            exp.dataset
+                .history_of_operations
+                .feed_text()
+                .contains("from_csv_series")
+        );
         assert_eq!(
             exp.dataset.schema.columns.get("time").unwrap().unit,
             Unit::Minute
@@ -1009,10 +1031,12 @@ mod tests {
             legacy_dataset.schema.columns["fit_curve"].origin,
             ColumnOrigin::NumericDerived
         );
-        assert!(legacy_dataset.schema.columns["fit_curve"]
-            .provenance
-            .feed_text()
-            .contains("legacy series csv"));
+        assert!(
+            legacy_dataset.schema.columns["fit_curve"]
+                .provenance
+                .feed_text()
+                .contains("legacy series csv")
+        );
 
         let no_version = content
             .lines()
@@ -1262,13 +1286,17 @@ mod tests {
             restored_fit.parent_fit_ids[0]
         );
         assert_eq!(restored_fit.selected_components[0].source_rate_unit, "h^-1");
-        assert!(restored
-            .analysis_results()
-            .get(&restored_fit.parent_fit_ids[0])
-            .is_some());
-        assert!(std::fs::read_to_string(path.path())
-            .unwrap()
-            .contains("# format_version=7"));
+        assert!(
+            restored
+                .analysis_results()
+                .get(&restored_fit.parent_fit_ids[0])
+                .is_some()
+        );
+        assert!(
+            std::fs::read_to_string(path.path())
+                .unwrap()
+                .contains("# format_version=7")
+        );
     }
 
     #[test]
@@ -1655,9 +1683,11 @@ mod tests {
         assert_eq!(provenance.steps.len(), 2);
         assert_eq!(provenance.steps[1].input_columns, vec!["mass"]);
         assert_eq!(provenance.steps[1].output_column, "rolling_mass");
-        assert!(restored_dataset
-            .column_provenance_text("rolling_mass")
-            .unwrap()
-            .contains("rolling_mean(window=2)"));
+        assert!(
+            restored_dataset
+                .column_provenance_text("rolling_mass")
+                .unwrap()
+                .contains("rolling_mean(window=2)")
+        );
     }
 }

@@ -1938,7 +1938,13 @@ mod tests {
                 state.app.kinetic_methods_state.sublimation_status
             );
             assert!(state.app.kinetic_methods_state.sublimation_ea_kj.is_some());
-            assert!(state.app.kinetic_methods_state.sublimation_pending_rates.is_some());
+            assert!(
+                state
+                    .app
+                    .kinetic_methods_state
+                    .sublimation_pending_rates
+                    .is_some()
+            );
             assert!(
                 state
                     .app
@@ -1947,24 +1953,28 @@ mod tests {
                     .unwrap()
                     .contains(&"deta_dt".to_string())
             );
-            assert!(!state
-                .app
-                .model
-                .list_of_columns(&selected_id)
-                .unwrap()
-                .contains(&"fitted_sublim_rate".to_string()));
+            assert!(
+                !state
+                    .app
+                    .model
+                    .list_of_columns(&selected_id)
+                    .unwrap()
+                    .contains(&"fitted_sublim_rate".to_string())
+            );
 
             harness.get_by_label("New rate column:");
             harness.get_by_label("Publish fitted rate column").click();
             harness.run();
 
             let state = harness.state();
-            assert!(state
-                .app
-                .model
-                .list_of_columns(&selected_id)
-                .unwrap()
-                .contains(&"fitted_sublim_rate".to_string()));
+            assert!(
+                state
+                    .app
+                    .model
+                    .list_of_columns(&selected_id)
+                    .unwrap()
+                    .contains(&"fitted_sublim_rate".to_string())
+            );
             let selected_dataset = &state
                 .app
                 .model
@@ -2022,10 +2032,8 @@ mod tests {
         model.create_points_for_curve(&selected_id).unwrap();
         model.select_curve(model.plots.len() - 1);
         model.plots.last_mut().unwrap().highlighted = true;
-        model.interaction.selection_rect = Some(SelectionRect::new(
-            [selected_min, 0.0],
-            [selected_max, 1.0],
-        ));
+        model.interaction.selection_rect =
+            Some(SelectionRect::new([selected_min, 0.0], [selected_max, 1.0]));
 
         let mut app = PlotApp::for_testing(model);
         app.kinetic_methods_state.sublimation_check_open = true;
@@ -2059,18 +2067,22 @@ mod tests {
             assert_eq!(range.axis, "conversion");
             assert!((range.start - selected_min).abs() < 1e-10);
             assert!((range.end - selected_max).abs() < 1e-10);
-            assert!(state
-                .app
-                .model
-                .list_of_columns(&selected_id)
-                .unwrap()
-                .contains(&"deta_dt".to_string()));
-            assert!(!state
-                .app
-                .model
-                .list_of_columns(&selected_id)
-                .unwrap()
-                .contains(&"fitted_sublim_rate".to_string()));
+            assert!(
+                state
+                    .app
+                    .model
+                    .list_of_columns(&selected_id)
+                    .unwrap()
+                    .contains(&"deta_dt".to_string())
+            );
+            assert!(
+                !state
+                    .app
+                    .model
+                    .list_of_columns(&selected_id)
+                    .unwrap()
+                    .contains(&"fitted_sublim_rate".to_string())
+            );
         });
     }
 
@@ -2828,16 +2840,20 @@ mod tests {
                     .fit_model_status
                     .starts_with("Fit added '")
             );
-            assert!(state
-                .app
-                .kinetic_methods_state
-                .fit_model_status
-                .contains("used pairs:"));
-            assert!(state
-                .app
-                .kinetic_methods_state
-                .fit_model_status
-                .contains("source rows with null inputs:"));
+            assert!(
+                state
+                    .app
+                    .kinetic_methods_state
+                    .fit_model_status
+                    .contains("used pairs:")
+            );
+            assert!(
+                state
+                    .app
+                    .kinetic_methods_state
+                    .fit_model_status
+                    .contains("source rows with null inputs:")
+            );
 
             let model = &state.app.model;
             let experiment = model.series.get_experiment_by_id("fit_workflow").unwrap();
@@ -3197,18 +3213,20 @@ mod tests {
         model
             .sg_filter_column_for_selected_as("T", 5, 2, 0, 1.0, Some("sg_T"))
             .expect("failed to prepare a quality report");
-        assert!(model
-            .series
-            .get_experiment_by_id("column_details_test")
-            .unwrap()
-            .dataset
-            .column_provenance("sg_T")
-            .unwrap()
-            .steps
-            .last()
-            .unwrap()
-            .coverage
-            .is_some());
+        assert!(
+            model
+                .series
+                .get_experiment_by_id("column_details_test")
+                .unwrap()
+                .dataset
+                .column_provenance("sg_T")
+                .unwrap()
+                .steps
+                .last()
+                .unwrap()
+                .coverage
+                .is_some()
+        );
         let app = PlotApp::for_testing(model);
         with_plot_app_state_harness(app, |harness| {
             harness.set_size(egui::vec2(1400.0, 1000.0));

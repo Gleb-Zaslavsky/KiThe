@@ -8,6 +8,9 @@
 //! `SubsData` or the repository.
 
 use crate::Thermodynamics::ChemEquilibrium::equilibrium_element_inventory::ElementInventory;
+use crate::Thermodynamics::DBhandlers::{
+    NASAdata::NASAdata, NISTdata::NISTdata, thermo_api::temperature_intervals_cover_range,
+};
 use crate::Thermodynamics::User_PhaseOrSolution::{
     PhaseModel, PhaseSpec, SubstanceSystemFactoryError, SubstanceSystemSpec,
 };
@@ -18,6 +21,8 @@ use serde_json::Value;
 use std::collections::{HashMap, HashSet};
 use std::fmt;
 use std::sync::Arc;
+use tabled::settings::Style;
+use tabled::{Table, Tabled};
 
 /// A requested temperature interval for candidate screening.
 #[derive(Debug, Clone, Copy, PartialEq)]
@@ -49,7 +54,7 @@ impl CandidateTemperatureRange {
 /// How much temperature metadata was available in a catalog record.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum CandidateTemperatureSupport {
-    /// At least one stored coefficient interval covers the requested range.
+    /// The union of the stored coefficient intervals covers the requested range.
     Supported,
     /// Stored intervals exist, but none covers the requested range.
     Unsupported,
@@ -62,7 +67,7 @@ pub enum CandidateTemperatureSupport {
 #[derive(Debug, Clone, PartialEq)]
 pub struct EquilibriumCandidatePolicy {
     element_mode: ElementSearchMode,
-    library_preference: Vec<String>,
+    allowed_libraries: Vec<String>,
     physical_states: Option<Vec<PhysicalState>>,
     temperature_range: Option<CandidateTemperatureRange>,
     max_candidates: Option<usize>,
@@ -72,7 +77,7 @@ impl Default for EquilibriumCandidatePolicy {
     fn default() -> Self {
         Self {
             element_mode: ElementSearchMode::SubsetOf,
-            library_preference: Vec::new(),
+            allowed_libraries: Vec::new(),
             physical_states: None,
             temperature_range: None,
             max_candidates: None,
@@ -88,8 +93,10 @@ impl EquilibriumCandidatePolicy {
         }
     }
 
-    pub fn with_library_preference(mut self, libraries: Vec<String>) -> Self {
-        self.library_preference = libraries;
+    /// Restricts candidate discovery to these local libraries, in deterministic
+    /// search order. This is an allowlist, not a soft preference.
+    pub fn with_allowed_libraries(mut self, libraries: Vec<String>) -> Self {
+        self.allowed_libraries = libraries;
         self
     }
 
@@ -121,8 +128,8 @@ impl EquilibriumCandidatePolicy {
         self.element_mode
     }
 
-    pub fn library_preference(&self) -> &[String] {
-        &self.library_preference
+    pub fn allowed_libraries(&self) -> &[String] {
+        &self.allowed_libraries
     }
 
     pub fn physical_states(&self) -> Option<&[PhysicalState]> {
@@ -171,6 +178,36 @@ impl CandidateRejection {
     }
 }
 
+/// Indexed element-query coverage for one requested element.
+///
+/// This describes entries present in the element index, not a full audit of
+/// thermochemistry payloads that may be absent from that index.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct CandidateElementIndexCoverage {
+    element: String,
+    indexed_pair_count: usize,
+    indexed_libraries: Vec<String>,
+    libraries_without_indexed_pairs: Vec<String>,
+}
+
+impl CandidateElementIndexCoverage {
+    pub fn element(&self) -> &str {
+        &self.element
+    }
+
+    pub fn indexed_pair_count(&self) -> usize {
+        self.indexed_pair_count
+    }
+
+    pub fn indexed_libraries(&self) -> &[String] {
+        &self.indexed_libraries
+    }
+
+    pub fn libraries_without_indexed_pairs(&self) -> &[String] {
+        &self.libraries_without_indexed_pairs
+    }
+}
+
 /// A record that passed the candidate policy and can be used to construct a
 /// `PhaseSpec`/lookup request.
 #[derive(Debug, Clone, PartialEq)]
@@ -181,6 +218,7 @@ pub struct EquilibriumCandidate {
     physical_state: Option<PhysicalState>,
     elements: Vec<String>,
     temperature_support: CandidateTemperatureSupport,
+    temperature_intervals: Vec<(f64, f64)>,
     library_rank: usize,
 }
 
@@ -209,6 +247,13 @@ impl EquilibriumCandidate {
         self.temperature_support
     }
 
+    /// Coefficient intervals found in the selected record when a temperature
+    /// range was screened. Empty means the schema exposed no recognized range
+    /// or no range was requested.
+    pub fn temperature_intervals(&self) -> &[(f64, f64)] {
+        &self.temperature_intervals
+    }
+
     pub fn library_rank(&self) -> usize {
         self.library_rank
     }
@@ -219,6 +264,7 @@ impl EquilibriumCandidate {
 pub struct EquilibriumCandidateSelectionReport {
     requested_elements: Vec<String>,
     policy: EquilibriumCandidatePolicy,
+    index_coverage: Vec<CandidateElementIndexCoverage>,
     selected: Vec<EquilibriumCandidate>,
     rejected: Vec<CandidateRejection>,
     truncated: bool,
@@ -259,6 +305,10 @@ impl EquilibriumCandidateSelectionReport {
         &self.policy
     }
 
+    pub fn index_coverage(&self) -> &[CandidateElementIndexCoverage] {
+        &self.index_coverage
+    }
+
     pub fn selected(&self) -> &[EquilibriumCandidate] {
         &self.selected
     }
@@ -271,6 +321,168 @@ impl EquilibriumCandidateSelectionReport {
     pub fn is_truncated(&self) -> bool {
         self.truncated
     }
+
+    /// Renders the policy, index coverage, selected sources, and rejections.
+    pub fn render_table(&self) -> String {
+        let policy = &self.policy;
+        let libraries = if policy.allowed_libraries().is_empty() {
+            "repository thermochemistry order".to_string()
+        } else {
+            policy.allowed_libraries().join(", ")
+        };
+        let physical_states = policy
+            .physical_states()
+            .map(|states| format!("{states:?}"))
+            .unwrap_or_else(|| "any indexed state".to_string());
+        let temperature_range = policy
+            .temperature_range()
+            .map(|range| format!("{}..{} K", range.lower(), range.upper()))
+            .unwrap_or_else(|| "not requested".to_string());
+        let max_candidates = policy
+            .max_candidates()
+            .map(|limit| limit.to_string())
+            .unwrap_or_else(|| "unlimited".to_string());
+        let mut output = format!(
+            "Candidate selection: elements={:?}; mode={:?}; libraries={}; phases={}; temperature={}; max_candidates={}; selected={}; rejected={}; truncated={}",
+            self.requested_elements,
+            policy.element_mode(),
+            libraries,
+            physical_states,
+            temperature_range,
+            max_candidates,
+            self.selected.len(),
+            self.rejected.len(),
+            self.truncated,
+        );
+
+        #[derive(Tabled)]
+        struct IndexRow {
+            element: String,
+            indexed_pairs: usize,
+            indexed_libraries: String,
+            libraries_without_indexed_pairs: String,
+        }
+
+        let coverage_rows = self
+            .index_coverage
+            .iter()
+            .map(|coverage| IndexRow {
+                element: coverage.element.clone(),
+                indexed_pairs: coverage.indexed_pair_count,
+                indexed_libraries: display_or_dash(&coverage.indexed_libraries),
+                libraries_without_indexed_pairs: display_or_dash(
+                    &coverage.libraries_without_indexed_pairs,
+                ),
+            })
+            .collect::<Vec<_>>();
+        output.push_str("\nElement-index coverage (index entries only; not a payload audit):\n");
+        output.push_str(
+            &Table::new(coverage_rows)
+                .with(Style::modern_rounded())
+                .to_string(),
+        );
+
+        #[derive(Tabled)]
+        struct RecordRow {
+            outcome: String,
+            substance: String,
+            library: String,
+            record_key: String,
+            rank: String,
+            elements: String,
+            physical_state: String,
+            temperature_support: String,
+            coefficient_intervals: String,
+            reason: String,
+        }
+
+        #[derive(Tabled)]
+        struct RejectionSummaryRow {
+            reason: String,
+            records: usize,
+        }
+
+        let mut rejection_counts = std::collections::BTreeMap::<String, usize>::new();
+        for candidate in &self.rejected {
+            *rejection_counts
+                .entry(format!("{:?}", candidate.reason))
+                .or_default() += 1;
+        }
+        let rejection_summary = rejection_counts
+            .into_iter()
+            .map(|(reason, records)| RejectionSummaryRow { reason, records })
+            .collect::<Vec<_>>();
+        output.push_str("\nRejected candidates by reason:\n");
+        output.push_str(
+            &Table::new(rejection_summary)
+                .with(Style::modern_rounded())
+                .to_string(),
+        );
+
+        const REJECTION_DETAIL_LIMIT: usize = 20;
+        let visible_rejections = self.rejected.len().min(REJECTION_DETAIL_LIMIT);
+        let mut rows = Vec::with_capacity(self.selected.len() + visible_rejections);
+        rows.extend(self.selected.iter().map(|candidate| {
+            RecordRow {
+                outcome: "Selected".to_string(),
+                substance: candidate.substance.clone(),
+                library: candidate.library.clone(),
+                record_key: candidate.record_key.clone(),
+                rank: candidate.library_rank.to_string(),
+                elements: candidate.elements.join(", "),
+                physical_state: candidate
+                    .physical_state
+                    .map(|state| format!("{state:?}"))
+                    .unwrap_or_else(|| "unknown".to_string()),
+                temperature_support: format!("{:?}", candidate.temperature_support),
+                coefficient_intervals: display_intervals(&candidate.temperature_intervals),
+                reason: "-".to_string(),
+            }
+        }));
+        rows.extend(
+            self.rejected
+                .iter()
+                .take(visible_rejections)
+                .map(|candidate| RecordRow {
+                    outcome: "Rejected".to_string(),
+                    substance: candidate.substance.clone(),
+                    library: candidate.library.clone(),
+                    record_key: "-".to_string(),
+                    rank: "-".to_string(),
+                    elements: "-".to_string(),
+                    physical_state: "-".to_string(),
+                    temperature_support: "-".to_string(),
+                    coefficient_intervals: "-".to_string(),
+                    reason: format!("{:?}", candidate.reason),
+                }),
+        );
+        output.push_str(&format!(
+            "\nSelection decisions ({} of {} rejected details shown):\n",
+            visible_rejections,
+            self.rejected.len()
+        ));
+        output.push_str(&Table::new(rows).with(Style::modern_rounded()).to_string());
+        output
+    }
+}
+
+fn display_or_dash(values: &[String]) -> String {
+    if values.is_empty() {
+        "-".to_string()
+    } else {
+        values.join(", ")
+    }
+}
+
+fn display_intervals(intervals: &[(f64, f64)]) -> String {
+    if intervals.is_empty() {
+        return "-".to_string();
+    }
+    intervals
+        .iter()
+        .map(|(lower, upper)| format!("{lower}..{upper} K"))
+        .collect::<Vec<_>>()
+        .join(", ")
 }
 
 /// Explicit assignment of selected records to one physical phase.
@@ -568,6 +780,46 @@ impl EquilibriumCandidateSelector {
             }
         }
 
+        let mut indexed_pairs_by_element: HashMap<String, HashSet<(String, String)>> =
+            requested_elements
+                .iter()
+                .cloned()
+                .map(|element| (element, HashSet::new()))
+                .collect();
+        for ((library, substance), elements) in &element_sets {
+            for element in elements {
+                if let Some(indexed_pairs) = indexed_pairs_by_element.get_mut(element) {
+                    indexed_pairs.insert((library.clone(), substance.clone()));
+                }
+            }
+        }
+        let index_coverage = requested_elements
+            .iter()
+            .map(|element| {
+                let indexed_pairs = &indexed_pairs_by_element[element];
+                let indexed_libraries = libraries
+                    .iter()
+                    .filter(|library| {
+                        indexed_pairs
+                            .iter()
+                            .any(|(indexed_library, _)| indexed_library == *library)
+                    })
+                    .cloned()
+                    .collect::<Vec<_>>();
+                let libraries_without_indexed_pairs = libraries
+                    .iter()
+                    .filter(|library| !indexed_libraries.contains(library))
+                    .cloned()
+                    .collect();
+                CandidateElementIndexCoverage {
+                    element: element.clone(),
+                    indexed_pair_count: indexed_pairs.len(),
+                    indexed_libraries,
+                    libraries_without_indexed_pairs,
+                }
+            })
+            .collect::<Vec<_>>();
+
         let mut keys: Vec<_> = element_sets.keys().cloned().collect();
         keys.sort_by(|left, right| {
             library_ranks[&left.0]
@@ -626,12 +878,21 @@ impl EquilibriumCandidateSelector {
                 ));
                 continue;
             }
-            let support = temperature_support(data, policy.temperature_range());
+            let (support, intervals) =
+                temperature_support(&library, data, policy.temperature_range());
             if support == CandidateTemperatureSupport::Unsupported {
                 rejected.push(rejection(
                     &substance,
                     &library,
                     CandidateRejectionReason::TemperatureUnsupported,
+                ));
+                continue;
+            }
+            if selected_substances.contains(&substance) {
+                rejected.push(rejection(
+                    &substance,
+                    &library,
+                    CandidateRejectionReason::LibraryNotPreferred,
                 ));
                 continue;
             }
@@ -647,14 +908,6 @@ impl EquilibriumCandidateSelector {
                 ));
                 continue;
             }
-            if selected_substances.contains(&substance) {
-                rejected.push(rejection(
-                    &substance,
-                    &library,
-                    CandidateRejectionReason::LibraryNotPreferred,
-                ));
-                continue;
-            }
             let library_rank = library_ranks[&library];
             let mut elements = elements.iter().cloned().collect::<Vec<_>>();
             elements.sort();
@@ -665,6 +918,7 @@ impl EquilibriumCandidateSelector {
                 physical_state: record.physical_state,
                 elements,
                 temperature_support: support,
+                temperature_intervals: intervals,
                 library_rank,
             });
             selected_substances.insert(substance);
@@ -673,6 +927,7 @@ impl EquilibriumCandidateSelector {
         Ok(EquilibriumCandidateSelectionReport {
             requested_elements,
             policy,
+            index_coverage,
             selected,
             rejected,
             truncated,
@@ -698,10 +953,10 @@ fn ordered_libraries(
     repository: &ThermoRepository,
     policy: &EquilibriumCandidatePolicy,
 ) -> Result<Vec<String>, CandidateSelectionError> {
-    let source = if policy.library_preference().is_empty() {
+    let source = if policy.allowed_libraries().is_empty() {
         repository.thermo_libs.as_ref().clone()
     } else {
-        policy.library_preference().to_vec()
+        policy.allowed_libraries().to_vec()
     };
     let mut libraries = Vec::new();
     for library in source {
@@ -750,23 +1005,39 @@ fn rejection(
 }
 
 fn temperature_support(
+    library: &str,
     data: &Value,
     requested: Option<CandidateTemperatureRange>,
-) -> CandidateTemperatureSupport {
+) -> (CandidateTemperatureSupport, Vec<(f64, f64)>) {
     let Some(requested) = requested else {
-        return CandidateTemperatureSupport::Unknown;
+        return (CandidateTemperatureSupport::Unknown, Vec::new());
     };
-    let ranges = temperature_ranges(data);
-    if ranges.is_empty() {
-        return CandidateTemperatureSupport::Unknown;
-    }
-    if ranges
-        .iter()
-        .any(|(lower, upper)| *lower <= requested.lower() && *upper >= requested.upper())
-    {
-        CandidateTemperatureSupport::Supported
+    let has_native_format = matches!(
+        ThermoData::canonical_library_name(library).as_str(),
+        "NASA_gas" | "NASA_cond" | "NIST"
+    );
+    let ranges = if has_native_format {
+        native_temperature_ranges(library, data).unwrap_or_default()
     } else {
-        CandidateTemperatureSupport::Unsupported
+        temperature_ranges(data)
+    };
+    if ranges.is_empty() {
+        return (CandidateTemperatureSupport::Unknown, ranges);
+    }
+    let support =
+        if temperature_intervals_cover_range(&ranges, requested.lower(), requested.upper()) {
+            CandidateTemperatureSupport::Supported
+        } else {
+            CandidateTemperatureSupport::Unsupported
+        };
+    (support, ranges)
+}
+
+fn native_temperature_ranges(library: &str, data: &Value) -> Option<Vec<(f64, f64)>> {
+    match ThermoData::canonical_library_name(library).as_str() {
+        "NASA_gas" | "NASA_cond" => NASAdata::temperature_intervals_from_payload(data),
+        "NIST" => NISTdata::temperature_intervals_from_payload(data),
+        _ => None,
     }
 }
 
@@ -814,6 +1085,7 @@ fn collect_ranges(value: &Value, ranges: &mut Vec<(f64, f64)>) {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::Thermodynamics::DBhandlers::thermo_api::ThermoCalculator;
     use serde_json::json;
     use std::collections::HashMap;
 
@@ -833,24 +1105,255 @@ mod tests {
         let data = serde_json::json!({"T": [[200.0, 1000.0], [1000.0, 6000.0]], "Cp": [1.0]});
         assert_eq!(
             temperature_support(
+                "metadata_only",
                 &data,
                 Some(CandidateTemperatureRange::new(300.0, 500.0).unwrap())
             ),
-            CandidateTemperatureSupport::Supported
+            (
+                CandidateTemperatureSupport::Supported,
+                vec![(200.0, 1000.0), (1000.0, 6000.0)]
+            )
         );
         assert_eq!(
             temperature_support(
+                "metadata_only",
                 &data,
                 Some(CandidateTemperatureRange::new(7000.0, 8000.0).unwrap())
             ),
-            CandidateTemperatureSupport::Unsupported
+            (
+                CandidateTemperatureSupport::Unsupported,
+                vec![(200.0, 1000.0), (1000.0, 6000.0)]
+            )
         );
         assert_eq!(
             temperature_support(
+                "NASA_gas",
                 &serde_json::json!({"Cp": [1.0]}),
                 Some(CandidateTemperatureRange::new(300.0, 500.0).unwrap())
             ),
-            CandidateTemperatureSupport::Unknown
+            (CandidateTemperatureSupport::Unknown, Vec::new())
+        );
+        assert_eq!(
+            temperature_support(
+                "NASA_gas",
+                &data,
+                Some(CandidateTemperatureRange::new(300.0, 500.0).unwrap())
+            ),
+            (CandidateTemperatureSupport::Unknown, Vec::new()),
+            "generic metadata must not override a malformed known-native payload"
+        );
+    }
+
+    #[test]
+    fn adjacent_temperature_intervals_cover_range_but_gaps_do_not() {
+        assert!(temperature_intervals_cover_range(
+            &[(200.0, 1000.0), (1000.0, 6000.0)],
+            300.0,
+            5500.0
+        ));
+        assert!(!temperature_intervals_cover_range(
+            &[(200.0, 900.0), (1000.0, 6000.0)],
+            300.0,
+            5500.0
+        ));
+        assert!(temperature_intervals_cover_range(
+            &[(200.0, 300.0), (400.0, 2000.0)],
+            500.0,
+            1500.0
+        ));
+        assert!(!temperature_intervals_cover_range(
+            &[(200.0, 300.0), (400.0, 2000.0)],
+            350.0,
+            1500.0
+        ));
+        assert!(!temperature_intervals_cover_range(
+            &[(300.0, 1000.0), (1000.0, 6000.0)],
+            250.0,
+            5500.0
+        ));
+        assert!(temperature_intervals_cover_range(
+            &[(200.0, 1000.0)],
+            200.0,
+            1000.0
+        ));
+        assert!(temperature_intervals_cover_range(
+            &[(200.0, 1000.0)],
+            1000.0,
+            1000.0
+        ));
+        assert!(!temperature_intervals_cover_range(
+            &[(200.0, 1000.0)],
+            1000.1,
+            1000.1
+        ));
+    }
+
+    #[test]
+    fn bundled_nasa_payload_temperature_screen_uses_native_coefficient_ranges() {
+        let repository = ThermoData::try_default_repository().unwrap();
+        let payload = &repository.LibThermoData["NASA_gas"]["H2O"];
+        let intervals = native_temperature_ranges("NASA_gas", payload)
+            .expect("NASA payload should expose native intervals");
+        assert_eq!(intervals, vec![(200.0, 1000.0), (1000.0, 6000.0)]);
+        let mut handler = NASAdata::new();
+        handler.from_serde(payload.clone()).unwrap();
+        handler.parse_coefficients().unwrap();
+        assert_eq!(
+            handler.valid_temperature_intervals().unwrap(),
+            intervals,
+            "discovery extractor must match the production handler"
+        );
+        assert_eq!(
+            temperature_support(
+                "NASA_gas",
+                payload,
+                Some(CandidateTemperatureRange::new(900.0, 1500.0).unwrap()),
+            ),
+            (
+                CandidateTemperatureSupport::Supported,
+                vec![(200.0, 1000.0), (1000.0, 6000.0)]
+            )
+        );
+        assert_eq!(
+            temperature_support(
+                "NASA_gas",
+                payload,
+                Some(CandidateTemperatureRange::new(100.0, 300.0).unwrap()),
+            ),
+            (
+                CandidateTemperatureSupport::Unsupported,
+                vec![(200.0, 1000.0), (1000.0, 6000.0)]
+            )
+        );
+    }
+
+    #[test]
+    fn bundled_nasa_temperature_extractor_matches_every_native_record() {
+        let repository = ThermoData::try_default_repository().unwrap();
+        let mut comparable = 0;
+        let mut unsupported = 0;
+        for library in ["NASA_gas", "NASA_cond"] {
+            for (substance, payload) in &repository.LibThermoData[library] {
+                let mut handler = NASAdata::new();
+                handler.from_serde(payload.clone()).unwrap();
+                match handler.parse_coefficients() {
+                    Ok(()) => {
+                        let fast = NASAdata::temperature_intervals_from_payload(payload)
+                            .unwrap_or_else(|| {
+                                panic!("missing intervals for {library}/{substance}")
+                            });
+                        assert_eq!(
+                            fast,
+                            handler.valid_temperature_intervals().unwrap(),
+                            "interval mismatch for {library}/{substance}"
+                        );
+                        comparable += 1;
+                    }
+                    Err(_) => {
+                        assert!(
+                            NASAdata::temperature_intervals_from_payload(payload).is_none(),
+                            "fast extractor must not claim support where the native parser rejects {library}/{substance}"
+                        );
+                        unsupported += 1;
+                    }
+                }
+            }
+        }
+        assert_eq!(comparable + unsupported, 1_130);
+        assert!(comparable > 1_000);
+    }
+
+    #[test]
+    #[ignore = "manual release-only catalog performance diagnostic; no timing threshold"]
+    fn report_nasa_candidate_interval_screening_cost() {
+        use std::hint::black_box;
+        use std::time::Instant;
+
+        let repository = ThermoData::try_default_repository().unwrap();
+        let records = ["NASA_gas", "NASA_cond"]
+            .into_iter()
+            .flat_map(|library| {
+                repository.LibThermoData[library]
+                    .iter()
+                    .map(move |(name, payload)| (library, name, payload))
+            })
+            .filter(|(_, _, payload)| {
+                let mut handler = NASAdata::new();
+                handler.from_serde((*payload).clone()).is_ok()
+                    && handler.parse_coefficients().is_ok()
+            })
+            .collect::<Vec<_>>();
+        let rounds = 20;
+
+        let old_started = Instant::now();
+        for _ in 0..rounds {
+            for (library, _, payload) in &records {
+                let mut calculator =
+                    crate::Thermodynamics::DBhandlers::thermo_api::create_thermal_by_name(library);
+                calculator.from_serde((*payload).clone()).unwrap();
+                calculator.parse_coefficients().unwrap();
+                black_box(calculator.valid_temperature_intervals().unwrap());
+            }
+        }
+        let old_elapsed = old_started.elapsed();
+
+        let fast_started = Instant::now();
+        for _ in 0..rounds {
+            for (library, _, payload) in &records {
+                black_box(native_temperature_ranges(library, payload).unwrap());
+            }
+        }
+        let fast_elapsed = fast_started.elapsed();
+        let speedup = old_elapsed.as_secs_f64() / fast_elapsed.as_secs_f64();
+
+        println!(
+            "NASA discovery interval screening ({rounds} rounds, {} records): full handlers={:.3} ms; lightweight payload scan={:.3} ms; speedup={speedup:.2}x",
+            records.len(),
+            old_elapsed.as_secs_f64() * 1_000.0,
+            fast_elapsed.as_secs_f64() * 1_000.0,
+        );
+    }
+
+    #[test]
+    fn lightweight_native_interval_extractors_reject_malformed_ranges() {
+        assert_eq!(
+            NASAdata::temperature_intervals_from_payload(
+                &json!({"Cp": [200.0, 1000.0, 1.0, 2.0, 3.0, 4.0, 5.0, 6.0, 7.0]})
+            ),
+            Some(vec![(200.0, 1000.0)])
+        );
+        assert!(
+            NASAdata::temperature_intervals_from_payload(&json!({"Cp": [200.0, 1000.0]})).is_none()
+        );
+        assert!(
+            NASAdata::temperature_intervals_from_payload(
+                &json!({"Cp": [0.0, 1000.0, 1.0, 2.0, 3.0, 4.0, 5.0, 6.0, 7.0]})
+            )
+            .is_none()
+        );
+        assert_eq!(
+            NISTdata::temperature_intervals_from_payload(
+                &json!({"T": [[200.0, 1000.0], [1000.0, 6000.0]]})
+            ),
+            Some(vec![(200.0, 1000.0), (1000.0, 6000.0)])
+        );
+        let nist_payload = json!({
+            "T": [[200.0, 1000.0], [1000.0, 6000.0]],
+            "cp": [[1.0, 2.0, 3.0, 4.0, 5.0, 6.0, 7.0, 8.0], [1.0, 2.0, 3.0, 4.0, 5.0, 6.0, 7.0, 8.0]],
+            "dh": 0.0,
+            "ds": 0.0
+        });
+        let mut nist_handler = NISTdata::new();
+        nist_handler.from_serde(nist_payload.clone()).unwrap();
+        nist_handler.parse_coefficients().unwrap();
+        assert_eq!(
+            NISTdata::temperature_intervals_from_payload(&nist_payload).unwrap(),
+            nist_handler.valid_temperature_intervals().unwrap()
+        );
+        assert!(NISTdata::temperature_intervals_from_payload(&json!({"T": [[200.0]]})).is_none());
+        assert!(
+            NISTdata::temperature_intervals_from_payload(&json!({"T": [[1000.0, 200.0]]}))
+                .is_none()
         );
     }
 
@@ -880,7 +1383,7 @@ mod tests {
                     "NASA_cond".into(),
                     HashMap::from([(
                         "CO2(s)".into(),
-                        json!({"T": [[200.0, 1000.0]], "model": "NASA"}),
+                        json!({"Cp": [200.0, 1000.0, 1.0, 2.0, 3.0, 4.0, 5.0, 6.0, 7.0], "model": "NASA"}),
                     )]),
                 ),
             ]),
@@ -911,7 +1414,7 @@ mod tests {
         let before = repository.ElementsData.as_ref().clone();
         let selector = EquilibriumCandidateSelector::new(Arc::clone(&repository));
         let policy = EquilibriumCandidatePolicy::new(ElementSearchMode::ExactSet)
-            .with_library_preference(vec!["NASA_cond".into(), "NASA_gas".into()])
+            .with_allowed_libraries(vec!["NASA_cond".into(), "NASA_gas".into()])
             .with_physical_states(vec![PhysicalState::Solid])
             .with_temperature_range(300.0, 900.0)
             .unwrap();
@@ -922,14 +1425,33 @@ mod tests {
         assert_eq!(report.selected().len(), 1);
         assert_eq!(report.selected()[0].substance(), "CO2(s)");
         assert_eq!(report.selected()[0].library(), "NASA_cond");
+        assert_eq!(report.selected()[0].record_key(), "CO2(s)");
         assert_eq!(
             report.selected()[0].temperature_support(),
             CandidateTemperatureSupport::Supported
         );
         assert_eq!(
+            report.selected()[0].temperature_intervals(),
+            &[(200.0, 1000.0)]
+        );
+        assert_eq!(
             report.selected()[0].elements(),
             &["C".to_string(), "O".to_string()]
         );
+        assert_eq!(report.index_coverage().len(), 2);
+        assert!(
+            report
+                .index_coverage()
+                .iter()
+                .all(|coverage| coverage.indexed_pair_count() == 3)
+        );
+        let rendered = report.render_table();
+        assert!(rendered.contains("Element-index coverage"));
+        assert!(rendered.contains("index entries only; not a payload audit"));
+        assert!(rendered.contains("NASA_cond"));
+        assert!(rendered.contains("CO2(s)"));
+        assert!(rendered.contains("Supported"));
+        assert!(rendered.contains("200..1000 K"));
         assert_eq!(repository.ElementsData.as_ref(), &before);
     }
 
@@ -978,6 +1500,176 @@ mod tests {
             .unwrap();
         assert_eq!(provenance.inventory(), &inventory);
         assert_eq!(provenance.report(), &typed);
+    }
+
+    #[test]
+    fn element_modes_library_allowlist_and_duplicate_source_order_are_explicit() {
+        fn repository() -> Arc<ThermoRepository> {
+            let gas_records: HashMap<String, Value> = HashMap::from([
+                (
+                    "H2".into(),
+                    json!({"Cp": [200.0, 6000.0, 1.0, 2.0, 3.0, 4.0, 5.0, 6.0, 7.0]}),
+                ),
+                (
+                    "O2".into(),
+                    json!({"Cp": [200.0, 6000.0, 1.0, 2.0, 3.0, 4.0, 5.0, 6.0, 7.0]}),
+                ),
+                (
+                    "H2O".into(),
+                    json!({"Cp": [200.0, 6000.0, 1.0, 2.0, 3.0, 4.0, 5.0, 6.0, 7.0]}),
+                ),
+                (
+                    "CO".into(),
+                    json!({"Cp": [200.0, 6000.0, 1.0, 2.0, 3.0, 4.0, 5.0, 6.0, 7.0]}),
+                ),
+                (
+                    "CH4".into(),
+                    json!({"Cp": [200.0, 6000.0, 1.0, 2.0, 3.0, 4.0, 5.0, 6.0, 7.0]}),
+                ),
+            ]);
+            let condensed_records: HashMap<String, Value> = HashMap::from([(
+                "H2O".into(),
+                json!({"Cp": [200.0, 1000.0, 1.0, 2.0, 3.0, 4.0, 5.0, 6.0, 7.0]}),
+            )]);
+            let mut addresses = gas_records
+                .keys()
+                .map(|name| ("NASA_gas".into(), name.clone()))
+                .collect::<Vec<_>>();
+            addresses.push(("NASA_cond".into(), "H2O".into()));
+            let elements = HashMap::from([
+                (
+                    "H".into(),
+                    vec![
+                        vec!["H2".into(), "NASA_gas".into()],
+                        vec!["H2O".into(), "NASA_gas".into()],
+                        vec!["CH4".into(), "NASA_gas".into()],
+                        vec!["H2O".into(), "NASA_cond".into()],
+                    ],
+                ),
+                (
+                    "O".into(),
+                    vec![
+                        vec!["O2".into(), "NASA_gas".into()],
+                        vec!["H2O".into(), "NASA_gas".into()],
+                        vec!["CO".into(), "NASA_gas".into()],
+                        vec!["H2O".into(), "NASA_cond".into()],
+                    ],
+                ),
+                (
+                    "C".into(),
+                    vec![
+                        vec!["CO".into(), "NASA_gas".into()],
+                        vec!["CH4".into(), "NASA_gas".into()],
+                    ],
+                ),
+            ]);
+            Arc::new(ThermoRepository::from_parts(
+                addresses,
+                HashMap::from([
+                    ("NASA_gas".into(), gas_records),
+                    ("NASA_cond".into(), condensed_records),
+                ]),
+                elements,
+                vec!["NASA_gas".into(), "NASA_cond".into()],
+                HashMap::new(),
+                HashMap::new(),
+                vec!["NASA_gas".into(), "NASA_cond".into()],
+                Vec::new(),
+            ))
+        }
+
+        let selector = EquilibriumCandidateSelector::new(repository());
+        let requested = ["H".into(), "O".into()];
+
+        let any_requested = selector
+            .select(
+                &requested,
+                EquilibriumCandidatePolicy::new(ElementSearchMode::AnyRequested)
+                    .with_allowed_libraries(vec!["NASA_gas".into()]),
+            )
+            .unwrap();
+        let any_names = any_requested
+            .selected()
+            .iter()
+            .map(|candidate| candidate.substance())
+            .collect::<HashSet<_>>();
+        assert_eq!(any_names, HashSet::from(["H2", "O2", "H2O", "CO", "CH4"]));
+        assert!(
+            any_requested
+                .selected()
+                .iter()
+                .all(|candidate| candidate.library() == "NASA_gas")
+        );
+        assert!(
+            !any_requested
+                .selected()
+                .iter()
+                .any(|candidate| candidate.library() == "NASA_cond")
+        );
+
+        let subset = selector
+            .select(
+                &requested,
+                EquilibriumCandidatePolicy::new(ElementSearchMode::SubsetOf)
+                    .with_allowed_libraries(vec!["NASA_gas".into()]),
+            )
+            .unwrap();
+        let subset_names = subset
+            .selected()
+            .iter()
+            .map(|candidate| candidate.substance())
+            .collect::<HashSet<_>>();
+        assert_eq!(subset_names, HashSet::from(["H2", "O2", "H2O"]));
+        assert!(subset.rejected().iter().any(|candidate| {
+            candidate.substance() == "CO"
+                && candidate.reason() == &CandidateRejectionReason::ElementSetMismatch
+        }));
+
+        let exact = selector
+            .select(
+                &requested,
+                EquilibriumCandidatePolicy::new(ElementSearchMode::ExactSet)
+                    .with_allowed_libraries(vec!["NASA_gas".into()]),
+            )
+            .unwrap();
+        assert_eq!(
+            exact
+                .selected()
+                .iter()
+                .map(|candidate| candidate.substance())
+                .collect::<Vec<_>>(),
+            vec!["H2O"]
+        );
+
+        let alias = selector
+            .select(
+                &requested,
+                EquilibriumCandidatePolicy::new(ElementSearchMode::ExactSet)
+                    .with_allowed_libraries(vec!["Cantera_nasa_base_gas".into()]),
+            )
+            .unwrap();
+        assert_eq!(alias.selected().len(), 1);
+        assert_eq!(alias.selected()[0].library(), "NASA_gas");
+
+        for (preference, expected_library) in [
+            (vec!["NASA_gas".into(), "NASA_cond".into()], "NASA_gas"),
+            (vec!["NASA_cond".into(), "NASA_gas".into()], "NASA_cond"),
+        ] {
+            let duplicate_report = selector
+                .select(
+                    &requested,
+                    EquilibriumCandidatePolicy::new(ElementSearchMode::ExactSet)
+                        .with_allowed_libraries(preference),
+                )
+                .unwrap();
+            assert_eq!(duplicate_report.selected().len(), 1);
+            assert_eq!(duplicate_report.selected()[0].substance(), "H2O");
+            assert_eq!(duplicate_report.selected()[0].library(), expected_library);
+            assert!(duplicate_report.rejected().iter().any(|candidate| {
+                candidate.substance() == "H2O"
+                    && candidate.reason() == &CandidateRejectionReason::LibraryNotPreferred
+            }));
+        }
     }
 
     #[test]
@@ -1079,6 +1771,152 @@ mod tests {
                 .rejected()
                 .iter()
                 .any(|rejection| rejection.reason() == &CandidateRejectionReason::CandidateLimit)
+        );
+    }
+
+    #[test]
+    fn candidate_limit_can_remove_the_only_inventory_representable_candidate_set() {
+        let records = ["H2", "H2O", "O2"];
+        let repository = Arc::new(ThermoRepository::from_parts(
+            records
+                .iter()
+                .map(|substance| ("NASA_gas".into(), (*substance).into()))
+                .collect(),
+            HashMap::from([(
+                "NASA_gas".into(),
+                records
+                    .iter()
+                    .map(|substance| ((*substance).into(), json!({"T": [[200.0, 6000.0]]})))
+                    .collect(),
+            )]),
+            HashMap::from([
+                (
+                    "H".into(),
+                    vec![
+                        vec!["H2".into(), "NASA_gas".into()],
+                        vec!["H2O".into(), "NASA_gas".into()],
+                    ],
+                ),
+                (
+                    "O".into(),
+                    vec![
+                        vec!["H2O".into(), "NASA_gas".into()],
+                        vec!["O2".into(), "NASA_gas".into()],
+                    ],
+                ),
+            ]),
+            vec!["NASA_gas".into()],
+            HashMap::new(),
+            HashMap::new(),
+            vec!["NASA_gas".into()],
+            Vec::new(),
+        ));
+        let selector = EquilibriumCandidateSelector::new(repository);
+        let inventory = ElementInventory::from_amounts([("H", 2.0), ("O", 4.0)]).unwrap();
+        let policy = EquilibriumCandidatePolicy::default();
+
+        let capped = selector
+            .select_inventory(&inventory, policy.clone().with_max_candidates(2).unwrap())
+            .unwrap();
+        assert_eq!(
+            capped
+                .selected()
+                .iter()
+                .map(|candidate| candidate.substance())
+                .collect::<Vec<_>>(),
+            vec!["H2", "H2O"]
+        );
+        assert!(capped.is_truncated());
+        assert!(capped.rejected().iter().any(|candidate| {
+            candidate.substance() == "O2"
+                && candidate.reason() == &CandidateRejectionReason::CandidateLimit
+        }));
+
+        // With only H2 and H2O, the O balance forces n(H2O)=4 and therefore
+        // consumes at least 8 mol of H atoms, exceeding the requested 2 mol.
+        // Keeping O2 restores representability: H2O=1, O2=1.5.
+        assert!(2.0 * inventory.amount("O").unwrap() > inventory.amount("H").unwrap());
+        let uncapped = selector
+            .select_inventory(&inventory, policy.with_max_candidates(3).unwrap())
+            .unwrap();
+        assert_eq!(
+            uncapped
+                .selected()
+                .iter()
+                .map(|candidate| candidate.substance())
+                .collect::<Vec<_>>(),
+            vec!["H2", "H2O", "O2"]
+        );
+        assert!(!uncapped.is_truncated());
+        let represented_inventory = (2.0 * 1.0, 1.0 + 2.0 * 1.5);
+        assert_eq!(represented_inventory.0, inventory.amount("H").unwrap());
+        assert_eq!(represented_inventory.1, inventory.amount("O").unwrap());
+    }
+
+    #[test]
+    fn duplicate_lower_priority_record_does_not_count_as_candidate_truncation() {
+        let repository = Arc::new(ThermoRepository::from_parts(
+            vec![
+                ("NASA_gas".into(), "H2O".into()),
+                ("NASA_cond".into(), "H2O".into()),
+            ],
+            HashMap::from([
+                (
+                    "NASA_gas".into(),
+                    HashMap::from([("H2O".into(), json!({}))]),
+                ),
+                (
+                    "NASA_cond".into(),
+                    HashMap::from([("H2O".into(), json!({}))]),
+                ),
+            ]),
+            HashMap::from([
+                (
+                    "H".into(),
+                    vec![
+                        vec!["H2O".into(), "NASA_gas".into()],
+                        vec!["H2O".into(), "NASA_cond".into()],
+                    ],
+                ),
+                (
+                    "O".into(),
+                    vec![
+                        vec!["H2O".into(), "NASA_gas".into()],
+                        vec!["H2O".into(), "NASA_cond".into()],
+                    ],
+                ),
+            ]),
+            vec!["NASA_gas".into(), "NASA_cond".into()],
+            HashMap::new(),
+            HashMap::new(),
+            vec!["NASA_gas".into(), "NASA_cond".into()],
+            Vec::new(),
+        ));
+        let selector = EquilibriumCandidateSelector::new(repository);
+        let elements = ["H".into(), "O".into()];
+        let policy = EquilibriumCandidatePolicy::default()
+            .with_allowed_libraries(vec!["NASA_gas".into(), "NASA_cond".into()])
+            .with_max_candidates(1)
+            .unwrap();
+
+        let uncapped = selector
+            .select(&elements, policy.clone().with_max_candidates(2).unwrap())
+            .unwrap();
+        let capped = selector.select(&elements, policy).unwrap();
+
+        assert_eq!(uncapped.selected().len(), 1);
+        assert_eq!(capped.selected(), uncapped.selected());
+        assert!(!capped.is_truncated());
+        assert!(capped.rejected().iter().any(|entry| {
+            entry.substance() == "H2O"
+                && entry.library() == "NASA_cond"
+                && entry.reason() == &CandidateRejectionReason::LibraryNotPreferred
+        }));
+        assert!(
+            !capped
+                .rejected()
+                .iter()
+                .any(|entry| entry.reason() == &CandidateRejectionReason::CandidateLimit)
         );
     }
 
@@ -1186,6 +2024,7 @@ mod tests {
         let selection = EquilibriumCandidateSelectionReport {
             requested_elements: vec!["C".into()],
             policy: EquilibriumCandidatePolicy::default(),
+            index_coverage: Vec::new(),
             selected: vec![EquilibriumCandidate {
                 substance: "C(gr)".into(),
                 library: "NASA_cond".into(),
@@ -1193,6 +2032,7 @@ mod tests {
                 physical_state: Some(PhysicalState::Solid),
                 elements: vec!["C".into()],
                 temperature_support: CandidateTemperatureSupport::Unknown,
+                temperature_intervals: Vec::new(),
                 library_rank: 0,
             }],
             rejected: Vec::new(),

@@ -2184,12 +2184,7 @@ mod tests {
             .expect("LOWESS on the LSQ grid should have a graph");
         assert_eq!(lowess_lsq_curve.x_name, "time_resampled");
         assert!(lowess_lsq_curve.point_segments().len() >= 2);
-        assert!(
-            state
-                .model
-                .message
-                .contains("LOWESS smoothing applied")
-        );
+        assert!(state.model.message.contains("LOWESS smoothing applied"));
     }
 
     #[test]
@@ -2240,7 +2235,10 @@ mod tests {
 
         let model = &harness.state().model;
         let experiment = model.series.get_experiment_by_id(&experiment_id).unwrap();
-        assert_eq!(experiment.dataset.frame.clone().collect().unwrap(), frame_before);
+        assert_eq!(
+            experiment.dataset.frame.clone().collect().unwrap(),
+            frame_before
+        );
         assert_eq!(experiment.dataset.schema.time, time_binding_before);
         assert_eq!(experiment.dataset.schema.mass, mass_binding_before);
         assert_eq!(
@@ -2251,7 +2249,16 @@ mod tests {
                 .len(),
             history_len_before
         );
-        assert!(experiment.dataset.frame.clone().collect().unwrap().column("invalid_rolling_m").is_err());
+        assert!(
+            experiment
+                .dataset
+                .frame
+                .clone()
+                .collect()
+                .unwrap()
+                .column("invalid_rolling_m")
+                .is_err()
+        );
         let curves_after = model
             .plots
             .iter()
@@ -2327,14 +2334,24 @@ mod tests {
         harness.run();
         harness.get_by_label("m").click();
         harness.run();
-        harness.get_by_label("Also create an averaged X column").click();
+        harness
+            .get_by_label("Also create an averaged X column")
+            .click();
         harness.run();
-        assert!(harness.query_by_label("Signals on this plotted X grid:").is_some());
+        assert!(
+            harness
+                .query_by_label("Signals on this plotted X grid:")
+                .is_some()
+        );
         harness.get_by_label("Apply").click();
         harness.run();
 
         let state = harness.state();
-        let experiment = state.model.series.get_experiment_by_id(&experiment_id).unwrap();
+        let experiment = state
+            .model
+            .series
+            .get_experiment_by_id(&experiment_id)
+            .unwrap();
         let frame = experiment.dataset.frame.clone().collect().unwrap();
         let mass = frame.column("rolling_m").unwrap().f64().unwrap();
         let temperature = frame.column("rolling_T").unwrap().f64().unwrap();

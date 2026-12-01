@@ -256,6 +256,36 @@ pub enum PropertySearchState {
     Found(SearchResult),
     Missing,
     Failed(String),
+    NistFallbackFailed(NistFallbackFailure),
+}
+
+/// Typed error retained for one failed NIST recovery attempt.
+///
+/// The shared error keeps search-state snapshots cloneable without discarding
+/// the original source chain.
+#[derive(Debug, Clone)]
+pub struct NistFallbackFailure {
+    message: String,
+    error: Arc<SubsDataError>,
+}
+
+impl NistFallbackFailure {
+    fn new(error: SubsDataError) -> Self {
+        Self {
+            message: error.to_string(),
+            error: Arc::new(error),
+        }
+    }
+
+    /// Returns the stable rendered diagnostic used by summaries.
+    pub fn message(&self) -> &str {
+        &self.message
+    }
+
+    /// Returns the typed fallback error and its source chain.
+    pub fn error(&self) -> &SubsDataError {
+        &self.error
+    }
 }
 
 impl PropertySearchState {
@@ -276,7 +306,15 @@ impl PropertySearchState {
 
     /// Returns `true` when the property lookup failed with an error message.
     pub fn is_failed(&self) -> bool {
-        matches!(self, PropertySearchState::Failed(_))
+        matches!(
+            self,
+            PropertySearchState::Failed(_) | PropertySearchState::NistFallbackFailed(_)
+        )
+    }
+
+    /// Returns `true` when the optional NIST recovery attempt failed.
+    pub fn is_nist_fallback_failed(&self) -> bool {
+        matches!(self, PropertySearchState::NistFallbackFailed(_))
     }
 }
 
@@ -360,7 +398,8 @@ impl SubstanceSearchState {
             PropertySearchState::Found(result) => Some(result),
             PropertySearchState::NotSearched
             | PropertySearchState::Missing
-            | PropertySearchState::Failed(_) => None,
+            | PropertySearchState::Failed(_)
+            | PropertySearchState::NistFallbackFailed(_) => None,
         }
     }
 
@@ -368,9 +407,22 @@ impl SubstanceSearchState {
     pub fn failure(&self, found_kind: WhatIsFound) -> Option<&str> {
         match self.property_state(found_kind)? {
             PropertySearchState::Failed(message) => Some(message.as_str()),
+            PropertySearchState::NistFallbackFailed(failure) => Some(failure.message()),
             PropertySearchState::NotSearched
             | PropertySearchState::Found(_)
             | PropertySearchState::Missing => None,
+        }
+    }
+
+    /// Returns the typed NIST fallback failure, when the property failed in
+    /// that recovery path.
+    pub fn nist_fallback_error(&self, found_kind: WhatIsFound) -> Option<&SubsDataError> {
+        match self.property_state(found_kind)? {
+            PropertySearchState::NistFallbackFailed(failure) => Some(failure.error()),
+            PropertySearchState::NotSearched
+            | PropertySearchState::Found(_)
+            | PropertySearchState::Missing
+            | PropertySearchState::Failed(_) => None,
         }
     }
 
@@ -396,7 +448,9 @@ impl SubstanceSearchState {
         if overwrite
             || matches!(
                 target,
-                PropertySearchState::NotSearched | PropertySearchState::Missing
+                PropertySearchState::NotSearched
+                    | PropertySearchState::Missing
+                    | PropertySearchState::NistFallbackFailed(_)
             )
         {
             *target = PropertySearchState::Found(result);
@@ -412,13 +466,41 @@ impl SubstanceSearchState {
         }
     }
 
+    pub(crate) fn mark_property_missing(&mut self, found_kind: WhatIsFound) {
+        let target = match found_kind {
+            WhatIsFound::Thermo => &mut self.thermo,
+            WhatIsFound::Transport => &mut self.transport,
+            WhatIsFound::NotFound => return,
+        };
+        if matches!(target, PropertySearchState::NotSearched) {
+            *target = PropertySearchState::Missing;
+        }
+    }
+
+    pub(crate) fn mark_nist_fallback_failed(
+        &mut self,
+        found_kind: WhatIsFound,
+        error: SubsDataError,
+    ) {
+        let target = match found_kind {
+            WhatIsFound::Thermo => &mut self.thermo,
+            WhatIsFound::Transport => &mut self.transport,
+            WhatIsFound::NotFound => return,
+        };
+        if !matches!(target, PropertySearchState::Found(_)) {
+            *target = PropertySearchState::NistFallbackFailed(NistFallbackFailure::new(error));
+        }
+    }
+
     pub(crate) fn to_compat_map(&self) -> HashMap<WhatIsFound, Option<SearchResult>> {
         let mut map = HashMap::new();
         match self.thermo() {
             PropertySearchState::Found(result) => {
                 map.insert(WhatIsFound::Thermo, Some(result.clone()));
             }
-            PropertySearchState::Missing | PropertySearchState::Failed(_) => {
+            PropertySearchState::Missing
+            | PropertySearchState::Failed(_)
+            | PropertySearchState::NistFallbackFailed(_) => {
                 map.insert(WhatIsFound::NotFound, None);
             }
             PropertySearchState::NotSearched => {}
@@ -427,7 +509,9 @@ impl SubstanceSearchState {
             PropertySearchState::Found(result) => {
                 map.insert(WhatIsFound::Transport, Some(result.clone()));
             }
-            PropertySearchState::Missing | PropertySearchState::Failed(_) => {
+            PropertySearchState::Missing
+            | PropertySearchState::Failed(_)
+            | PropertySearchState::NistFallbackFailed(_) => {
                 map.entry(WhatIsFound::NotFound).or_insert(None);
             }
             PropertySearchState::NotSearched => {}
@@ -587,6 +671,11 @@ pub struct SubsData {
     pub(crate) substances: Vec<String>,
     /// Maps library names to their search priority levels
     pub(crate) library_priorities: HashMap<String, LibraryPriority>,
+    /// Ordered source lists used to avoid rebuilding order from the priority map.
+    /// The map remains the compatibility/query view; these vectors are updated
+    /// only when lookup policy changes.
+    library_priority_order: Vec<String>,
+    permitted_library_order: Vec<String>,
     /// Direct substance-to-library mappings that bypass normal search hierarchy
     pub(crate) explicit_search_instructions: HashMap<String, String>,
     /// Density values for each substance [kg/m³]
@@ -682,6 +771,8 @@ impl Clone for SubsData {
             Molar_mass_unit: self.Molar_mass_unit.clone(),
             substances: self.substances.clone(),
             library_priorities: self.library_priorities.clone(),
+            library_priority_order: self.library_priority_order.clone(),
+            permitted_library_order: self.permitted_library_order.clone(),
             explicit_search_instructions: self.explicit_search_instructions.clone(),
             ro_map: self.ro_map.clone(),
             ro_map_sym: self.ro_map_sym.clone(),
@@ -1104,6 +1195,15 @@ impl SubsData {
         self.sync_search_state_view(substance);
     }
 
+    fn mark_property_missing_if_pending(&mut self, substance: &str, found_kind: WhatIsFound) {
+        let state = self
+            .search_states
+            .entry(substance.to_string())
+            .or_insert_with(SubstanceSearchState::new);
+        state.mark_property_missing(found_kind);
+        self.sync_search_state_view(substance);
+    }
+
     pub fn new() -> Self {
         Self {
             P: None,
@@ -1112,6 +1212,8 @@ impl SubsData {
             Molar_mass_unit: None,
             substances: Vec::new(),
             library_priorities: HashMap::new(),
+            library_priority_order: Vec::new(),
+            permitted_library_order: Vec::new(),
             explicit_search_instructions: HashMap::new(),
             search_states: HashMap::new(),
             search_results: HashMap::new(),
@@ -1142,6 +1244,8 @@ impl SubsData {
             Molar_mass_unit: None,
             substances: Vec::new(),
             library_priorities: HashMap::new(),
+            library_priority_order: Vec::new(),
+            permitted_library_order: Vec::new(),
             explicit_search_instructions: HashMap::new(),
             search_states: HashMap::new(),
             search_results: HashMap::new(),
@@ -1247,7 +1351,10 @@ impl SubsData {
     /// Sets the priority level for a single library
     ///
     /// Libraries with `Priority` level are searched first, followed by `Permitted` libraries.
-    /// `Explicit` priority is used for direct substance-to-library mappings.
+    /// The order of calls is preserved within each level. A library moved to a
+    /// different level is removed from its former level. `Explicit` is reserved
+    /// for direct substance-to-library mappings, which are configured through
+    /// `set_explicit_search_instruction`.
     ///
     /// # Arguments
     ///
@@ -1262,6 +1369,19 @@ impl SubsData {
     /// ```
     pub fn set_library_priority(&mut self, library: String, priority: LibraryPriority) {
         let canonical_library = ThermoData::canonical_library_name(&library);
+        self.library_priority_order
+            .retain(|configured| configured != &canonical_library);
+        self.permitted_library_order
+            .retain(|configured| configured != &canonical_library);
+        match priority {
+            LibraryPriority::Priority => {
+                self.library_priority_order.push(canonical_library.clone())
+            }
+            LibraryPriority::Permitted => {
+                self.permitted_library_order.push(canonical_library.clone())
+            }
+            LibraryPriority::Explicit => {}
+        }
         self.library_priorities.insert(canonical_library, priority);
         self.invalidate_lookup_dependent_state();
     }
@@ -1274,7 +1394,9 @@ impl SubsData {
     /// Sets the same priority level for multiple libraries simultaneously
     ///
     /// Convenient method for bulk priority assignment, commonly used to set
-    /// all preferred libraries to `Priority` level at once.
+    /// all preferred libraries to `Priority` level at once. Input order is
+    /// retained after alias canonicalization and duplicate entries collapse to
+    /// their last position.
     ///
     /// # Arguments
     ///
@@ -1296,8 +1418,20 @@ impl SubsData {
     ) {
         for library in libraries {
             let canonical_library = ThermoData::canonical_library_name(&library);
-            self.library_priorities
-                .insert(canonical_library, priority.clone());
+            self.library_priority_order
+                .retain(|configured| configured != &canonical_library);
+            self.permitted_library_order
+                .retain(|configured| configured != &canonical_library);
+            match priority {
+                LibraryPriority::Priority => {
+                    self.library_priority_order.push(canonical_library.clone())
+                }
+                LibraryPriority::Permitted => {
+                    self.permitted_library_order.push(canonical_library.clone())
+                }
+                LibraryPriority::Explicit => {}
+            }
+            self.library_priorities.insert(canonical_library, priority);
         }
         self.invalidate_lookup_dependent_state();
     }
@@ -1411,27 +1545,16 @@ impl SubsData {
     /// );
     /// subs_data.search_substances()?;
     /// ```
+    ///
+    /// With no configured source levels, local thermochemistry libraries are
+    /// searched in the repository's declared order, followed by its transport
+    /// libraries. Explicit priority sources are searched in configuration
+    /// order, then permitted sources are tried only for missing property kinds.
+    /// This local lookup does not enable network fallback.
     pub fn search_substances(&mut self) -> SubsDataResult<()> {
         let previous_search_states = self.search_states.clone();
         let result = (|| -> SubsDataResult<()> {
-            // Get all priority libraries
-            let mut priority_libs: Vec<String> = self
-                .library_priorities
-                .iter()
-                .filter(move |&(_, &ref p)| *p == LibraryPriority::Priority)
-                .map(|(lib, _)| ThermoData::canonical_library_name(lib))
-                .collect();
-            priority_libs.sort();
-            priority_libs.dedup();
-            // Get all permitted libraries
-            let mut permitted_libs: Vec<String> = self
-                .library_priorities
-                .iter()
-                .filter(move |&(_, &ref p)| *p == LibraryPriority::Permitted)
-                .map(|(lib, _)| ThermoData::canonical_library_name(lib))
-                .collect();
-            permitted_libs.sort();
-            permitted_libs.dedup();
+            let (priority_libs, permitted_libs) = self.ordered_lookup_libraries();
             let subs_to_search_explicit_instruction: HashSet<String> =
                 self.explicit_search_instructions.keys().cloned().collect();
             let mut subs_to_search = self.substances.clone();
@@ -1570,9 +1693,11 @@ impl SubsData {
                     }
                 }
 
-                // If neither property was found, mark the substance as missing.
-                if !found_thermo && !found_transport {
-                    self.insert_not_found_if_absent(&substance);
+                if !found_thermo {
+                    self.mark_property_missing_if_pending(&substance, WhatIsFound::Thermo);
+                }
+                if !found_transport {
+                    self.mark_property_missing_if_pending(&substance, WhatIsFound::Transport);
                 }
             } // end of for loop
             // now let's check if we have any explicit search instructions
@@ -1640,10 +1765,16 @@ impl SubsData {
                         }
                     }
                 }
-                // If explicit lookup missed both properties, keep any previous hits intact.
-                if !found_thermo && !found_transport && !self.search_states.contains_key(&substance)
+                if !found_thermo
+                    && ThermoData::library_capability(&library) == Some(LibraryCapability::Thermo)
                 {
-                    self.insert_not_found_if_absent(&substance);
+                    self.mark_property_missing_if_pending(&substance, WhatIsFound::Thermo);
+                }
+                if !found_transport
+                    && ThermoData::library_capability(&library)
+                        == Some(LibraryCapability::Transport)
+                {
+                    self.mark_property_missing_if_pending(&substance, WhatIsFound::Transport);
                 }
             } // for loop
             Ok(())
@@ -1653,6 +1784,37 @@ impl SubsData {
             self.search_results = self.get_all_results();
         }
         result
+    }
+
+    pub(crate) fn ordered_lookup_libraries(&self) -> (Vec<String>, Vec<String>) {
+        let configured = !self.library_priority_order.is_empty()
+            || !self.permitted_library_order.is_empty()
+            || self
+                .library_priorities
+                .values()
+                .any(|priority| *priority != LibraryPriority::Explicit);
+        if !configured {
+            let mut defaults = Vec::with_capacity(
+                self.thermo_data.thermo_libs.len() + self.thermo_data.transport_libs.len(),
+            );
+            defaults.extend(self.thermo_data.thermo_libs.iter().cloned());
+            defaults.extend(self.thermo_data.transport_libs.iter().cloned());
+            return (defaults, Vec::new());
+        }
+
+        let mut priority = Vec::with_capacity(self.library_priorities.len());
+        let mut permitted = Vec::with_capacity(self.library_priorities.len());
+        for library in &self.library_priority_order {
+            if self.library_priorities.get(library) == Some(&LibraryPriority::Priority) {
+                priority.push(library.clone());
+            }
+        }
+        for library in &self.permitted_library_order {
+            if self.library_priorities.get(library) == Some(&LibraryPriority::Permitted) {
+                permitted.push(library.clone());
+            }
+        }
+        (priority, permitted)
     }
     /////////////////////////////////////GETTERS////////////////////////////////////
     /// Retrieves a compatibility snapshot of the complete search results for a
@@ -1789,14 +1951,17 @@ impl SubsData {
             PropertySearchState::Found(result) => Ok(result),
             PropertySearchState::NotSearched
             | PropertySearchState::Missing
-            | PropertySearchState::Failed(_) => Err(SubsDataError::CalculatorNotAvailable {
-                substance: substance.to_string(),
-                calc_type: match found_kind {
-                    WhatIsFound::Thermo => "Thermo".to_string(),
-                    WhatIsFound::Transport => "Transport".to_string(),
-                    WhatIsFound::NotFound => "NotFound".to_string(),
-                },
-            }),
+            | PropertySearchState::Failed(_)
+            | PropertySearchState::NistFallbackFailed(_) => {
+                Err(SubsDataError::CalculatorNotAvailable {
+                    substance: substance.to_string(),
+                    calc_type: match found_kind {
+                        WhatIsFound::Thermo => "Thermo".to_string(),
+                        WhatIsFound::Transport => "Transport".to_string(),
+                        WhatIsFound::NotFound => "NotFound".to_string(),
+                    },
+                })
+            }
         }
     }
 
@@ -1823,6 +1988,24 @@ impl SubsData {
             .filter(|(_, state)| state.is_missing())
             .map(|(substance, _)| substance.clone())
             .collect()
+    }
+
+    /// Returns substances whose selected property search completed without a
+    /// local record. `NotSearched` and `Failed` states are not treated as
+    /// missing, so callers can distinguish absence from incomplete/failed work.
+    pub fn get_missing_substances_for(&self, property: WhatIsFound) -> Vec<String> {
+        let mut missing = self
+            .search_states
+            .iter()
+            .filter(|(_, state)| {
+                state
+                    .property_state(property)
+                    .is_some_and(PropertySearchState::is_missing)
+            })
+            .map(|(substance, _)| substance.clone())
+            .collect::<Vec<_>>();
+        missing.sort();
+        missing
     }
 
     /// Returns substances found in high-priority libraries

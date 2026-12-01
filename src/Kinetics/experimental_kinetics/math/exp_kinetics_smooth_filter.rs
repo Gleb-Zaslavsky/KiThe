@@ -722,7 +722,10 @@ fn paired_finite_segments(
             .and_then(|mask| mask.get(index))
             .copied()
             .unwrap_or(true);
-        match (input_is_valid.then_some(raw[index]).flatten(), filtered[index]) {
+        match (
+            input_is_valid.then_some(raw[index]).flatten(),
+            filtered[index],
+        ) {
             (Some(raw), Some(filtered)) if raw.is_finite() && filtered.is_finite() => {
                 current_raw.push(raw);
                 current_filtered.push(filtered);
@@ -1101,10 +1104,7 @@ impl TGADataset {
         }
         let averaged_x = if output_x_name.is_some() {
             Some(synchronized_rolling_values(
-                &x_values,
-                &runs,
-                window,
-                x_column,
+                &x_values, &runs, window, x_column,
             )?)
         } else {
             None
@@ -1127,7 +1127,12 @@ impl TGADataset {
                 .update_schema_for_numeric_transform(column, output_name);
             let quality = maybe_filter_quality(input, output, column, output_name);
             let coverage = filter_coverage(input, output, 0);
-            log_filter_quality("synchronized_rolling_mean", column, output_name, quality.as_ref());
+            log_filter_quality(
+                "synchronized_rolling_mean",
+                column,
+                output_name,
+                quality.as_ref(),
+            );
             self.record_column_transform_with_inputs_and_coverage(
                 column,
                 output_name,
@@ -1144,7 +1149,8 @@ impl TGADataset {
             );
         }
         if let (Some(name), Some(output)) = (&output_x_name, &averaged_x) {
-            self.schema.update_schema_for_numeric_transform(x_column, name);
+            self.schema
+                .update_schema_for_numeric_transform(x_column, name);
             let quality = maybe_filter_quality(&x_values, output, x_column, name);
             let coverage = filter_coverage(&x_values, output, 0);
             self.record_column_transform_with_inputs_and_coverage(
@@ -1744,9 +1750,7 @@ impl TGADataset {
                 .clone();
         }
         self.push_undo_snapshot();
-        for ((col, raw_values), (_, out_name, output)) in
-            inputs.iter().zip(results.iter())
-        {
+        for ((col, raw_values), (_, out_name, output)) in inputs.iter().zip(results.iter()) {
             let quality = maybe_filter_quality(raw_values, output, col, out_name);
             let coverage = filter_coverage(raw_values, output, 0);
             log_filter_quality("lowess", col, out_name, quality.as_ref());

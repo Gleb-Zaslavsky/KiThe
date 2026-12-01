@@ -1471,6 +1471,19 @@ mod tests {
                 .filter(|point| point.report().used_extensive_normalization_recovery())
                 .count()
         );
+        assert_eq!(
+            range.report().extensive_normalization_recoveries(),
+            range.report().small_scale_preconditioned_points()
+                + range.report().numerical_normalization_recoveries()
+        );
+        assert_eq!(
+            range.report().small_scale_preconditioned_points(),
+            range
+                .points()
+                .iter()
+                .filter(|point| point.report().used_small_scale_preconditioning())
+                .count()
+        );
         for (point, case) in range.points().iter().zip(selected) {
             assert!(point.solution().temperature().is_finite());
             assert!(
@@ -1484,16 +1497,18 @@ mod tests {
         }
         println!("NASA TP-1906/1907 transactional P,H range normalization recovery");
         println!(
-            "factor={factor:.1e} points={} recoveries={}",
+            "factor={factor:.1e} points={} small-scale-preconditioned={} numerical-recoveries={}",
             range.points().len(),
-            range.report().extensive_normalization_recoveries()
+            range.report().small_scale_preconditioned_points(),
+            range.report().numerical_normalization_recoveries()
         );
         for point in range.points() {
             println!(
-                "  {:13.6e} {:>10?} T={:10.6} recovery={} transitions={}",
+                "  {:13.6e} {:>10?} T={:10.6} small-scale-preconditioned={} normalized-path={} transitions={}",
                 point.report().target_enthalpy_joules(),
                 point.report().preparation(),
                 point.solution().temperature(),
+                point.report().used_small_scale_preconditioning(),
                 point.report().used_extensive_normalization_recovery(),
                 point.report().phase_control_transitions(),
             );

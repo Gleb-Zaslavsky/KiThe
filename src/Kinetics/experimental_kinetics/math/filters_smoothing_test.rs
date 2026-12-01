@@ -442,11 +442,7 @@ mod tests {
             .unwrap();
         let frame = synchronized.frame.clone().collect().unwrap();
         let mass = frame.column("rolling_mass").unwrap().f64().unwrap();
-        let temperature = frame
-            .column("rolling_temperature")
-            .unwrap()
-            .f64()
-            .unwrap();
+        let temperature = frame.column("rolling_temperature").unwrap().f64().unwrap();
         let averaged_time = frame.column("rolling_time").unwrap().f64().unwrap();
         let mass_mask = mass.iter().map(|value| value.is_some()).collect::<Vec<_>>();
         assert_eq!(
@@ -465,7 +461,9 @@ mod tests {
         );
         assert_eq!(
             mass_mask,
-            (0..12).map(|index| [2, 3, 10, 11].contains(&index)).collect::<Vec<_>>()
+            (0..12)
+                .map(|index| [2, 3, 10, 11].contains(&index))
+                .collect::<Vec<_>>()
         );
         assert_eq!(mass.get(3), Some(2.0));
         assert_eq!(temperature.get(3), Some(302.0));
@@ -479,7 +477,10 @@ mod tests {
             Some("rolling_temperature")
         );
         assert_eq!(
-            synchronized.history_of_operations.vector_of_operations.len(),
+            synchronized
+                .history_of_operations
+                .vector_of_operations
+                .len(),
             history_before + 1
         );
         assert_eq!(synchronized.undo_depth(), undo_before + 1);
@@ -517,7 +518,11 @@ mod tests {
                 None,
             )
             .unwrap_err();
-        assert!(no_common_window.to_string().contains("longest segment has 1 rows"));
+        assert!(
+            no_common_window
+                .to_string()
+                .contains("longest segment has 1 rows")
+        );
         let conflicting_name = dataset
             .clone()
             .rolling_mean_columns_synchronized_as(
@@ -588,7 +593,10 @@ mod tests {
             .clone()
             .trim_null_edges_for_columns(&["mass", "temperature"]);
         assert!(matches!(result, Err(TGADomainError::InvalidOperation(_))));
-        assert_eq!(ds.history_of_operations.vector_of_operations.len(), history_len);
+        assert_eq!(
+            ds.history_of_operations.vector_of_operations.len(),
+            history_len
+        );
         assert_eq!(ds.undo_depth(), undo_depth);
 
         let mut all_null = ds.clone();
@@ -1401,7 +1409,10 @@ mod tests {
             .hampel_filter_as("mass_lsq", 5, 3.0, HampelStrategy::Drop, Some("mass_drop"))
             .unwrap_err();
 
-        assert!(err.to_string().contains("Hampel Drop removes complete dataframe rows"));
+        assert!(
+            err.to_string()
+                .contains("Hampel Drop removes complete dataframe rows")
+        );
         assert_eq!(dataset.list_of_columns(), columns_before);
         assert_eq!(
             dataset.history_of_operations.vector_of_operations.len(),
@@ -1410,7 +1421,10 @@ mod tests {
         assert_eq!(dataset.undo_depth(), undo_depth_before);
         let after = dataset.frame().clone().collect().unwrap();
         assert_eq!(before.shape(), after.shape());
-        assert_eq!(before.column("time").unwrap(), after.column("time").unwrap());
+        assert_eq!(
+            before.column("time").unwrap(),
+            after.column("time").unwrap()
+        );
         assert_eq!(
             before.column("mass").unwrap(),
             after.column("mass").unwrap()
@@ -1442,7 +1456,10 @@ mod tests {
             .hampel_filter_as("mass", 5, 3.0, HampelStrategy::Drop, Some("mass_drop"))
             .unwrap_err();
 
-        assert!(err.to_string().contains("Hampel Drop removes complete dataframe rows"));
+        assert!(
+            err.to_string()
+                .contains("Hampel Drop removes complete dataframe rows")
+        );
         assert_eq!(
             dataset.history_of_operations.vector_of_operations.len(),
             history_before
@@ -2347,8 +2364,16 @@ mod tests {
                 col
             );
         }
-        assert_eq!(df.height(), 300, "source temperature nulls must not trim the resampled grid");
-        assert!(!new_columns.iter().any(|column| column == "alpha" || column == "eta"));
+        assert_eq!(
+            df.height(),
+            300,
+            "source temperature nulls must not trim the resampled grid"
+        );
+        assert!(
+            !new_columns
+                .iter()
+                .any(|column| column == "alpha" || column == "eta")
+        );
 
         assert_eq!(
             ds2.schema.columns.get("dT/dt").unwrap().unit,

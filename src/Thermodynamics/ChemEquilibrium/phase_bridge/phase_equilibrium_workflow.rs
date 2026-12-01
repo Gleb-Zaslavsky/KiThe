@@ -2302,7 +2302,7 @@ mod tests {
         let inventory = ElementInventory::from_amounts([("H", 4.0), ("O", 2.0)])
             .expect("element inventory must validate");
         let policy = EquilibriumCandidatePolicy::default()
-            .with_library_preference(vec!["NASA_gas".to_string()])
+            .with_allowed_libraries(vec!["NASA_gas".to_string()])
             .with_temperature_range(1_200.0, 1_200.0)
             .expect("candidate temperature range must validate")
             .with_max_candidates(1)
@@ -2348,7 +2348,7 @@ mod tests {
         let inventory = ElementInventory::from_amounts([("H", 4.0), ("O", 2.0)])
             .expect("element inventory must validate");
         let policy = EquilibriumCandidatePolicy::default()
-            .with_library_preference(vec!["NASA_gas".to_string()])
+            .with_allowed_libraries(vec!["NASA_gas".to_string()])
             .with_temperature_range(1_200.0, 1_200.0)
             .expect("temperature selection range must validate")
             .with_max_candidates(3)
@@ -2425,8 +2425,8 @@ mod tests {
         let inventory = ElementInventory::from_amounts([("H", 1.0), ("O", 1.0)])
             .expect("closed H/O inventory must validate");
         let policy = EquilibriumCandidatePolicy::default()
-            .with_library_preference(vec!["NASA_gas".to_string(), "NASA_cond".to_string()])
-            .with_temperature_range(300.0, 3_000.0)
+            .with_allowed_libraries(vec!["NASA_gas".to_string(), "NASA_cond".to_string()])
+            .with_temperature_range(300.0, 600.0)
             .expect("real fixture range must validate")
             .with_max_candidates(4)
             .expect("real fixture candidate cap must validate");
@@ -3158,6 +3158,10 @@ mod tests {
             outcome.solution().build_report().lookup_report(),
             outcome.lookup_report()
         );
+        let report_table = outcome.lookup_report().render_table();
+        assert!(report_table.contains("NIST fallback=enabled"));
+        assert!(report_table.contains("N2"));
+        assert!(report_table.contains("NASA_gas"));
     }
 
     #[test]

@@ -51,11 +51,7 @@ pub struct TransformCoverage {
 }
 
 impl TransformCoverage {
-    pub fn from_values(
-        input: &[Option<f64>],
-        output: &[Option<f64>],
-        rows_removed: usize,
-    ) -> Self {
+    pub fn from_values(input: &[Option<f64>], output: &[Option<f64>], rows_removed: usize) -> Self {
         fn counts(values: &[Option<f64>]) -> (usize, usize, usize, usize, usize) {
             let is_finite = |value: &Option<f64>| value.is_some_and(f64::is_finite);
             let first = values.iter().position(is_finite);
@@ -391,7 +387,9 @@ impl ColumnTransformStep {
             .map(|q| format!("\n{}", q.pretty_lines().join("\n")))
             .unwrap_or_default();
 
-        let coverage = self.coverage.as_ref()
+        let coverage = self
+            .coverage
+            .as_ref()
             .map(|coverage| format!("\n    coverage: {}", coverage.summary()))
             .unwrap_or_default();
 
@@ -713,12 +711,19 @@ mod tests {
         let encoded = serde_json::to_value(&provenance).unwrap();
         let decoded: ColumnProvenance = serde_json::from_value(encoded.clone()).unwrap();
         assert_eq!(
-            decoded.steps[0].coverage.as_ref().unwrap().input_missing_internal,
+            decoded.steps[0]
+                .coverage
+                .as_ref()
+                .unwrap()
+                .input_missing_internal,
             1
         );
 
         let mut legacy = encoded;
-        legacy["steps"][0].as_object_mut().unwrap().remove("coverage");
+        legacy["steps"][0]
+            .as_object_mut()
+            .unwrap()
+            .remove("coverage");
         let decoded_legacy: ColumnProvenance = serde_json::from_value(legacy).unwrap();
         assert!(decoded_legacy.steps[0].coverage.is_none());
     }
@@ -726,13 +731,7 @@ mod tests {
     #[test]
     fn coverage_counts_non_finite_samples_as_invalid() {
         let coverage = TransformCoverage::from_values(
-            &[
-                None,
-                Some(f64::NAN),
-                Some(1.0),
-                Some(f64::INFINITY),
-                None,
-            ],
+            &[None, Some(f64::NAN), Some(1.0), Some(f64::INFINITY), None],
             &[Some(1.0), Some(f64::NEG_INFINITY), None],
             0,
         );

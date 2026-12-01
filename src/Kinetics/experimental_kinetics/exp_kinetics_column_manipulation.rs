@@ -2156,8 +2156,7 @@ impl TGADataset {
             let noise = if diffs.is_empty() {
                 0.0
             } else {
-                diffs.iter().map(|value| value.powi(2)).sum::<f64>().sqrt()
-                    / diffs.len() as f64
+                diffs.iter().map(|value| value.powi(2)).sum::<f64>().sqrt() / diffs.len() as f64
             };
 
             println!(
@@ -2294,13 +2293,8 @@ mod nullable_statistics_tests {
 
     #[test]
     fn difference_statistic_does_not_bridge_null_gaps() {
-        let differences = adjacent_finite_differences(&[
-            Some(0.0),
-            Some(1.0),
-            None,
-            Some(100.0),
-            Some(101.0),
-        ]);
+        let differences =
+            adjacent_finite_differences(&[Some(0.0), Some(1.0), None, Some(100.0), Some(101.0)]);
 
         assert_eq!(differences, vec![1.0, 1.0]);
     }
@@ -2378,9 +2372,7 @@ pub fn column_stats(df: &DataFrame, col: &str) -> Result<ColumnStats, TGADomainE
     let invalid_indices = optional_values
         .iter()
         .enumerate()
-        .filter_map(|(index, value)| {
-            value.filter(|value| !value.is_finite()).map(|_| index)
-        })
+        .filter_map(|(index, value)| value.filter(|value| !value.is_finite()).map(|_| index))
         .collect::<Vec<_>>();
     if !invalid_indices.is_empty() {
         return Err(TGADomainError::InvalidColumnValues {

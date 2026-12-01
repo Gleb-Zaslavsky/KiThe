@@ -433,12 +433,20 @@ impl SubstanceSystemFactory {
         permitted_libraries: &[String],
         explicit_search_instructions: Option<&HashMap<String, String>>,
     ) {
+        let preferred = library_priorities
+            .iter()
+            .map(|library| ThermoData::canonical_library_name(library))
+            .collect::<HashSet<_>>();
         subs_data.set_multiple_library_priorities(
             library_priorities.to_vec(),
             LibraryPriority::Priority,
         );
         subs_data.set_multiple_library_priorities(
-            permitted_libraries.to_vec(),
+            permitted_libraries
+                .iter()
+                .filter(|library| !preferred.contains(&ThermoData::canonical_library_name(library)))
+                .cloned()
+                .collect(),
             LibraryPriority::Permitted,
         );
         if let Some(instructions) = explicit_search_instructions {

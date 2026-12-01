@@ -505,12 +505,14 @@ fn story_three_noisy_isothermal_runs_recover_arrhenius_parameters_and_export() {
         super::support::click_menu_entry(harness, "Kinetic Methods", "Isoconversional");
         harness.get_by_label("Calculate").click();
         harness.run();
-        assert!(harness
-            .state()
-            .app
-            .kinetic_methods_state
-            .isoconversional_status
-            .starts_with("Done."));
+        assert!(
+            harness
+                .state()
+                .app
+                .kinetic_methods_state
+                .isoconversional_status
+                .starts_with("Done.")
+        );
     });
 }
 
@@ -597,13 +599,15 @@ fn story_isothermal_golden_pipeline_runs_without_measured_temperature() {
         assert!(output.dataset.schema.mass.is_some());
         assert_eq!(output.meta.resolved_thermal_mode(), crate::Kinetics::experimental_kinetics::experiment_series_main::ExperimentThermalMode::Isothermal);
         assert!(model.message.contains("Golden Pipeline completed"));
-        assert!(harness
-            .state()
-            .app
-            .quick_actions_state
-            .golden_pipeline_dialog
-            .quality_report
-            .is_some());
+        assert!(
+            harness
+                .state()
+                .app
+                .quick_actions_state
+                .golden_pipeline_dialog
+                .quality_report
+                .is_some()
+        );
         assert!(model.series.get_experiment_by_id("isothermal_t_m").is_err());
     });
 }
@@ -742,18 +746,22 @@ fn story_isothermal_method_rejects_series_without_isothermal_metadata() {
         super::support::click_menu_entry(harness, "Kinetic Methods", "Isoconversional");
         harness.get_by_label("Calculate").click();
         harness.run();
-        assert!(harness
-            .state()
-            .app
-            .kinetic_methods_state
-            .isoconversional_status
-            .contains("Error"));
-        assert!(!harness
-            .state()
-            .app
-            .model
-            .list_of_experiments()
-            .contains(&"isoconversional_result".to_string()));
+        assert!(
+            harness
+                .state()
+                .app
+                .kinetic_methods_state
+                .isoconversional_status
+                .contains("Error")
+        );
+        assert!(
+            !harness
+                .state()
+                .app
+                .model
+                .list_of_experiments()
+                .contains(&"isoconversional_result".to_string())
+        );
     });
 }
 

@@ -202,8 +202,7 @@ impl PlotModel {
         if let Err(error) = plot_result {
             for result in results {
                 self.plots.retain(|plot| {
-                    plot.experiment_id != result.experiment_id
-                        || plot.y_name != output_column
+                    plot.experiment_id != result.experiment_id || plot.y_name != output_column
                 });
             }
             self.reset_view();

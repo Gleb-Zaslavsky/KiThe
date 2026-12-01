@@ -3148,8 +3148,11 @@ impl EquilibriumApp {
                                     report.formulation_reuses()
                                 ));
                                 ui.end_row();
-                                ui.label("Normalization recoveries");
-                                ui.label(report.extensive_normalization_recoveries().to_string());
+                                ui.label("Small-scale preconditioning");
+                                ui.label(report.small_scale_preconditioned_points().to_string());
+                                ui.end_row();
+                                ui.label("Numerical normalization recoveries");
+                                ui.label(report.numerical_normalization_recoveries().to_string());
                                 ui.end_row();
                                 ui.label("Phase-control transitions");
                                 ui.label(report.phase_control_transitions().to_string());

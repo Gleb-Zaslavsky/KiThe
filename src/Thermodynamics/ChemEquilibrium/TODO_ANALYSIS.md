@@ -6,6 +6,265 @@ This checklist covers `Thermodynamics/ChemEquilibrium` only. Its goal is one
 maintainable equilibrium engine with explicit numerical policies, typed failure
 reporting, independent validation, and deterministic tests.
 
+## DATA-01..06 - Thermochemistry acquisition audit (2026-11-30)
+
+Status: active. DATA-01..06 implementation and verification are complete,
+except for explicitly conditional follow-ups: refresh content hashes when
+canonical data changes, and revisit NUIG only with a verified notation parser.
+Property-capability grouping is deferred until a concrete consumer needs it.
+Keep observations, proposals, and verified runtime guarantees distinct.
+
+### Scope and existing guarantees
+
+- Preserve the numerical equilibrium algorithms, normalization policies, solver
+  ordering, and physical acceptance tolerances. This work concerns acquisition
+  and qualification of input data, not nonlinear-solver optimization.
+- `SubsData` (`../User_substances.rs` and `../User_substances2.rs`) is a shared
+  service for all calculators, supporting BOTH thermochemistry and transport.
+  Do not turn it into an equilibrium-only resolver or redefine its general
+  "nothing found" predicate to mean "thermochemistry missing".
+- Preserve the shared immutable `ThermoRepository` lifecycle and caller-injected
+  offline repositories. Do not reopen/parse the catalog for each solver call.
+- Temperature checks ALREADY exist downstream of candidate discovery:
+  `phase_bridge/phase_equilibrium_problem.rs` selects native coefficients at
+  fixed P,T and refreshes them at range points; the older sweep path in
+  `equilibrium_log_moles.rs` partitions points by coefficient intervals.
+  `ph/equilibrium_ph_thermochemistry.rs` refreshes numerical thermochemistry
+  across native intervals and prevents a single symbolic P,H formula from
+  spanning incompatible coefficient intervals for the active components.
+- The discovery-stage temperature issue below is NOT evidence that the solver
+  blindly extrapolates coefficients. Distinguish pointwise validity, continuous
+  coverage by multiple polynomials, and validity of ONE symbolic polynomial.
+- Network NIST remains opt-in. Correctness tests must be deterministic/offline;
+  no release benchmarks or filesystem/network performance gates are required.
+
+### Findings to reproduce and close
+
+| ID | Source/data observation | Consequence and qualification |
+| --- | --- | --- |
+| DATA-F01 | `substance_base_v2.json` has 748 `NASA_gas`, 382 `NASA_cond`, and 2852 `nuig_thermo` records. `elements.json` indexes all 748/382 NASA keys but none of the 2852 NUIG keys. | Element discovery cannot consider NUIG records even when that library is explicitly selected. This is index coverage, not evidence that all NUIG records have reliable composition or are suitable equilibrium candidates. |
+| DATA-F02 | Explicit lookup in `SubsData::search_substances` sorted Priority and Permitted groups alphabetically. Candidate selection preserved its explicit library order but used the list as an allowlist. | Closed below: explicit lookup is caller-ordered; candidate source selection is now named/documented as an allowlist. |
+| DATA-F03 | `phase_factory::apply_lookup_policy` applied Priority first and Permitted second; overlap lost Priority. | Closed below: canonical overlap remains primary and is removed from fallback before applying policy. |
+| DATA-F04 | Empty builder lookup did not populate any local search list despite the repository containing ordered library lists. | Closed below: empty policy searches loaded local repository defaults; network NIST remains disabled. |
+| DATA-F05 | The `FromElements` branch used its candidate policy and phase plan, silently ignoring common builder source settings and NIST fallback. | Closed below: branch-inapplicable common source settings return a typed facade error; candidate allowlist and phase-plan pins remain authoritative. |
+| DATA-F06 | Candidate `temperature_ranges` recognizes top-level `T`, temperature, or range fields. None of the inspected records in the three bundled thermo libraries has such a field; NASA coefficients/intervals are encoded in `Cp`. Unknown support is retained. | Discovery cannot confirm temperature coverage for these records. Existing downstream coefficient selection remains authoritative. |
+| DATA-F07 | NIST fallback uses `get_not_found_substances`; its `is_missing` requires BOTH thermo and transport to be missing. | A transport-only hit suppresses thermochemistry fallback. Fix the fallback's property-specific eligibility, not the meaning of generic missing-data reporting. |
+| DATA-F08 | NIST fallback returns `Ok` when any requested substance was retrieved, even if other retrievals failed. | Audit preservation of per-record failure context and the subsequent completeness check. This is not proof that an incomplete equilibrium solution is published. |
+
+Decision (2026-11-30): defer `nuig_thermo` element discovery. Its bundled
+records have no explicit `composition`, and NUIG species notation needs its own
+domain-aware interpretation (some labels encode structural information such
+as unsaturation). Do not infer elemental formulae from NUIG keys or pass them
+through the generic molecular-formula parser. Keep current NUIG thermochemistry
+lookup behavior unchanged. Revisit only with a dedicated parser backed by
+verified NUIG notation rules and record-level fixtures. Until then, the catalog
+coverage audit should classify NUIG composition as unavailable/deferred, not
+as missing element-index data that can safely be auto-generated.
+
+NIST support must not be confused with a complete installed NIST catalog:
+`NIST`/`NIST9` handlers support local data, and a reviewed offline water-gas
+Shomate fixture exists under `frozen_reference/data/nist_webbook/`. The inspected
+default `substance_base_v2.json` has no NIST section. Online fallback retrieves
+known requested substances; it is not an elemental candidate enumeration API.
+`CEA` and `Aramco_transport` in this catalog are transport sources, not extra
+equilibrium thermochemistry libraries.
+
+### DATA-01 - Characterization before behavior changes
+
+- [x] Add an offline element-index audit: record totals and composition
+  availability by library, absent index entries, dangling references,
+  malformed entries, and duplicate index pairs. The audit is read-only and
+  reports per-record issues.
+- [x] Extend the read-only audit with duplicate canonical source-address
+  detection before JSON object deserialization loses duplicate keys. It detects
+  both repeated raw keys and distinct library aliases resolving to the same
+  canonical `(library, substance)` address. Property-capability grouping is
+  deferred until a concrete consumer needs it.
+- [x] Capture the observed NASA/NUIG coverage above as dated evidence, not an
+  assertion that these counts must remain unchanged when the catalog grows.
+- [x] Use a small injected repository to compare explicit-species and
+  element-discovery routes with identical components, phases, source pins,
+  inventory, conditions, seed, and solver policy. Assert record provenance,
+  composition, topology, balances, and equilibrium output parity. The fixture
+  contains only three filtered NASA gas records (H2, H2O, O2); both routes use
+  the same ordered phase, pinned source, inventory, feasible numerical seed,
+  P,T conditions, and production cascade. It asserts exact source identities,
+  candidate provenance, physical acceptance, balances, and component-mole
+  parity.
+- [x] Characterize empty lookup, reversed preference order,
+  Priority/Permitted overlap, hard pins, and builder settings used with
+  `FromElements`; these observations became the source-policy regressions below.
+- [x] Add an explicit canonicalization case for `Cantera_nasa_base_gas` in
+  both explicit and candidate lookup characterization.
+- [x] Decide and implement the source-preference contract shared by
+  `SubsData`, phase resolution, candidate discovery, and the equilibrium facade.
+
+### DATA-02 - Reliable elemental discovery coverage (existing explicit-composition libraries)
+
+- [x] Inspect bundled NUIG payload shape and current handler: all 2852 records
+  contain `Cp` and `model`, but no `composition`; no dedicated NUIG composition
+  parser was found. Defer NUIG pending notation research and a dedicated parser.
+- [x] Audit composition and index coverage for the existing NASA gas and
+  condensed libraries, whose records carry explicit composition. Treat
+  transport-only libraries and composition-less thermo sources as not
+  applicable/deferred, not as failed elemental-index generation.
+- [x] Find/reuse the catalog/index generation path. Extend it only from
+  reviewed composition data; do not infer formulae from arbitrary species IDs,
+  conflate isomers with equal formulae, or silently guess missing atoms. The
+  generator now reuses the strict composition parser and rejects malformed
+  explicit payloads with library/species context.
+- [x] Add only records with explicit, validated composition to the element
+  index with traceable source identity. The read-only audit lists records whose
+  composition is unavailable; NUIG remains excluded pending a verified parser.
+- [x] Test SubsetOf/ExactSet/AnyRequested selection, expected candidates and
+  false positives, library restrictions, duplicates, and truncation reporting.
+- [x] Characterize candidate quality when `max_candidates` is active. An
+  injected H/O repository proves truncation can remove a necessary carrier:
+  for `b(H)=2, b(O)=4`, cap 2 selects `H2/H2O` in deterministic name order and
+  excludes `O2`, making the inventory unrepresentable; cap 3 retains `O2`, and
+  `H2O=1, O2=1.5` represents it exactly. The existing DATA-06 real-catalog story
+  separately confirms that its cap-3 universe passes physical acceptance.
+  Decision: retain deterministic source-rank/name ordering and treat the
+  explicit cap as a caller-requested truncation, not an implicit
+  chemistry-aware ranking or representability guarantee. The selection report
+  exposes truncation and the excluded rows; callers must not equate a
+  non-empty selection with an inventory-feasible universe. Do not add a
+  per-query ranking/optimization pass without a separate design and measured
+  need.
+- [x] Keep candidate discovery (which substances?) separate from inventory
+  constraints (how many atoms?). Preserve explicit phase assignment and early
+  representability checks.
+- [x] Add an end-to-end explicit-species versus FromElements parity story with
+  identical source pins, phases, inventory, conditions, seed, and solver policy.
+  The matching-universe story asserts phase specs, element totals, component
+  moles, and temperature parity; a companion story verifies that an explicitly
+  restricted species set is intentionally not the same universe as discovery.
+- [x] Make multi-file library mutation transactional against returned
+  filesystem/write failures. Upsert, drop, typed writes, all-keys regeneration,
+  and element-index generation now stage serialized output beside each target,
+  then publish with per-file rename and restore backups on a later failure.
+  Failure injection verifies byte-for-byte restoration after one file has
+  already been installed. This is rollback-safe for ordinary returned I/O
+  errors, not crash-atomic across process/power loss between renames; startup
+  recovery for interrupted transactions remains a separate future requirement
+  only if that durability level is needed.
+- [ ] If canonical data changes, update/review its content-hash manifest and
+  affected fixture expectations. Do not silently alter default candidate sets.
+
+### DATA-03 - Source policy contract (implemented)
+
+- [x] Empty explicit lookup uses the already-loaded repository's deterministic
+  thermochemistry and transport library lists as primary sources. This does not
+  enable online NIST fallback and does not change candidate species discovery.
+- [x] Explicit lookup searches `prefer_libraries` in caller order, then searches
+  `permit_libraries` in caller order only for still-missing property types. If
+  either list is configured, their union is the complete local-source allowlist;
+  sources outside it are excluded. If both are empty, repository defaults apply.
+- [x] A canonical source appearing in both lists remains primary. Aliases are
+  canonicalized before overlap handling. Policy order is maintained when the
+  caller configures it; the lookup path no longer alphabetically sorts the
+  source map on every search.
+- [x] Component-specific source instructions are hard pins. A missing,
+  incompatible, or malformed pinned record is not silently replaced by another
+  local source or network fallback.
+- [x] Candidate discovery uses a strict ordered allowlist via
+  `with_allowed_libraries`; it is not a soft preference that expands to every
+  repository source. `FromElements` uses candidate selection plus exact phase
+  plan pins, and returns a typed error if general source lists, component pins,
+  or network NIST fallback are also supplied to the facade.
+- [x] Network NIST fallback remains explicitly opt-in and follows local lookup;
+  an explicit non-NIST component pin remains hard and cannot fall through to
+  NIST. Candidate enumeration never uses network NIST.
+- [x] Regression coverage includes repository defaults, caller order, aliases,
+  primary/fallback overlap, permitted fallback, hard-pin precedence and no
+  fallback on an incompatible pin, and rejection of branch-inapplicable
+  `FromElements` settings.
+
+### DATA-04 - Temperature coverage at discovery/preflight
+
+- [x] Add a typed handler API for individual native coefficient intervals and
+  use it for candidate screening; NASA no longer relies on guessed top-level
+  JSON range field names. Keep the generic metadata reader as a fallback for
+  formats without a native handler representation.
+- [x] Represent unknown coverage distinctly from unsupported coverage and
+  accept a continuous request when the union of native intervals covers it;
+  a gap is unsupported even when the request lies inside the min/max envelope.
+- [x] Stabilize union coverage as the shared public
+  `DBhandlers::thermo_api::temperature_intervals_cover_range` contract. It is
+  allocation-free, accepts unsorted/overlapping intervals, treats endpoints as
+  inclusive, and fails closed on malformed intervals and requests.
+- [x] Test adjacent intervals, a real gap, lower out-of-domain coverage, and a
+  bundled NASA H2O record whose 200-1000 K and 1000-6000 K ranges jointly cover
+  900-1500 K.
+- [x] Test exact endpoints and single-interval coverage. A real ignored P,H
+  boundary story still rejects one symbolic polynomial spanning 900-1100 K
+  across the NASA switch at 1000 K; candidate discovery's union-of-intervals
+  result does not relax that separate symbolic capability rule.
+- [x] Verify the existing P,H route/capability behavior with the real-data
+  boundary story. P,T interval refresh remains governed by its existing
+  production paths; no second thermochemistry evaluator or tolerance change
+  was introduced.
+- [x] Keep continuous-range checks separate from discrete grid-point checks.
+  Reviewed current API: candidate discovery accepts a continuous interval and
+  exposes no discrete-grid policy, so a grid-specific check is not applicable
+  today. Add one only alongside a future grid-specific discovery API.
+- [x] Use fast read-only extraction of native interval bounds during candidate
+  screening. Against 1,126 supported bundled NASA records, the release-only
+  diagnostic measured 8.60x lower interval-screening time than constructing
+  and parsing a full handler (details in `STORY_TESTS.md`). This is a local
+  metadata microbenchmark, not a workflow performance claim or perf gate.
+
+### DATA-05 - Property-aware NIST fallback
+
+- [x] Select thermochemistry-missing substances for thermochemistry fallback
+  while retaining the shared transport/thermo search-state model.
+- [x] Add an injectable offline retrieval boundary and local Shomate fixture;
+  verify mixed successful and failed records, per-record failure context,
+  exact Gas/Liquid/Solid dispatch, rejection of ambiguous Condensed before any
+  retrieval call, preservation of already-found thermo data, non-NIST hard
+  pins, and retry of a prior NIST failure.
+- [x] Verify that partial fallback success cannot produce the complete Gibbs
+  closure map required by equilibrium preparation while a required species is
+  unresolved. The regression reaches the production Gibbs-closure builder and
+  asserts `CalculatorNotAvailable { substance, calc_type: "Thermo" }` before
+  nonlinear solver dispatch; it does not execute the nonlinear solver.
+- [x] Exercise the production online NIST retrieval path with one live CO gas
+  success and one live invalid-query failure. These verify the WebBook handler
+  and typed publication/error paths, but make no broad service-availability or
+  performance guarantee. Keep online provenance separate from local Shomate
+  lookup and do not infer an elemental search index from NIST fallback.
+- [x] Preserve a typed per-record source for a failed NIST attempt when other
+  records succeed. Search-state snapshots share the typed `SubsDataError` via
+  `Arc`; the rendered message remains available to the existing summary API.
+
+### DATA-06 - Integration evidence and reporting
+
+- [x] Extend existing selection/provenance reports, without a parallel reporting
+  hierarchy, to explain missing records/index coverage, source choices, phase
+  matching, temperature coverage, fallback, and candidate limits. Reports now
+  expose per-element index counts and searched libraries, exact selected
+  source keys, temperature intervals, rejection counts, actual resolved
+  phase/property sources, and the fallback policy. The human-readable selector
+  table caps rejection detail rows while retaining every typed rejection in
+  the report object.
+- [x] Add end-to-end offline P,T-range and P,H stories from request through
+  resolved coefficients to physically accepted output. Match source and species
+  sets before claiming parity between explicit and discovered systems. The
+  offline FromElements range story compares exact selected `library/record_key`
+  sets across P,T and P,H and checks residual, physical balance, enthalpy, and
+  published moles. It does not claim parity with an explicit species universe.
+- [x] Run targeted debug correctness tests for each change and affected
+  resolver, DBhandler audit, and equilibrium suites. GUI tests were not needed:
+  no GUI request or source-policy mapping changed.
+- [x] Record commands, actual outcomes, source identities, coverage tables, and
+  remaining limitations in `STORY_TESTS.md`.
+
+DATA-01/03 source-policy semantics, injected-repository parity, and raw
+duplicate-address auditing are covered. Remaining items are conditional:
+refresh the content manifest if canonical data changes, and revisit NUIG only
+after its notation rules can support a dedicated composition parser. Keep
+those separate from the completed source-selection contract.
+
 ## Current Regression Follow-Up
 
 - [x] Reconcile nested P,H range build expectations with proactive small-scale
@@ -7721,7 +7980,7 @@ not an established production defect.
   were removed. Interval selection, canonical component ordering, error fields,
   and timing stages remain unchanged. The bridge-focused regression run passed
   `30 passed, 0 failed`.
-- [ ] **Reduce owned-runner and scaling churn.** Make single-start execution
+- [x] **Reduce owned-runner and scaling churn.** Make single-start execution
   borrow prepared structure, move cache-miss-only construction into the miss
   branch, and preserve validated row scaling for callbacks. Test multi-start
   order/ties, cancellation, dimensions, accepted reports, and finite
@@ -7740,6 +7999,13 @@ not an established production defect.
     rejection, and finite-difference agreement of scaled/unscaled Jacobians.
     The focused bridge run passed `35 passed, 0 failed`, followed by the full
     ChemEquilibrium regression run with `1033 passed, 0 failed`.
+  - [x] Callback scale reuse (2026-12-01): `PreparedEquilibriumRunner` now
+    retains one validated `ResidualScalingContract` for the whole solve and
+    applies it directly to residual/Jacobian outputs. This removes a scale
+    vector clone, contract allocation, and repeated validation from every
+    callback. The obsolete raw-scale accessor was deleted. Focused bridge
+    tests passed `35/35`; no wall-time speedup is claimed without a paired
+    benchmark.
 - [ ] **Unify independent element-column selection.** Compare
   `deterministic_element_basis` with active-set `independent_column_basis`;
   extract one concrete helper only if wrapper-specific validation remains
@@ -10229,8 +10495,10 @@ predate this interaction and are not current evidence.
   temperature delta stayed below `9e-7 K`. The release run took `0.29 s` after
   compilation, but did not isolate policy wall time; no performance conclusion
   follows from that total.
-- [ ] Register and verify the orphaned Shomate metadata fixture separately;
-  the catalog completeness failure is unrelated to P,H normalization.
+- [x] Keep the independent Shomate metadata fixture registered as auxiliary
+  thermochemistry metadata, not as a frozen rows dataset. Story 133 verifies
+  catalog coverage, the offline NIST anchor, and the bundled content manifest;
+  it is unrelated to P,H normalization.
 
 Paired debug and release results are recorded in Story Tests 129. All 18 range
 points passed the physical enthalpy and scale-aware element-balance gates. In
@@ -10238,5 +10506,48 @@ these three fixtures, proactive normalization produced 3 formulation builds
 per range; failure-only normalization produced 1, with the same 2 continuation
 hand-offs. Temperature differences between policies were at most `9e-7 K`.
 This supports current correctness on the measured fixtures, but is not a
-universal scale guarantee or an isolated performance comparison. The separate
-Shomate catalog registration remains open.
+universal scale guarantee or an isolated performance comparison. The Shomate
+catalog item is already closed by Story 133; it is recorded here only to avoid
+mistaking it for evidence about P,H normalization.
+
+## Architecture review follow-ups (2026-12-01)
+
+- [x] **P,H normalization parity for prepared sessions at small elemental
+  scales.** Compare one-shot point, one-target range, and prepared session for
+  identical fixed gas phases, elemental inventory, initial numerical seed,
+  monolithic mode, backend, target enthalpy, and bounds at inventory factors
+  `1e-2` and `1e-6`. Record temperature, published moles, raw physical
+  balance, enthalpy acceptance, and typed normalization evidence. First prove
+  whether the direct prepared solve is materially different; do not change
+  proactive policy or tolerances to make routes agree. One fixed elemental
+  fixture at both scales passes all three paths with equivalent published
+  temperature, composition, enthalpy, and physical balances. Prepared solves
+  carry no normalization evidence while one-shot/range report proactive
+  preconditioning. No correctness discrepancy was found.
+- [x] **Clarify capsule `structure_fingerprint` semantics.** It now includes
+  a stable fingerprint of canonical `(library, record_key)` identities and
+  index anomalies. This is identity/structure evidence, not a substitute for
+  the thermodata content-hash manifest. The catalog report computes the
+  identity fingerprint while its canonical sets are already in memory, without
+  retaining a second copy of every pair. Capsule schema version is now 3.
+- [x] **Separate proactive P,H preconditioning from reactive recovery counts.**
+  The existing `ExtensiveNormalizationTrigger` distinguishes
+  `SmallScalePreconditioning` from `NumericalFailure`; range reports now expose
+  both categories independently without adding timers or changing solve
+  behavior.
+- [x] **Do not report a false candidate truncation for duplicate records.**
+  Check already-selected substances before applying `max_candidates` to a
+  lower-priority library copy. Add a paired cap/no-cap test proving the
+  selected physical universe is unchanged and the duplicate is reported as
+  `LibraryNotPreferred`, not `CandidateLimit`.
+- [x] **Catalog writer: reject directory/symlink targets and preserve
+  foreign stage files.** The staged transaction uses no-follow metadata and
+  only cleans stage files created by the current transaction. Temporary-dir
+  regression tests cover directory rollback and stage-name collision.
+- [x] **Use one atomic path to regenerate `all_keys`.** The public recreation
+  operation now uses the shared deterministic key builder and staged JSON
+  writer; successful regeneration and rollback behavior are covered.
+- [x] **Report backup-cleanup failure after successful publication.** The
+  transaction preserves the committed catalog and returns a typed error naming
+  any backup that could not be removed; it does not pretend publication rolled
+  back.
