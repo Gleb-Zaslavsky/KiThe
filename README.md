@@ -1,485 +1,417 @@
-[TOC]
-
 # KiThe
 
-This is a package of structures, functions and databases useful for such areas as chemical thermodynamics, chemical kinetics, as well as modeling of chemical reactors, combustion, processes in shock tubes and rocket engines, propulsion. 
+KiThe is a Rust toolkit and desktop application for chemical thermodynamics,
+kinetics, and combustion. It turns a physical problem into a numerical solve,
+then exposes the accepted result and the evidence behind it. Use the crate from
+another Rust project for programmatic or repeated calculations, or run the
+standalone application and work through its graphical interface.
 
-PROJECT NEWS: Experimental kinetics pipeline (with GUI)  added
-## Content
-- [Kinetics](#Kinetics)
-- [Thermodynamics](#Thermodynamics)
-- [Chemical thermodynamics](#Chemical_thermodynamics)
-- [Chemical equilibrium](#chemical-equilibrium)
-- [NIST scrapper](#NIST_scrapper)
-- [Testing](#Testing)
-- [Contributing](#contributing)
-- [To do](#to-do)
+## Start here
 
-## Features
-When install as library:
-* Chemical kinetics
-    * crate is equipped with a libraries of kinetic parameters of chemical reactions obtained as a result of parsing publicly available databases;
-    * searching inside local kinetic libraries by reagents, products, etc. 
-    * parsing reaction equations into a list of substances; 
-    * parsing reaction equations into a stoichiometric matrix, matrix of coefficients of direct reactions and matrix  of coefficients of reverse reactions, matrix of degrees of concentration for the kinetic function;
-    * calculation of atomic composition, molar masses and matrix of atomic composition;
-    * Automatic (for found in libs reactions) and by function call constucting of kinetic functions of all main types (elemntary, fall-off, troe, etc) - both rust functions and symbolic expressions;
-    * Automatic chemical mechanism constructor (say you have some reagents and want to find all possible reactions 
-    between original species and all their products)
-* Thermodynamics
-    * many libraries on board with thermodynamics and transport properties (NASA, NASA-CEA, NIST, Aramco transport, etc.) and handlers for them;
-    * search substances thermodynamics and heat-mass transfer data through all libraries with storing of data in a structure;
-    * Calculaton of Gibbs free energy of a given mixure of substances (numerical result at given T, P, concentration) and symbolic Gibbs free energy of a given mixure of substances (symbolic result at given T, P, concentration).
-    * automatic NIST parser for thermochemical data;
-    * CHEMICAL EQUILIBRIUM calculation 
-* Gaseos combustion/Plug-flow steady-state 1D boundary value problem.
-* IVP problem for multiple solid state kinetic models with constant or linear increasing temperature
-* condended phase combustion IVP problem (under development)
-* Experimental Kinetics - data processing pipeline for Thermogravimetric Analysis TGA
-  * raw data manupulations via Polars crate
-  * smothing and filtering: Hampel/MAD, savitzky–golay, LOWESS, splines
-  * Kinetyc methods:
-            * Friedman, 
-             * Ozawa-Flinn-Wall (OFW), 
-             * Kissinger-Akahira-Sunose (KAS), 
-             * Starink,
-             * Vyazovkin,
-             * Kissnger,
-             * Criado,
-             * Combined kinetic analysis
+| Your question | KiThe workflow |
+| --- | --- |
+| What is the equilibrium composition at fixed pressure and temperature? | [Chemical equilibrium: `P,T`](#chemical-equilibrium) |
+| What temperature and composition satisfy a target enthalpy? | [Chemical equilibrium: `P,H`](#chemical-equilibrium) |
+| How does a combustion profile evolve from initial conditions? | [Condensed-phase combustion IVP](#condensed-phase-combustion-ivp) |
+| What steady gas-phase profile satisfies two boundary conditions? | [Gas-phase combustion BVP](#gas-phase-combustion-bvp) |
+| How do concentrations evolve in a prescribed temperature program? | [Kinetic IVPs](#kinetic-ivps) |
+| How can experimental kinetic data be analyzed? | [Experimental kinetics](#experimental-kinetics) |
 
-
- When install as executable:
-  CLI instrument to solve some of the heat-mass transfer, combustion, chemical engeneering problems. Now available:
-  * BVP solver for gas phase steady-state combustion/plug-flow with constant mass velocity BVP problem   
-  * IVP problem for multiple solid state kinetic models with constant or linear increasing temperature.
-  
-  pretty GUI menues:
-
-    * Main menu
-    * Menu for gas phase steady-state combustion/plug-flow with constant mass velocity BVP problem;
-    * Chemical kinetics menu: searching reactions in kinetics libraries, kinetic paramters display;
-    * Thermodynamics menu: Cp, dH, dS and Cp = Cp(T) polynoms for many substances;
-    * Transport properies: Diffusion, viscosity, thermal condusctivity for many substances;
-    * solid state kinetics models
-    * Solid GUI for Thermogravimetric Analysis suite:1) window for columns manipulations, filtering, scaling, filtering and smoothing,2) window for Table operations 3) window to create and redact plots (almost publishing level) 
+To launch the standalone program, run `cargo run` and select **GUI** from the
+interactive menu. The same executable also offers selected terminal workflows.
+For library use, add `KiThe` as a dependency to your Rust project; the
+compilable examples below are the starting point for the public API.
 
 ## Chemical equilibrium
 
-KiThe includes a typed chemical-equilibrium workflow intended for real
-thermochemical calculations rather than a standalone textbook reaction
-solver. It resolves species and phase records from local thermochemical
-libraries, preserves source provenance, validates the resulting phase system,
-and publishes an accepted solution only after nonlinear and conservation
-checks succeed.
+The equilibrium calculator answers fixed-pressure `P,T` and `P,H` questions.
+At `P,T`, it finds the equilibrium composition for a specified temperature.
+At `P,H`, it solves for both temperature and composition at a specified total
+enthalpy. Either can be calculated at one point or across a temperature or
+enthalpy range. Inputs can describe a molecular feed, an elemental inventory,
+or an explicitly declared phase system. Gas, liquid, and solid records retain
+their phase identity, including when a formula occurs in more than one phase.
 
-The calculator supports ideal fixed-pressure systems at constant `P,T` and
-constant `P,H`. Both modes work for a single state and for continued ranges:
-temperature grids for `P,T`, and target-enthalpy grids for `P,H`. Range solves
-reuse accepted states and prepared data while keeping publication
-transactional, so a failed point does not masquerade as a partially completed
-physical result.
+The calculator resolves thermochemical records, checks their applicability to
+the requested conditions, and reports provenance. Fixed-formulation and
+prepared-session workflows reuse work across related points; range execution
+can continue from an accepted state. A failed trial is not silently published
+as a physical solution.
 
-Users can declare a phase system directly or build candidate systems from
-library-backed data. Gas, liquid, and solid records remain phase-qualified,
-which lets the same molecular formula participate independently in different
-physical phases. The workflow records lookup provenance, solver attempts,
-timing, residuals, elemental-balance diagnostics, phase-control transitions,
-and route-specific `P,H` evidence. Several nonlinear backends are available
-through typed policies; conservative validation remains common to all of them.
+The nonlinear backend is selectable: KiThe-native LM, Newton-Raphson, and
+trust-region methods use the calculator's analytical system; RustedSciThe
+(RST) methods use a prepared symbolic residual and Jacobian, with an
+ExprLegacy or AtomView frontend. A policy can request one method or a bounded
+cascade of attempts. Solver convergence alone is not the acceptance contract:
+the calculator also checks residuals, element balances, phase consistency,
+and, for `P,H`, the enthalpy target. Opt-in timing and backend telemetry show
+preparation, attempts, rejection reasons, and the route that produced the
+published result.
 
-The bundled examples in [`examples/chem_equilibrium_guides.md`](examples/chem_equilibrium_guides.md)
-show the four primary scenarios: one-point and range calculations for both
-`P,T` and `P,H`.
+Start with the [equilibrium guide](examples/chem_equilibrium_guides.md), the
+[`P,T` point](examples/chem_equilibrium_pt_point_guide.rs), and the
+[`P,H` point](examples/chem_equilibrium_ph_point_guide.rs). The guide links
+range, elemental-inventory, and phase-resolved examples as well.
 
-## Kinetics
-- parse reaction equations into a list of substances 
-- parse reaction equations into a stoichiometric matrix, matrix of coefficients of direct reactions and matrix of coefficients of reverse reactions, matrix of degrees of concentration for the kinetic function,
-- calculate of atomic composition, molar masses and matrix of atomic composition.
-
-Let us observe the main structure realizing that features
-```rust
-pub struct StoichAnalyzer {
-    pub reactions: Vec<String>, //a vector of reactions
-    pub groups: Option<HashMap<String, HashMap<String, usize>>>, // Chemical formulae may contain spectial names for chemical groupls i.e. groups of atoms, e.g. Me (methyl) group, which is converted into {"C":1, "H":3}
-    pub substances: Vec<String>, // a vector of substances
-    pub stecheo_matrx: Vec<Vec<f64>>, //  a vector of vectors of stoichiometric coefficients in each reaction
-    pub stecheo_reags: Vec<Vec<f64>>, //  a vector of vectors of stoichiometric coefficients of reactants in each reaction
-    pub stecheo_prods: Vec<Vec<f64>>, //  a vector of vectors of stoichiometric coefficients of products in each reaction
-    pub G_matrix_reag: Vec<Vec<f64>>,// matrix of powers of concentrations for constructng kinetic equation for forward reaction 
-    pub G_matrix_prod: Vec<Vec<f64>>,// matrix of powers of concentrations for constructng kinetic equation for reverse reaction 
-    pub matrix_of_elements: Option<DMatrix<f64>>,// matrix of elemental composition
-    pub vec_of_molmasses: Option<Vec<f64>>,// vector of molecular masses
-}
-```
-usage
-```rust
-use KiThe::Kinetics::stoichiometry_analyzer::StoichAnalyzer;
-let mut  StoichAnalyzer_instance = StoichAnalyzer::new();
-let reactions_: Vec<&str> = vec!["A=2BM)", "B=>A + 3C_DUP", "2B+A=D**0.5"];
-let reaction = reactions_.iter().map(|s| s.to_string()).collect();
- StoichAnalyzer_instance.reactions = reaction;
- StoichAnalyzer_instance.search_substances();
- StoichAnalyzer_instance.analyse_reactions();
-          
-let stecheo_matrx =  StoichAnalyzer_instance.stecheo_matrx;
-
-let result = [
-                [-1.0, 2.0, 0.0, 0.0],
-                [1.0, -1.0, 3.0, 0.0],
-                [-1.0, -2.0, 0.0, 1.0],
-            ];
-let result: Vec<Vec<f64>> = result.iter().map(|row| row.to_vec()).collect();
-assert_eq!(stecheo_matrx, result);
-println!("substances: {:?}", StoichAnalyzer_instance.substances);
-println!("stecheo_matrx {:?}", stecheo_matrx);
-```
- - Calculation of atomic composition, molar masses and matrix of atomic composition. We can use struct StoichAnalyzer
- or just use the more low-level functions
- ```rust
-use KiThe::Kinetics::molmass::{calculate_molar_mass, parse_formula, calculate_molar_mass_of_vector_of_subs,
-create_elem_composition_matrix};
-let formula = "C6H8O6";
-let (molar_mass, element_composition) = calculate_molar_mass(formula.to_string(), None); 
- println!("Element counts: {:?}", element_composition);
- println!("Molar mass: {:?} g/mol", molar_mass);
-            
-  let formula = "Na(NO3)2".to_string();
-  let atomic_composition = parse_formula(formula, None);
-  println!("{:?}", atomic_composition);
-
-
-  let vec_of_formulae = vec!["H2O", "NaCl", "C6H8O6", "Ca(NO3)2"];
-  let expected_molar_masses = vec![18.01528, 58.44316, 176.12, 164.093];
-  let (matrix, vec_of_formulae) = create_elem_composition_matrix(vec_of_formulae, None);
-    
-for (i, &expected_molar_mass) in expected_molar_masses.iter().enumerate() {
-                println!("molar mass: {:?} g/mol", calculated_molar_masses[i]);
-                assert!((calculated_molar_masses[i] - expected_molar_mass).abs() < 1e-2);
-}
-
-let vec_of_formulae = vec!["H2O", "NaCl", "C3H8", "CH4"]; // 5 elements
-let matrix = create_elem_composition_matrix(vec_of_formulae, None);
-println!("{}", matrix);
- ```
-- crate is equipped with a libraries of kinetic parameters of chemical reactions obtained as a result of parsing publicly available databases, so you can
-view all libraries and all reactions in every library
-of kinetic DB, search reactions by substances and so on. Most important methods below
-```rust
-use KiThe::Kinetics::kinetics_lib_api::KineticData;
-let mut kin_instance = KineticData::new();
-            // collecting reaction data for library name lib
-let lib = "NUIG";
-
-kin_instance.open_json_files(lib);
-            // veiew all reactions in library
-kin_instance.print_all_reactions();
-      
-let reaction1 = kin_instance.search_reactdata_by_reaction_id("1");
-println!("reaction1: {:?}", reaction1);
-            // search reactions by substances 
-kin_instance.search_reaction_by_reagents_and_products((vec!["CO".to_string()])  );
-println!("reactions where CO is product: {:?}", kin_instance.FoundReactionsByProducts);
-println!("reactions where CO is reagent: {:?}", kin_instance.FoundReactionsByReagents);
-```
-Kinetic data (Arrhenius parameters, etc) are parsed into stuctures 
+A minimal `P,T` call has this shape:
 
 ```rust
-pub struct ReactionData {
-    #[serde(rename = "type")]
-    reaction_type: ReactionType,
-    eq: String,
-    pub react: Option<HashMap<String, f64>>,
-    #[serde(flatten)]
-    data: ReactionKinetics,
-}
-```
-where ReactionType is enum for concrete type of reaction (elementary, fall-off, etc)
+use KiThe::Thermodynamics::ChemEquilibrium::prelude::{
+    EquilibriumConditions, PhaseEquilibriumPipelineRequest,
+    SubstanceSystemSpecBuilder, SubstancesContainer,
+};
 
--  The module is automatic chemical mechanism constructor and takes as input the name of the library and the vector of substances and then produces the following data:
-  1) all reactions of starting substances with each other, and all reactions of all their possible products with each other and with original substances. 
-  2) HashMap with kinetic data of all found reactions
+let spec = SubstanceSystemSpecBuilder::new(SubstancesContainer::SinglePhase(
+    vec!["H2".into(), "O2".into(), "H2O".into()],
+))
+.with_library_priorities(vec!["NASA_gas".into()])
+.build()?;
+let result = PhaseEquilibriumPipelineRequest::new(
+    spec,
+    vec![0.1, 0.05, 1.9],
+    EquilibriumConditions::new(2_500.0, 101_325.0, 101_325.0)?,
+)
+.solve()?;
+println!("{}", result.solution());
+```
+
+This is the body of a fallible Rust function; the linked example includes
+`main`, solver policy, and provenance inspection. For `P,H`, replace the
+temperature constraint with a total-enthalpy target and temperature bounds;
+the [dedicated example](examples/chem_equilibrium_ph_point_guide.rs) shows
+the corresponding typed request.
+
+## Experimental kinetics
+
+KiThe's Experimental Kinetics workspace is a desktop application for turning
+thermogravimetric measurements into inspectable, reproducible kinetic analyses.
+It supports both isothermal experiments (including a temperature entered as
+experiment metadata when no temperature channel was recorded) and
+non-isothermal temperature programs. Work with one experiment or a series, keep
+the measured source distinct from processed results, and inspect the data and
+analysis in the same GUI.
+
+### From instrument file to analyzed series
+
+Import raw TXT/CSV files with column headers, bind time, mass or instrument
+signal, and temperature where available, then inspect the resulting curves.
+Typed KiThe CSV files can also be opened with their experiment metadata,
+bindings, units, processing history, and analysis results. The GUI supports
+common preparation steps such as trimming, shifting time to zero, converting
+time and temperature units, calibration from voltage to mass, and deriving
+conversion and rates. A measured temperature column is not mandatory for an
+isothermal run when its setpoint is recorded in experiment metadata.
+
+The **Column Manager** is the inspection and data-management workspace for an
+experiment. It shows samples, units, active bindings, transformation history,
+column lineage, and filter-quality comparisons. It can compare samples from
+multiple experiments without pretending that different adaptive or resampled
+grids are the same measurement. Formula columns can be built from one or more
+source columns; inputs and output lengths are checked, and invalid or
+non-finite results are reported rather than silently written.
+
+### Filtering, smoothing, and resampling
+
+The Math tools provide complementary methods for reducing noise and preparing
+signals for differentiation:
+
+- **Rolling mean**, including synchronized rolling means for several signals
+  when aligned output lengths are required.
+- **Hampel filtering**, with replace and explicit row-drop behavior for
+  outliers.
+- **Savitzky-Golay** smoothing and derivatives, with configurable window,
+  polynomial order, derivative, spacing, and edge mode.
+- **LOWESS** local regression smoothing.
+- **Spline** smoothing/resampling and **least-squares spline** resampling for
+  one or multiple columns on a common generated grid.
+- **Exponentially weighted mean (EWM)** for signals where a weighted moving
+  estimate is appropriate.
+
+Results can be written as new columns so alternative processing branches remain
+available for comparison. Null gaps and short valid segments are handled by
+method-specific rules; methods do not join data across gaps as though the
+missing measurements existed. Resampling records its grid and source columns,
+and the GUI exposes processing provenance and quantitative signal-change
+statistics. These statistics help compare a processed signal with its input;
+they do not replace scientific judgment about whether a particular smoothing
+choice preserves the experiment's behavior.
+
+The **Golden Pipeline** is a convenient, curated sequence of preparation and
+filtering operations. It works on an isolated candidate and publishes the new
+processed experiment only after the configured sequence succeeds. By default
+it keeps the source experiment; replacing or deleting source data is an
+explicit choice. Each generated column carries its transformation history so
+the result can be inspected in the Column Manager.
+
+### Fitting and reconstruction
+
+**Fit Model** fits a selected experiment, X/Y pair, and optionally a selected
+training interval. Built-in models include linear and polynomial functions,
+single and multiple exponential decays, and common conversion-rate models.
+For user-defined equations, enter a symbolic formula and choose LM or GAVIN;
+separable models can use an explicitly specified VarPro basis. The fit report
+includes coefficients, goodness-of-fit information, the fitting interval,
+and solver settings. A successful fit can be shown beside the measured curve.
+
+Evaluation is a separate, explicit step. It can generate a curve beyond the
+measured range or reconstruct a gap between measured intervals. The preview
+does not insert synthetic rows into the source experiment. After inspection,
+the user may create a separate reconstructed experiment containing the
+generated grid and evaluated columns, or discard the preview while retaining
+the fit. This makes extrapolation and missing-data reconstruction visible and
+reversible rather than silently changing the original measurements.
+
+### Kinetic methods and coefficient analysis
+
+The Kinetic Methods workspace includes multi-experiment isoconversional
+analysis with **Ozawa-Flynn-Wall (OFW)**,
+**Kissinger-Akahira-Sunose (KAS)**, **Starink**, **Friedman differential**,
+**Friedman integral**, and **Vyazovkin** methods. Isothermal and
+non-isothermal requirements are handled explicitly; for example, the
+isothermal Friedman workflow uses the experiment's setpoint metadata.
+
+Additional workflows include **Kissinger** peak analysis, **Combined Kinetics
+Analysis**, and the single-experiment **Is this a sublimation?** diagnostic.
+Methods that produce kinetic parameters can save typed results to the series
+document. The coefficient archive keeps the method, model, stage, source
+experiments, fit interval, conditions, units, solver details, and individual
+coefficient identities together. Eligible rate constants can be compared
+against temperature with an optional Arrhenius fit; the resulting regression
+can be inspected as a plot and saved as a typed analysis result. Isoconversional
+`Ea(α)` results remain series analyses rather than being misrepresented as
+single-experiment coefficients.
+
+### Direct kinetic problems
+
+Experimental Kinetics also provides direct simulation tools. **Simple
+One-Step Kinetics** solves a solid-state kinetic IVP. **Complex Direct
+Problem** solves a user-defined reaction network for a list of isothermal
+temperatures or heating rates and adds the runs as experiments that can be
+plotted and analyzed like imported measurements. Both use the RustedSciThe
+`StiffAPI` solver families exposed by the GUI: **BDF**, **Radau**, **LSODE2**,
+and **Backward Euler**. Solver settings and run conditions are reported with
+the result; a reaction-network batch rebinds the requested conditions for
+each run instead of continuing from the previous trajectory's final state.
+
+### Plots, files, and publication output
+
+The main plot workspace supports interactive curve selection, cursor readout,
+zooming, panning, and region selection for operations that accept a selected
+interval. **Plot Editor** opens the separate KiThePlot editor for publication-
+quality figures and editable `.kplot` projects; it is not the live plot canvas.
+The File Manager can save the complete typed series, export selected
+experiments and columns as plain TXT or Excel workbooks, and export selected
+data as CSV. Plot images and `.kplot` files can be attached to a catalog
+publication alongside the data files they document.
+
+### Local catalog: a lightweight electronic lab notebook
+
+The local catalog is backed by SQLite and organizes work as **Studies**,
+**Series**, and **Experiments**. A study can group related substances and
+series; each kinetic series remains a distinct analysis dataset. Search and
+browse by experiment, series, study, substance/sample, method, origin, tags,
+conditions, publication, and attached-file type.
+
+Catalog publications are immutable snapshots of the chosen card and its
+metadata. They can link raw instrument files, typed datasets or series,
+processed results, plot images, and editable `.kplot` projects. The database
+stores catalog metadata, file references, and checksums; it does **not** put
+large measurement files inside SQLite or silently copy them. Explicit checksum
+verification detects changed or missing files, while versioned publications
+preserve the earlier record instead of overwriting it. Typed series documents
+can retain series-level results such as `Ea(α)` alongside their experiments.
+Together, the catalog, typed documents, processing history, and coefficient
+archive provide a practical electronic lab notebook for finding a run,
+understanding how it was processed, and tracing the results back to their
+sources.
+
+The GUI currently includes an explicitly labeled **in-memory transfer
+prototype** for exercising publication and file-transfer workflows. It is not
+a network connection or a substitute for the local SQLite catalog; a real
+server and durable synchronization are separate future work.
+
+For the in-application walkthroughs, see the
+[Experimental Kinetics help](src/assets/help_eng.md). The domain model and
+processing APIs are in [`experimental_kinetics`](src/Kinetics/experimental_kinetics.rs),
+including the [filtering and resampling API](src/Kinetics/experimental_kinetics/math/exp_kinetics_smooth_filter.rs),
+[fitting API](src/Kinetics/experimental_kinetics/math/fitting.rs), and
+[catalog data model](src/Kinetics/experimental_kinetics/catalog/mod.rs).
+GUI-level workflow tests are documented in
+[`story_tests.md`](src/gui/experimental_kinetics_gui/story_tests.md).
+
+## Combustion reactors
+
+The reactor workflows construct symbolic systems from physical inputs and
+delegate integration or boundary-value solving to RST. Solver selection,
+symbolic frontend, matrix layout, execution route, and supported
+route-specific settings are typed choices rather than one interchangeable
+set of switches. Telemetry and logging are opt-in and separate: use telemetry
+to inspect work and outcomes, and logging when an iteration trace is needed.
+
+### Condensed-phase combustion IVP
+
+The initial-value workflow follows a condensed-phase combustion model from
+specified initial conditions. It integrates the coupled physical state and
+returns profiles along the reactor coordinate; temperature is presented in
+physical units after the model's nondimensional solve. Use it when the initial
+state is known and the downstream evolution is sought.
+
+The reactor facade offers LSODE2 (with its internal automatic/Adams/BDF
+controller), standalone BDF, and Radau through RST `StiffAPI`. Supported
+symbolic, matrix, and execution options include ExprLegacy or AtomView,
+Dense/Sparse/Banded layouts, and Lambdify or AOT where the selected solver
+supports them. Callback scheduling and native solver controls are also
+configurable; unsupported combinations are rejected rather than silently
+substituted. The physical model and nondimensionalization are documented in
+the [IVP model](src/SimpleReactorsIVP/MATHEMATICAL_MODEL.md). The
+[GUI preview example](examples/reactors_ivp_preview.rs) shows how a typed
+physical task becomes an inspectable request; the solver-family API is in
+[`solver_backend.rs`](src/SimpleReactorsIVP/solver_backend.rs).
+
+The programmatic lifecycle is deliberately short; the physical setup omitted
+below is essential and is shown in the model and task examples:
+
 ```rust
-use crate::Kinetics::mechfinder_api::Mechanism_search;
-let mut mech_search = Mechanism_search::new(
-                vec!["O".to_string(), "NH3".to_string(), "NO".to_string()], // what to search
-                "NUIG".to_string(), // library name
-            );
-    
-let (mechanism, reactants, vec_of_reactions) = mech_search.mechfinder_api();
-println!("mechanism (reaction ID's) : {:?}", mechanism);
-println!("reactants: {:?}", reactants);
-println!("reaction eq's: {:?}", vec_of_reactions);
-println!("vector of ReactionData structs with parsed data: {:#?}", mech_search.reactdata);
-```
-The most general approach is to use stuct KinData whin aggregates the most features of Kinetics module: library parsing,
-mechanism construction, structures for different reaction types, stoichiometric calculations, saving and reading data
-```rust
-pub struct KinData {
-    pub shortcut_reactions: Option<Vec<String>>, // vector of reaction shortcut names
-    pub map_of_reactions: Option<HashMap<String, Vec<String>>>, // full "address" of reaction {'library':"id of reaction"} group reactions by library names {'library':[reaction_ids in that library]}
-    pub vec_of_pairs: Option<Vec<(String, String)>>, // vector of pairs of reaction library names and reaction ids
-    pub vec_of_reaction_Values: Option<Vec<Value>>, // vector of reaction data in the form of serde Values
-    pub vec_of_reaction_data: Option<Vec<ReactionData>>, // data of all reactions
-    pub vec_of_equations: Vec<String>,                        // vector of equations of reactions
-    pub substances: Vec<String>,                              // vector of substance names
-    pub groups: Option<HashMap<String, HashMap<String, usize>>>, // Chemical formulae may contain spectial names for chemical groupls i.e. groups of atoms, e.g. Me (methyl) group, which is converted into {"C":1, "H":3}
-    pub stecheodata: StoichAnalyzer, // matrix of stoichiometric coefficients and other matrices
-}
-```
-examples of usage 
-```rust
-use crate::Kinetics::User_reactions::KinData;
-    // let our journey begin with a new instance of KinData
-let mut kd = KinData::new();
- // set the shortcut reactions for our KineticData instance
-// it means we want reactions from Cantera sub-librarie from number 1 to number 10
-kd.set_reactions_from_shortcut_range("C1..C10".to_string());
-            // searching for reactions in data base
-kd.get_reactions_from_shortcuts();
-kd.kinetic_main(); // parsing reaction data into structures and stoichometric calculations under one hood
-kd.pretty_print_kindata(); // pretty print the reaction data
+use KiThe::SimpleReactorsIVP::SimpleReactorIVP::SimpleReactorTask;
 
-
+let mut task = SimpleReactorTask::new();
+// Set species, reactions, heat and transport data, initial conditions, scales.
+// Optionally select an RST family and its supported solver settings.
+let solution = task.solve()?;
+// Inspect the validated, dimensionally reconstructed solution.
 ```
-mechsnism constracting
-```rust
-use KiThe::Kinetics::User_reactions::KinData;
 
-let mut kd = KinData::new();
-let task_substances = vec!["O".to_string(), "NH3".to_string(), "NO".to_string()];
-let task_library = "NUIG".to_string();
-kd.construct_mechanism(task_substances, task_library);
-kd.kinetic_main(); // parsing reaction data into structures and stoichometric calculations under one hood
-kd.pretty_print_kindata();
-println!("vector of reactions \n\n {:#?}", kd.vec_of_equations);
-println!("vector of substances \n\n {:#?}", kd.substances);
+### Gas-phase combustion BVP
 
-```
-## Thermodynamics
-search data: Cp, dH, dS, thermal conductivity, viscosity, diffusion coefficient, etc
-```rust
-use KiThe::Thermodynamics::thermo_lib_api::ThermoData;
-let mut thermo_data = ThermoData::new();
-println!("Libraries on board {:?} \n \n", thermo_data.AllLibraries);
-let this_lib_subs = thermo_data.subs_of_this_lib("Cantera_nasa_base_gas");
- println!("subs of this lib {:?} \n \n", this_lib_subs);
- // you may want to search only in chosen libs
-let allowed_libs: Vec<String> = vec!["Aramco_transport".to_string(), "CEA".to_string()];
-                          // let us find out what info we have about CO
-thermo_data.search_libs_for_subs(vec!["CO".to_string()], None);
-println!(
-    "hashmap_of_thermo_data {:?}",
-    thermo_data.hashmap_of_thermo_data
-        );
-thermo_data.pretty_print_thermo_data();
+The boundary-value workflow solves a steady one-dimensional gas-phase
+combustion or plug-flow profile subject to conditions at the two ends of the
+domain. It handles coupled temperature and composition profiles and publishes
+physical temperatures, not only the solver's dimensionless state. The model
+and coordinate conventions are in the [BVP model](src/SimpleReactorsBVP/MATHEMATICAL_MODEL.md).
 
-```
-NASA-CEA lib contains info for calculating thermal dependence of thermal conductivity and viscosity. 
-CEAdata module contains corresponding structures and methods for calculating this values.
-```rust
-use KiThe::Thermodynamics::DBhandlers::CEAdata::CEAdata;
-let thermo_data = ThermoData::new();
-let sublib = thermo_data.LibThermoData.get("CEA").unwrap();
-let CO_data = sublib.get("CO").unwrap();
-let mut CEA = CEAdata::new();
-CEA.from_serde(CO_data.clone()).unwrap();
-CEA.set_lambda_unit(Some("mW/m/K".to_string())).unwrap();
-CEA.set_V_unit(Some("mkPa*s".to_string())).unwrap();
-CEA.parse_coefficients().unwrap();
-CEA.extract_coefficients(500.0).unwrap();
-let lambda = CEA.calculate_Lambda(500.0).unwrap();
-let visc = CEA.calculate_Visc(500.0).unwrap();
-println!("Lambda, mW/m/K: {:?}, Visc: {:?}", lambda, visc);
-```
-Aramco_transport lib contains info for calculating thermal dependence of thermal conductivity, viscosity and diffusion coefficient. 
-TRANSPORTdata module contains corresponding structures and methods for calculating this values.
-```rust
-use  KiThe::Thermodynamics::DBhandlers::TRANSPORTdata::TransportData;
-use KiThe::Thermodynamics::DBhandlers::NASAdata::NASAdata;
-let thermo_data = ThermoData::new();
-let sublib = thermo_data.LibThermoData.get("Aramco_transport").unwrap();
-let CO_data = sublib.get("CO").unwrap();
-println!("CO_data: {}", CO_data);
-// creating instance of the transport TransportData structure 
-let mut tr = TransportData ::new();
-// filling transport data from serde json
-tr.from_serde(CO_data.clone());
-// setting units
-tr.set_M_unit(Some("g/mol".to_owned())  );
-tr.set_P_unit(Some("atm".to_owned()));
-tr.set_V_unit( Some("mkPa*s".to_owned()));
-tr. set_lambda_unit(Some("mW/m/K".to_owned()));
-let T = 473.15; // K 
-tr.P = 1.0;
-tr.M = 28.0; // g/mol
-// calculate viscosity
-tr.calculate_Visc(T);
-assert_relative_eq!( tr.V, 25.2, epsilon = 5.0);
-println!("Viscosity: {:?} mkPa*s", tr.V);
-// we need heat capacity - so we shall take it from another library     
-let sublib = thermo_data.LibThermoData.get("NASA_gas").unwrap();
-let CO_data = sublib.get("CO").unwrap();
-let mut NASA = NASAdata::new();
-NASA.from_serde(CO_data.clone());
-NASA.extract_coefficients(T);
-NASA.calculate_Cp_dH_dS(T);
-let Cp = NASA.Cp;
-println!("Cp: {}", Cp, );
-// for density calculation we use now ideal gas equations
- let ro = (tr.P*101325.0)*(tr.M/1000.0)/(R*T);
- // thermal conductivity
-let L = tr.calculate_Lambda(Cp, ro, T);
-println!("Lambda: {}",L);
-```
-NASA _gas lib contains info for calculating thermal dependence of heat capacity, enthalpy and entropy.
-```rust
-use KiThe::Thermodynamics::DBhandlers::NASAdata::NASAdata;
-let thermo_data = ThermoData::new();
-let sublib = thermo_data.LibThermoData.get("NASA_gas").unwrap();
-let CO_data = sublib.get("CO").unwrap();
-let mut NASA = NASAdata::new();
+RST `BVP_api` offers several genuinely different routes. **Damped** has an
+adaptive grid-refinement workflow, useful when a sharp layer must be resolved.
+**CorrectionNewton** is a fixed-mesh correction-based Newton method.
+**Frozen/Naive** are additional fixed-mesh routes with their own convergence
+behavior. **BVP_sci** is available as an independent numerical cross-check;
+it is not assumed to use the same discretization or grid as Damped. Choose a
+route and its supported grid, Jacobian, linear-algebra, bounds, and execution
+settings for the problem at hand. A successful nonlinear iteration is not by
+itself proof that the grid resolves the physical profile: analytical and
+literature cases exercise boundary conditions and independent profile error.
+See the [reactor BVP guide](examples/reactors_bvp_guides.md).
 
-NASA.calculate_Cp_dH_dS(400.0);
-let Cp = NASA.Cp;
-let dh = NASA.dh;
-let ds = NASA.ds;
-
-println!("Cp: {}, dh: {}, ds: {}", Cp, dh, ds);
-        
-let t = 400.0;
-NASA.create_closures_Cp_dH_dS();
-
-let Cp_fun = &NASA.C_fun;
-let dh_fun = &NASA.dh_fun;
-let ds_fun = &NASA.ds_fun;
-assert_relative_eq!((Cp_fun)(t), NASA.Cp, epsilon = 1e-6);
-assert_relative_eq!((dh_fun)(t), NASA.dh, epsilon = 1e-6);
-assert_relative_eq!((ds_fun)(t), NASA.ds, epsilon = 1e-6);
-// symbolic expressions
-NASA.create_sym_Cp_dH_dS();
-let Cp_sym = &NASA.Cp_sym;
-let Cp_T = Cp_sym.lambdify1D();
-let Cp_value = Cp_T(400.0);
-assert_relative_eq!(Cp_value, NASA.Cp, epsilon = 1e-6);
-let dh_sym = &NASA.dh_sym;
-let dh_T = dh_sym.lambdify1D();
-let dh_value = dh_T(400.0);
-assert_relative_eq!(dh_value, NASA.dh, epsilon = 1e-6);
-        let ds_sym = &NASA.ds_sym;
-        let ds_T = ds_sym.lambdify1D();
-        let ds_value = ds_T(400.0);
-        assert_relative_eq!(ds_value, NASA.ds, epsilon = 1e-6);
-```
-## Chemical_thermodynamics
-- calculating Gibbs free energy for gasess and solids (and their mixtures). Only ideal gases are supported now.
+The BVP lifecycle also begins with the physical task, but additionally needs
+a mesh and a node-aligned initial profile. This is a schematic call sequence,
+not a ready-to-run reactor fixture:
 
 ```rust
- // calculating Gibbs free energy withoun concentration correction RT*ln(P/P°) + RT*ln(w_i)
-let subs =  vec!["CO".to_string(), "CO2".to_string()];
-// calling instance of strucutre SubsData created to search substances data in the databases, store 
-// search results and calculate thermo properties
-let mut subdata = SubsData::new();
-// Set up library priorities
-subdata.set_multiple_library_priorities(
-        vec!["NASA_gas".to_string()],
-        LibraryPriority::Priority,);
-subdata.substances = subs.clone();
-    // Perform the search
-subdata.search_substances();
-    // Calling instance of structure Thermodynamics to calculate thermo dG 
-let mut thermo = Thermodynamics::new();  
-    // Set up basic parameters
-thermo.set_T(400.0);
-thermo.set_P(101325.0, None); 
-let concentration = Some(vec![0.5, 0.5]);
-    // Add test substances
-thermo.vec_of_substances = subs.clone();   
-    // Set up phases
-thermo.vec_of_phases.insert(subs[0].clone(), Some(Phases::Gas));
-thermo.vec_of_phases.insert(subs[1].clone(), Some(Phases::Gas));
-    // savng  the search results in the structure Thermodynamics
-thermo.subdata = subdata;
-    // Calculate Gibbs free energy
-thermo.calculate_Gibbs_free_energy(400.0,  concentration.clone());
-    // Calculate symbolic Gibbs free energy
-thermo.calculate_Gibbs_sym(400.0, Some(vec![Expr::Var("w1".to_string()), Expr::Var("w2".to_string())]));
-thermo.set_P_to_sym();
-// getting the results of the calculation
-thermo.calculate_Gibbs_fun( 400.0);
-let map_of_gibbs = thermo.dG.clone();
-let map_of_gibbs_sym = thermo.dG_sym.clone();
-let map_of_gibbs_fun = thermo.clone().dG_fun;
-for substance in &thermo.vec_of_substances {
-            println!("substance: {:?}", substance);
-            println!("map_of_gibbs: {:?}", map_of_gibbs[substance]);
-            println!("map_of_gibbs_sym: {:?}", map_of_gibbs_sym[substance]);
-        
-        }
-for substance in &thermo.vec_of_substances {
-            let dG_value = map_of_gibbs[substance];
+use KiThe::SimpleReactorsBVP::SimpleReactorBVP::SimpleReactorTask;
 
-            let dG_from_fun = map_of_gibbs_fun.get(substance).unwrap()(400.0, concentration.clone());
-            assert_relative_eq!(dG_value, dG_from_fun, epsilon = 1e-8);
-
-            let dG_sym = map_of_gibbs_sym[substance].clone();
-            let dG_from_sym  = dG_sym.lambdify_owned(vec!["T", "w1", "w2"]);
-            let dG_from_sym  = dG_from_sym(vec![400.0, 0.5, 0.5]);
-            assert_relative_eq!(dG_value, dG_from_sym, epsilon = 1e-8);
-        
-        }
-        
-
-    let _ = thermo.pretty_print();
-
-
+let mut task = SimpleReactorTask::new();
+// Set species, reactions, transport data, scaling, and boundary conditions.
+// Build mesh and an initial_guess with one column per mesh node.
+// Choose BvpSolverSettings for Damped, CorrectionNewton, Frozen, or Sci.
+task.solve_with_bvp_api_on_mesh(mesh, initial_guess, settings)?;
+// Read the published physical profiles and route-specific diagnostics.
 ```
 
-## NIST_scrapper
-NIST Chemistry WebBook contains huge amount of thermochemical data. This module can scrap 
-data automatically and use it 
+## Kinetic IVPs
+
+Kinetic IVPs prescribe temperature instead of solving a reactor energy
+balance. This distinction matters: a concentration curve responds to the
+user's temperature program, not to heat released by the modeled reactions.
+
+For a single solid-state conversion, the specialized
+[`solid_state_kinetics_IVP`](src/Kinetics/solid_state_kinetics_IVP/)
+workflow provides typed kinetic models and constant or linearly increasing
+temperature. For an arbitrary reaction network,
+[`reaction_network_ivp`](src/Kinetics/reaction_network_ivp/) assembles a
+multi-species system from user-defined stoichiometry and rate laws. It accepts
+mass-action rates, empirical concentration orders, custom symbolic rates, and
+typed solid-state conversion laws. Temperature can be constant, linear, or a
+symbolic function of time. The result is a time series of concentrations and
+temperature, with the run's bindings recorded for reproducibility.
+
+Both workflows use RST `StiffAPI`: BDF, Radau, Backward Euler, and LSODE2 are
+available solver families. The network workflow can prepare a system once and
+rebind initial concentrations, supported temperature parameters, or rate
+coefficients for repeated experiments without rebuilding the symbolic model.
+It also supports cancellation and opt-in solver telemetry and logging. On a
+failed solve, attempt diagnostics and any partial trajectory are diagnostic
+evidence, not a published solution. See the
+[network example](examples/reaction_network_ivp.rs) and its
+[model and API contract](src/Kinetics/reaction_network_ivp/MODEL.md).
+
+For a single mass-action step, the network's core setup is:
+
 ```rust
-use KiThe::Thermodynamics::DBhandlers::NIST_parser::{ Phase, SearchType, NistParser};
-let parser = NistParser::new();
+use KiThe::Kinetics::reaction_network_ivp::{
+    NetworkIvpOptions, NetworkProblem, RateCoefficient, RateLaw,
+    ReactionSpec, SpeciesSpec, StoichTerm, TemperatureProgram, solve_network,
+};
 
-// Example usage
-let substance = "CH4";
-match parser.get_data(substance, SearchType::All, Phase::Gas) {
-    Ok(data) =>{ println!("Data for {}: {:?}", substance, data);
-    data.pretty_print();
-    #[allow(non_snake_case)]
-    let (Cp, dh, ds) = data.caclc_cp_dh_ds(298.15).expect("Error calculating cp, dh, ds");
-    println!("Cp J/mol*K: {}, dh kJ/mol: {}, ds J/mol*K: {}", Cp, dh, ds);},
-    Err(e) => eprintln!("Error: {}", e),
-                }
-
-let parser = NistParser::new();
-let substance = "NaCl";
-match parser.get_data(substance, SearchType::All, Phase::Solid) {
-    Ok(data) =>{ println!("Data for {}: {:?}", substance, data);
-            
-    data.pretty_print();
-    #[allow(non_snake_case)]
-    let (Cp, dh, ds) = data.caclc_cp_dh_ds(298.15).expect("Error calculating cp, dh, ds");
-    println!("Cp J/mol*K: {}, dh kJ/mol: {}, ds J/mol*K: {}", Cp, dh, ds);},
-                Err(e) => eprintln!("Error: {}", e),
-                
-            }
-```
-## Testing
-Our project is covered by tests and you can run them by standard command
-```sh
-cargo test
+let problem = NetworkProblem::new(
+    vec![SpeciesSpec { id: "A".into(), initial_concentration: 1.0 },
+         SpeciesSpec { id: "B".into(), initial_concentration: 0.0 }],
+    vec![ReactionSpec {
+        id: "A_to_B".into(),
+        reactants: vec![StoichTerm::new("A", 1.0)],
+        products: vec![StoichTerm::new("B", 1.0)],
+        rate_law: RateLaw::MassAction {
+            coefficient: RateCoefficient::Constant(0.1),
+        },
+    }],
+    TemperatureProgram::Constant(500.0),
+    0.0, 10.0,
+)?;
+let solution = solve_network(&problem, &NetworkIvpOptions::default())?;
+println!("{:?}", solution.concentrations.last());
 ```
 
-## Contributing
-If you have any questions, comments or want to contribute, please feel free to contact us at https://github.com/
+As above, place the snippet inside a fallible function; the linked example
+adds a temperature ramp, a second reaction, and labeled output.
 
+## Property and reaction data
 
+### Properties of substances
 
-## To do
-- [x] Add libraries of chemical reactions with appropriate methods for processing, searching, and retrieving data.
-- [x] Add libraries of chemical substances...
-- [x] Add numerical methods (may be cpp open source...)
+Local handlers and the shared substance-search facade provide thermochemical
+and transport properties from the supported libraries. The workflow retains
+record identity and phase where relevant, and checks whether coefficients
+cover the temperature interval actually requested. NIST-backed lookup is an
+explicit data-source option, not a promise that every property or phase is
+available for every substance. See the
+[thermodynamics guide](examples/thermodynamics_guides.md) and
+[catalog audit example](examples/dbhandlers_catalog_audit.rs).
 
+### Reactions and mechanisms
 
+Kinetic-library tools find and inspect reaction records, parse equations,
+and construct stoichiometric data and mechanisms. Audit a selected library or
+reaction range to locate damaged records with their source context before
+using the transactional production path. See the
+[kinetics guide](examples/kinetics_guides.md) and
+[mechanism example](examples/kinetics_guide_construct_mechanism.rs).
+
+## Desktop workflow
+
+The GUI is a working interface to the calculators, not just a demonstration.
+Build or open a task, inspect its physical inputs, configure the numerical
+solver separately, preview the problem, and run it. Results can be inspected
+as plots and tables, which makes it practical to compare profiles, individual
+points, and failed attempts without writing a Rust harness. Reactor and
+equilibrium interfaces expose the relevant controls while keeping
+route-specific settings with their solver. The executable starts at an
+interactive menu; choose **GUI** after `cargo run`.
+
+## Verification and further reading
+
+The repository includes analytical, literature, and physical correctness
+tests alongside diagnostic stories and release benchmarks. Solver families
+do not all pass every problem or support every setting; use the tested
+capability of the chosen route and the published acceptance diagnostics,
+not method names alone. For project-wide engineering conventions, see the
+[architectural guideline](KiThe_ARCHITECTURAL_GUIDELINE.md). For full runnable
+usage, follow the linked examples rather than copying an out-of-date snippet
+from this README.
