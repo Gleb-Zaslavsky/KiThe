@@ -19,8 +19,8 @@ mod tests {
     };
     use crate::Thermodynamics::ChemEquilibrium::equilibrium_workflows::{
         InitialPhaseSet, PhaseSet, compute_phase_totals, finite_difference_jacobian, gas_solver,
-        gas_solver_for_T_range, gas_solver_for_T_range_for_elements, gas_solver_from_elements,
-        initial_phase_activity, reject_repeated_phase_set, validate_phase_set_candidate,
+        gas_solver_for_T_range, gas_solver_from_elements, initial_phase_activity,
+        reject_repeated_phase_set, validate_phase_set_candidate,
     };
     use crate::Thermodynamics::User_substances::{LibraryPriority, Phases, SubsData};
     use RustedSciThe::symbolic::symbolic_engine::Expr;
@@ -1553,6 +1553,57 @@ mod tests {
     }
 
     #[test]
+    fn O2_O_chunked_parallel_sweep_publishes_consistent_results() {
+        let mut user_subs = SubsData::new();
+        user_subs.substances = vec!["O2".to_string(), "O".to_string()];
+        user_subs
+            .map_of_phases
+            .insert("O2".to_string(), Some(Phases::Gas));
+        user_subs
+            .map_of_phases
+            .insert("O".to_string(), Some(Phases::Gas));
+        user_subs.set_library_priority("NASA_gas".to_string(), LibraryPriority::Priority);
+        user_subs.set_library_priority("NUIG_thermo".to_string(), LibraryPriority::Permitted);
+
+        let mut solver = EquilibriumLogMoles::new();
+        solver.solver_settings.scaling_flag = false;
+        solver.set_initial_guess(vec![0.0, -10.0]).unwrap();
+        solver
+            .set_problem(
+                vec![1.0, 0.0],
+                vec![Phase {
+                    kind: PhaseKind::IdealGas,
+                    species: vec![0, 1],
+                }],
+                101325.0,
+            )
+            .unwrap();
+        solver.subs_data = user_subs;
+        solver.create_equilibrium_system().unwrap();
+
+        let rows = solver.solve_for_T_range_par(400.0, 600.0, 50.0).unwrap();
+
+        assert_eq!(rows.len(), 4);
+        assert!(rows.windows(2).all(|pair| pair[0].0 < pair[1].0));
+        assert_eq!(solver.temperature_solutions.len(), rows.len());
+        assert!(solver.temperature_solutions.iter().zip(&rows).all(
+            |(snapshot, (temperature, moles))| {
+                snapshot.temperature == *temperature && snapshot.moles == *moles
+            }
+        ));
+        assert!(solver.temperature_failures.is_empty());
+        assert!(solver.list_of_failed_T.is_empty());
+        assert_eq!(
+            solver.map_of_moles_for_each_substance["O2"].len(),
+            rows.len()
+        );
+        assert_eq!(
+            solver.map_of_moles_for_each_substance["O"].len(),
+            rows.len()
+        );
+    }
+
+    #[test]
     #[ignore = "expensive sweep study"]
     fn O2_O_equilibrium_for_T_range_logmoles() {
         let now = Instant::now();
@@ -2070,28 +2121,6 @@ mod tests {
         println!("\n result {:?}", map_of_moles_for_each_substance);
     }
 
-    #[test]
-    fn gas_equilibrium_from_elements_for_T_range() {
-        //  let T = 5500.0;
-
-        let elements = vec!["N".to_string(), "O".to_string()];
-        let map_of_nonzero_moles: HashMap<String, f64> =
-            HashMap::from([("N2".to_string(), 0.5), ("O2".to_string(), 0.5)]);
-        let instance = gas_solver_for_T_range_for_elements(
-            elements,
-            map_of_nonzero_moles,
-            101325.0,
-            400.0,
-            4500.0,
-            50.0,
-            Solvers::LM,
-            Some("info"),
-        )
-        .unwrap();
-
-        let map_of_moles_for_each_substance = instance.map_of_moles_for_each_substance;
-        println!("\n result {:?}", map_of_moles_for_each_substance);
-    }
     // ──────────────────────────────────────────────
     // SourceCraft Diagnostics: D.45 — compute_species_moles (free function)
     // ──────────────────────────────────────────────

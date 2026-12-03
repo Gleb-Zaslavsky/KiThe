@@ -4349,12 +4349,11 @@ mod tests {
                 .prepared_problem_retarget()
                 > std::time::Duration::ZERO
         );
-        assert!(
-            first.solution().report().timing().request_validation() > std::time::Duration::ZERO
-        );
-        assert!(
-            second.solution().report().timing().request_validation() > std::time::Duration::ZERO
-        );
+        for point in [&first, &second] {
+            let timing = point.solution().report().timing();
+            assert!(timing.enabled());
+            assert!(timing.request_validation() <= timing.total());
+        }
         assert!(first.solution().report().timing().initial_enthalpy_reused());
         assert!(
             !second

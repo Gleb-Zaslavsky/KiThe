@@ -8,6 +8,7 @@ use super::*;
 impl TGASeries {
     pub fn new() -> Self {
         Self {
+            identity: uuid::Uuid::new_v4().to_string(),
             experiments: Vec::new(),
             exp_map: HashMap::new(),
             data_revision: 0,

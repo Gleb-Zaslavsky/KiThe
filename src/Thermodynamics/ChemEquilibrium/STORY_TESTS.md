@@ -5701,6 +5701,12 @@ ElementInventory test additionally asserts element balance. The monolithic
 range regression also passed with one build and two continuation reuses. The
 calculator test module remained green: `28 passed, 1 ignored`.
 
+Timing assertions verify that telemetry is enabled and each reported stage
+fits within the solve total. They intentionally do not require a positive
+duration for `request_validation`: this very short stage can measure as zero
+at the clock's effective resolution, which is valid telemetry rather than a
+missing validation step.
+
 ### Decision and next action
 
 `PERF-PH-02` is accepted as a correctness-preserving performance/API
@@ -10001,3 +10007,103 @@ structural identity. Range telemetry and GUI output now show proactive
 preconditioning and numerical recovery as separate counts. Duplicate records
 from lower-priority libraries are rejected before applying the candidate cap,
 so they no longer create false truncation evidence.
+
+## Story 138: Mutable and Typed Temperature-Range Parity
+
+**Question:** Does the deprecated mutable serial sweep agree with the
+transactional typed range on a successful fixed-phase problem when the seed,
+temperature grid, scaling, and nonlinear backend policy are matched?
+
+**Command (debug):**
+
+```powershell
+cargo test --lib --no-default-features mutable_and_typed_serial_temperature_ranges_match_on_o2_o_fixture -- --nocapture --test-threads=1
+```
+
+**Result:** Both routes accepted O2/O at `1000`, `1200`, and `1400 K` using an
+unscaled formulation and the same Native LM cascade. In repeated debug runs,
+the maximum componentwise relative mole drift stayed below `1e-4`; one run
+observed up to `2.01e-12 mol` absolute drift on a component near `2.51e-8 mol`,
+while another run agreed to roundoff. Element-balance errors remained around
+`1e-14`. The typed range reused its prepared formulation after the first point
+and did not enter recovery. This is green-path parity only: failure
+continuation at an isolated failed point remains uncharacterized. Large-scale
+normalization recovery is characterized separately in Story 139, where it
+demonstrates a capability difference rather than parity.
+
+## Story 139: Large-Inventory Mutable and Typed Range Recovery
+
+**Question:** At a scale where the mutable physical-coordinate sweep fails,
+does the typed range recover transactionally, preserve the physical balance,
+and reproduce the unit-scale equilibrium?
+
+**Command (debug):**
+
+```powershell
+cargo test --lib --no-default-features mutable_and_typed_temperature_ranges_characterize_large_inventory_recovery -- --nocapture --test-threads=1
+```
+
+**Result:** For O2/O at inventory scale `1e8` and `1000/1200/1400 K`, the
+mutable sweep accepted no points and recorded all three as failed; the first
+failure exhausted three backend attempts. The typed range accepted all three:
+the 1000 K point used `RecoveryFormulation`, and 1200/1400 K reused that
+formulation. Across repeated debug runs, relative component-mole error stayed
+below `7.4e-8` at 1000 K and `1.6e-14` at 1200/1400 K; relative elemental
+balance errors stayed below `1.2e-15`. Recovery evidence reports physical
+inventory scale `1.00001e8`.
+
+This is a demonstrated capability difference, not parity: the typed route
+recovers a valid physical result where the mutable API publishes three failure
+records and no rows. The migration must deliberately adopt the typed
+transactional/recovery contract; it must not claim to preserve legacy
+partial-success behavior for this case.
+
+## Story 140: Failed-Point Continuation and Best-Effort Range Outcomes
+
+**Question:** Can the typed range preserve strict atomic semantics while also
+offering a best-effort result that records an isolated point failure and
+continues from the last accepted state, matching the useful partial-result
+behavior of the mutable sweep?
+
+**Command (debug):**
+
+```powershell
+cargo test --lib --no-default-features typed_best_effort_range_matches_mutable_partial_sweep_after_middle_failure -- --nocapture --test-threads=1
+cargo test --lib --no-default-features mutable_and_typed_temperature_ranges_characterize_solver_budget_failures -- --nocapture --test-threads=1
+cargo test --lib --no-default-features mutable_and_typed_high_temperature_problem_contract_diagnostic -- --nocapture --test-threads=1
+```
+
+**Result:** A test-only failpoint injected `InvalidProblem` at grid index `1`
+(`1200 K`). Strict typed `solve_temperature_range()` still returns an indexed
+error and publishes no range. The new
+`solve_temperature_range_best_effort()` instead reports the failure and
+retains accepted points at `1000` and `1400 K`; the latter starts from the last
+accepted state. Its accepted temperatures and component moles match the
+mutable partial sweep, with the componentwise `1e-4` relative / `1e-14`
+absolute gate. The failpoint exists only under `cfg(test)`.
+
+The first low-budget comparison was invalid: it seeded the typed route from
+the physical feed `[1, 1e-5]`, while `gas_solver_for_T_range()` had already
+generated the mutable initial log-mole seed `[-3.0214071623, 0.6431923633]`.
+The residual/Jacobian comparison had shown equation parity, but the solves did
+not start from the same state. The corrected budget test keeps the physical
+oxygen inventory at `2.00001` and passes `exp(mutable.initial_guess)` as a
+separate typed numerical seed. With matched seed, temperatures, solver
+settings, policy, and budgets, accepted/failed points match at every tested
+budget `1..30`: only `4900 K` at budgets `1..5`; only `3400 K` at budget `6`;
+`3400/4900 K` at budgets `7/8`; and all four points from budget `9` onward.
+Same-state raw residual and analytical Jacobian also agree exactly in the
+isolated `4900 K` diagnostic. The previously reported discrepancy was a
+test-fixture mismatch, not evidence of a solver or prepared-route regression.
+
+This closes the identified O2/O low-budget no-worse discrepancy. Before
+retiring the mutable production route, the ordinary ChemEquilibrium debug
+corpus passed `1029 passed, 0 failed, 77 ignored`; after retirement it passed
+again with `1029 passed, 0 failed, 77 ignored` in 136.98 s. Command:
+`cargo test --lib --no-default-features Thermodynamics::ChemEquilibrium:: -- --test-threads=1`.
+
+**Migration result:** The mutable temperature-sweep entry points and their
+worker orchestration are now compiled only for unit tests, where they remain a
+reference oracle for parity checks. They are absent from normal library builds;
+production ranges use the typed `TemperatureRangeRequest`. The mutable
+single-point solver and phase-control implementation are unchanged.

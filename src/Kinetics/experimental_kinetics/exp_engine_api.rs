@@ -390,7 +390,7 @@ impl TGADataset {
     /// Обрезка данных до заданного значения по оси
     pub fn cut_before_x_or_y(self, axis: XY, start_value: f64) -> Result<Self, TGADomainError> {
         self.with_x_or_y(axis, |ds, selected_col| {
-            Ok(ds.trim_range(selected_col, start_value, f64::INFINITY))
+            ds.trim_range(selected_col, start_value, f64::INFINITY)
         })
     }
 
@@ -401,7 +401,7 @@ impl TGADataset {
     /// Обрезка данных после заданного значения по оси
     pub fn cut_after_x_or_y(self, axis: XY, end_value: f64) -> Result<Self, TGADomainError> {
         self.with_x_or_y(axis, |ds, selected_col| {
-            Ok(ds.trim_range(selected_col, f64::NEG_INFINITY, end_value))
+            ds.trim_range(selected_col, f64::NEG_INFINITY, end_value)
         })
     }
 
@@ -412,7 +412,7 @@ impl TGADataset {
     /// Обрезка данных в заданном диапазоне по оси
     pub fn cut_range_x_or_y(self, axis: XY, from: f64, to: f64) -> Result<Self, TGADomainError> {
         self.with_x_or_y(axis, |ds, selected_col| {
-            Ok(ds.trim_range(selected_col, from, to))
+            ds.trim_range(selected_col, from, to)
         })
     }
 
@@ -427,12 +427,17 @@ impl TGADataset {
         to: f64,
     ) -> Result<Self, TGADomainError> {
         self.with_x_or_y(axis, |ds, selected_col| {
-            Ok(ds.trim_range_inverse(selected_col, from, to))
+            ds.trim_range_inverse(selected_col, from, to)
         })
     }
 
     /// Removes rows inside a range on an explicitly selected column.
-    pub fn cut_range_inverse_on_column(self, column: &str, from: f64, to: f64) -> Self {
+    pub fn cut_range_inverse_on_column(
+        self,
+        column: &str,
+        from: f64,
+        to: f64,
+    ) -> Result<Self, TGADomainError> {
         self.trim_range_inverse(column, from, to)
     }
 

@@ -14,6 +14,77 @@ mod tests {
     use polars::prelude::*;
 
     #[test]
+    fn single_experiment_typed_csv_roundtrips_stable_identity() {
+        let csv = make_csv(20, 91);
+        let dataset = ds_from_csv(&csv).bind_time("time", Unit::Second).unwrap();
+        let experiment = TGAExperiment::new(dataset).with_id("identity-roundtrip");
+        let expected_identity = experiment.meta.identity().to_string();
+
+        let full = tempfile::NamedTempFile::new().unwrap();
+        experiment.to_csv_with_units(full.path()).unwrap();
+        let restored = TGAExperiment::from_csv_with_units(full.path()).unwrap();
+        assert_eq!(restored.meta.identity(), expected_identity);
+
+        let selected = tempfile::NamedTempFile::new().unwrap();
+        experiment
+            .to_csv_with_units_selected(selected.path(), &["time", "mass"])
+            .unwrap();
+        let restored_selected = TGAExperiment::from_csv_universal(selected.path()).unwrap();
+        assert_eq!(restored_selected.meta.identity(), expected_identity);
+    }
+
+    #[test]
+    fn continuation_sources_and_time_shift_survive_typed_series_roundtrip() {
+        let first_csv = make_csv(20, 1901);
+        let continuation_csv = make_csv(20, 1902);
+        let first_source = first_csv.path().display().to_string();
+        let continuation_source = continuation_csv.path().display().to_string();
+        let first = ds_from_csv(&first_csv);
+        let continuation = ds_from_csv(&continuation_csv);
+        let combined = first.append_continuation(&continuation).unwrap();
+
+        let mut series = TGASeries::new();
+        series
+            .push(TGAExperiment::new(combined).with_id("continued-run"))
+            .unwrap();
+        let path = tempfile::NamedTempFile::new().unwrap();
+        series.to_csv_series(path.path()).unwrap();
+        let restored = TGASeries::from_csv_series(path.path()).unwrap();
+        let dataset = &restored
+            .get_experiment_by_id("continued-run")
+            .unwrap()
+            .dataset;
+
+        let measured_sources = dataset
+            .data_lineage()
+            .contributions
+            .iter()
+            .filter_map(|contribution| match &contribution.source {
+                crate::Kinetics::experimental_kinetics::data_lineage::DataSource::Measured {
+                    artifact_id: Some(path),
+                } => Some((path.as_str(), &contribution.row_ranges)),
+                _ => None,
+            })
+            .collect::<Vec<_>>();
+        assert_eq!(measured_sources.len(), 2);
+        assert_eq!(measured_sources[0].0, first_source);
+        assert_eq!(measured_sources[1].0, continuation_source);
+        assert_eq!(measured_sources[0].1[0].first, 0);
+        assert_eq!(measured_sources[0].1[0].last, 19);
+        assert_eq!(measured_sources[1].1[0].first, 20);
+        assert_eq!(measured_sources[1].1[0].last, 39);
+
+        let append_record = dataset
+            .history_of_operations
+            .vector_of_operations
+            .iter()
+            .find(|operation| operation.operation_name == "append_continuation")
+            .expect("continuation operation is serialized");
+        assert!(append_record.description.contains("time shift"));
+        assert_eq!(dataset.frame.clone().collect().unwrap().height(), 40);
+    }
+
+    #[test]
     fn failed_multi_column_lsq_does_not_commit_partial_changes_to_series() {
         let csv = make_csv(80, 783);
         let mut ds = ds_from_csv(&csv);
@@ -875,19 +946,75 @@ mod tests {
             true,
         );
         ds.schema.columns.get_mut("fit_curve").unwrap().provenance = provenance;
+        let row_namespace = ds.data_lineage().row_namespace.clone();
+        ds.record_data_contribution(
+            crate::Kinetics::experimental_kinetics::data_lineage::DataContribution {
+                source:
+                    crate::Kinetics::experimental_kinetics::data_lineage::DataSource::Measured {
+                        artifact_id: Some("instrument-run-17".to_string()),
+                    },
+                columns: vec!["mass".to_string()],
+                row_ranges: vec![
+                    crate::Kinetics::experimental_kinetics::data_lineage::RowIdRange::new(
+                        row_namespace.clone(),
+                        0,
+                        199,
+                    )
+                    .unwrap(),
+                ],
+                input_refs: Vec::new(),
+                operation_id: None,
+            },
+        )
+        .unwrap();
+        ds.record_data_contribution(
+            crate::Kinetics::experimental_kinetics::data_lineage::DataContribution {
+                source: crate::Kinetics::experimental_kinetics::data_lineage::DataSource::Reconstructed {
+                    method: "linear fit".to_string(),
+                    parameters: vec![("slope".to_string(), 1.25)],
+                },
+                columns: vec!["fit_curve".to_string()],
+                row_ranges: vec![
+                    crate::Kinetics::experimental_kinetics::data_lineage::RowIdRange::new(
+                        row_namespace.clone(), 100, 199,
+                    )
+                    .unwrap(),
+                ],
+                input_refs: Vec::new(),
+                operation_id: None,
+            },
+        )
+        .unwrap();
 
         let mut series = TGASeries::new();
         let mut experiment = TGAExperiment::new(ds).with_id("exp1");
         experiment.meta.heating_rate = None;
         experiment.meta.isothermal_temperature = Some(523.15);
         experiment.meta.thermal_mode = ExperimentThermalMode::Isothermal;
+        experiment.meta.acquisition = AcquisitionMetadata {
+            measurement_date: Some(chrono::NaiveDate::from_ymd_opt(2026, 12, 1).unwrap()),
+            measurement_time: Some(chrono::NaiveTime::from_hms_opt(9, 30, 12).unwrap()),
+            sample_description: Some("powder; batch A".to_string()),
+            initial_sample_mass: Some(SampleMass {
+                value: 12.5,
+                unit: SampleMassUnit::Milligram,
+            }),
+            instrument: Some("TGA-04 / INV-882".to_string()),
+            operator: Some("A. User".to_string()),
+        };
         series.push(experiment).unwrap();
+        let expected_row_ids = series.experiments()[0].dataset.internal_row_ids().unwrap();
+        let expected_row_namespace = series.experiments()[0]
+            .dataset
+            .data_lineage()
+            .row_namespace
+            .clone();
 
         let out = tempfile::NamedTempFile::new().unwrap();
         series.to_csv_series(out.path()).unwrap();
 
         let content = std::fs::read_to_string(out.path()).unwrap();
-        assert!(content.contains("# format_version=7"));
+        assert!(content.contains("# format_version=10"));
         assert!(content.contains("#META\tCALIBRATION\tNONE"));
         assert!(content.contains("Minute"));
         assert!(content.contains("Unknown"));
@@ -897,7 +1024,30 @@ mod tests {
         let restored = TGASeries::from_csv_series(out.path()).unwrap();
         let exp = &restored.experiments()[0];
         assert_eq!(exp.meta.identity, series.experiments()[0].meta.identity);
+        assert_eq!(exp.dataset.internal_row_ids().unwrap(), expected_row_ids);
+        assert_eq!(
+            exp.dataset.data_lineage().row_namespace,
+            expected_row_namespace
+        );
+        assert!(
+            exp.dataset
+                .frame()
+                .collect()
+                .unwrap()
+                .get_column_names()
+                .iter()
+                .all(|name| name.as_str()
+                    != crate::Kinetics::experimental_kinetics::row_identity::ROW_ID_COLUMN)
+        );
         assert_eq!(exp.meta.thermal_mode, ExperimentThermalMode::Isothermal);
+        assert_eq!(
+            exp.meta.acquisition,
+            series.experiments()[0].meta.acquisition
+        );
+        assert_eq!(
+            exp.dataset.data_lineage(),
+            series.experiments()[0].dataset.data_lineage()
+        );
         assert_eq!(
             exp.meta.resolved_thermal_mode(),
             ExperimentThermalMode::Isothermal
@@ -983,6 +1133,15 @@ mod tests {
                 if line.starts_with("#META\tHISTORY\t") {
                     return None;
                 }
+                if line.starts_with("#META\tACQ\t") {
+                    return None;
+                }
+                if line.starts_with("#META\tLINEAGE\t") {
+                    return None;
+                }
+                if line.starts_with("#META\tROWIDS\t") {
+                    return None;
+                }
                 if line.starts_with("#META\tEXP\t") {
                     let parts = line.split('\t').collect::<Vec<_>>();
                     return Some(
@@ -995,7 +1154,7 @@ mod tests {
                             .join("\t"),
                     );
                 }
-                if line == "# format_version=7" {
+                if line == "# format_version=10" {
                     return Some("# format_version=6".to_string());
                 }
                 if line.starts_with("#META\tCALIBRATION\t") {
@@ -1019,6 +1178,11 @@ mod tests {
             ExperimentThermalMode::Isothermal
         );
         let legacy_dataset = &restored_legacy.experiments()[0].dataset;
+        assert_eq!(
+            restored_legacy.experiments()[0].meta.acquisition,
+            AcquisitionMetadata::default()
+        );
+        assert!(legacy_dataset.data_lineage().contributions.is_empty());
         assert_eq!(
             legacy_dataset.schema.columns["time"].nature,
             ColumnNature::Time
@@ -1049,6 +1213,74 @@ mod tests {
                 .unwrap()
                 .len(),
             1
+        );
+    }
+
+    #[test]
+    fn sample_mass_requires_a_finite_positive_value_and_converts_units() {
+        let mass = SampleMass {
+            value: 1250.0,
+            unit: SampleMassUnit::Milligram,
+        };
+        assert_eq!(mass.validate().unwrap().in_grams(), 1.25);
+        assert!(
+            SampleMass {
+                value: 0.0,
+                unit: SampleMassUnit::Gram,
+            }
+            .validate()
+            .is_err()
+        );
+        assert!(
+            SampleMass {
+                value: f64::NAN,
+                unit: SampleMassUnit::Milligram,
+            }
+            .validate()
+            .is_err()
+        );
+    }
+
+    #[test]
+    fn recording_row_lineage_is_transactional_and_undoable() {
+        use crate::Kinetics::experimental_kinetics::data_lineage::{
+            DataContribution, DataSource, RowIdRange,
+        };
+
+        let csv = make_csv(8, 820);
+        let mut dataset = ds_from_csv(&csv);
+        let initial_lineage = dataset.data_lineage().clone();
+        let row_namespace = dataset.data_lineage().row_namespace.clone();
+        let mut contribution = DataContribution {
+            source: DataSource::Measured { artifact_id: None },
+            columns: vec!["mass".to_string()],
+            row_ranges: vec![RowIdRange::new(row_namespace.clone(), 0, 7).unwrap()],
+            input_refs: Vec::new(),
+            operation_id: None,
+        };
+        contribution.operation_id = Some(dataset.history_of_operations.vector_of_operations.len());
+        dataset
+            .record_data_contribution(contribution.clone())
+            .unwrap();
+        assert!(dataset.data_lineage().contributions.contains(&contribution));
+        dataset.undo_last().unwrap();
+        assert_eq!(dataset.data_lineage(), &initial_lineage);
+
+        let before_history = dataset.history_of_operations.vector_of_operations.len();
+        let invalid = DataContribution {
+            source: DataSource::Synthetic {
+                description: "test".into(),
+            },
+            columns: vec!["missing".to_string()],
+            row_ranges: vec![RowIdRange::new(row_namespace, 0, 1).unwrap()],
+            input_refs: Vec::new(),
+            operation_id: None,
+        };
+        assert!(dataset.record_data_contribution(invalid).is_err());
+        assert_eq!(dataset.data_lineage(), &initial_lineage);
+        assert_eq!(
+            dataset.history_of_operations.vector_of_operations.len(),
+            before_history
         );
     }
 
@@ -1099,9 +1331,26 @@ mod tests {
     }
 
     #[test]
+    fn typed_series_roundtrip_preserves_series_identity_and_legacy_files_get_new_identity() {
+        let series = TGASeries::new();
+        let original_identity = series.identity().to_string();
+        let path = tempfile::NamedTempFile::new().unwrap();
+        series.to_csv_series(path.path()).unwrap();
+        let restored = TGASeries::from_csv_series(path.path()).unwrap();
+        assert_eq!(restored.identity(), original_identity);
+
+        let legacy_path = tempfile::NamedTempFile::new().unwrap();
+        std::fs::write(legacy_path.path(), "# format_version=7\n").unwrap();
+        let legacy_a = TGASeries::from_csv_series(legacy_path.path()).unwrap();
+        let legacy_b = TGASeries::from_csv_series(legacy_path.path()).unwrap();
+        assert_ne!(legacy_a.identity(), legacy_b.identity());
+    }
+
+    #[test]
     fn typed_series_roundtrip_preserves_audit_history_but_not_runtime_undo() {
         let csv = make_csv(12, 920);
         let mut dataset = ds_from_csv(&csv);
+        dataset.data_lineage.next_row_id += 100;
         dataset.log_operation(
             "document_test_transform",
             AffectedColumns::Specific(vec!["mass".to_string()]),
@@ -1123,6 +1372,7 @@ mod tests {
             Some(CalibrationSnapshot::new(-1.75, 42.5))
         );
         let restored_dataset = &restored.get_experiment_by_id("document").unwrap().dataset;
+        assert_eq!(restored_dataset.data_lineage.next_row_id, 112);
         let operation = restored_dataset
             .history_of_operations
             .vector_of_operations
@@ -1295,7 +1545,7 @@ mod tests {
         assert!(
             std::fs::read_to_string(path.path())
                 .unwrap()
-                .contains("# format_version=7")
+                .contains("# format_version=10")
         );
     }
 
@@ -1428,6 +1678,72 @@ mod tests {
     }
 
     #[test]
+    fn version_10_series_csv_rejects_missing_or_inconsistent_row_metadata() {
+        let csv = make_csv(6, 8801);
+        let dataset = ds_from_csv(&csv);
+        let mut series = TGASeries::new();
+        series
+            .push(TGAExperiment::new(dataset).with_id("identity"))
+            .unwrap();
+        let valid = tempfile::NamedTempFile::new().unwrap();
+        series.to_csv_series(valid.path()).unwrap();
+        let original = std::fs::read_to_string(valid.path()).unwrap();
+
+        let assert_rejected = |content: String| {
+            let path = tempfile::NamedTempFile::new().unwrap();
+            std::fs::write(path.path(), content).unwrap();
+            assert!(TGASeries::from_csv_series(path.path()).is_err());
+        };
+
+        assert_rejected(
+            original
+                .lines()
+                .filter(|line| !line.starts_with("#META\tROWIDS\t"))
+                .collect::<Vec<_>>()
+                .join("\n"),
+        );
+        assert_rejected(
+            original
+                .lines()
+                .filter(|line| !line.starts_with("#META\tLINEAGE\t"))
+                .collect::<Vec<_>>()
+                .join("\n"),
+        );
+
+        let mut low_counter = Vec::new();
+        for line in original.lines() {
+            if let Some(payload) = line.strip_prefix("#META\tLINEAGE\t") {
+                let (experiment_id, json) = payload.split_once('\t').unwrap();
+                let mut lineage: serde_json::Value = serde_json::from_str(json).unwrap();
+                lineage["next_row_id"] = serde_json::json!(1);
+                low_counter.push(format!(
+                    "#META\tLINEAGE\t{experiment_id}\t{}",
+                    serde_json::to_string(&lineage).unwrap()
+                ));
+            } else {
+                low_counter.push(line.to_string());
+            }
+        }
+        assert_rejected(low_counter.join("\n"));
+
+        let mut invalid_range = Vec::new();
+        for line in original.lines() {
+            if let Some(payload) = line.strip_prefix("#META\tLINEAGE\t") {
+                let (experiment_id, json) = payload.split_once('\t').unwrap();
+                let mut lineage: serde_json::Value = serde_json::from_str(json).unwrap();
+                lineage["contributions"][0]["row_ranges"][0]["last"] = serde_json::json!(u64::MAX);
+                invalid_range.push(format!(
+                    "#META\tLINEAGE\t{experiment_id}\t{}",
+                    serde_json::to_string(&lineage).unwrap()
+                ));
+            } else {
+                invalid_range.push(line.to_string());
+            }
+        }
+        assert_rejected(invalid_range.join("\n"));
+    }
+
+    #[test]
     fn selected_series_csv_preserves_only_selected_experiment_columns_and_metadata() {
         let mut series = TGASeries::new();
         let selected_source = make_csv(24, 801);
@@ -1470,7 +1786,7 @@ mod tests {
         assert_eq!(experiment.dataset.schema.time.as_deref(), Some("time"));
         assert_eq!(experiment.dataset.schema.mass.as_deref(), Some("mass"));
         assert_eq!(experiment.dataset.schema.temperature, None);
-        let frame = experiment.dataset.frame.clone().collect().unwrap();
+        let frame = experiment.dataset.frame().collect().unwrap();
         assert_eq!(frame.width(), 2);
         assert_eq!(frame.height(), 24);
     }

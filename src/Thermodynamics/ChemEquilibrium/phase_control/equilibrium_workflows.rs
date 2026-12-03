@@ -2643,6 +2643,7 @@ pub fn gas_solver_from_elements(
 #[deprecated(
     note = "use the typed temperature-postprocessing workflow after solve_resolved_pt; retained for compatibility"
 )]
+#[cfg(test)]
 pub fn gas_solver_for_T_range(
     subs: Vec<String>,
     n0: Vec<f64>,
@@ -2705,68 +2706,6 @@ pub fn gas_solver_for_T_range(
     } else {
         instance.solve_for_T_range(T_start, T_end, T_step)?
     };
-    Ok(instance)
-}
-
-#[deprecated(
-    note = "use the typed temperature-postprocessing workflow after solve_resolved_pt; retained for compatibility"
-)]
-pub fn gas_solver_for_T_range_for_elements(
-    elements: Vec<String>,
-    map_of_nonzero_moles: HashMap<String, f64>,
-    P: f64,
-    T_start: f64,
-    T_end: f64,
-    T_step: f64,
-    solver: Solvers,
-    loglevel: Option<&str>,
-) -> Result<EquilibriumLogMoles, ReactionExtentError> {
-    let mut user_subs = SubsData::new();
-    user_subs.search_by_elements_only(elements)?;
-    user_subs.parse_all_thermal_coeffs()?;
-    user_subs.calculate_elem_composition_and_molar_mass(None)?;
-    let subs = user_subs.substances.clone();
-    let map_of_phases = subs
-        .clone()
-        .iter()
-        .map(|s| (s.clone(), Some(Phases::Gas)))
-        .collect();
-    user_subs.map_of_phases = map_of_phases;
-    prepare_thermochemistry(&mut user_subs, T_start)?;
-    let g_vec = collect_gibbs_functions(&mut user_subs)?;
-
-    let n0 = {
-        let subs = user_subs.substances.clone();
-        let mut n0 = vec![1e-8; subs.len()];
-        for (i, subs_i) in subs.iter().enumerate() {
-            if let Some(moles_i) = map_of_nonzero_moles.get(subs_i) {
-                n0[i] = *moles_i;
-            }
-        }
-        n0
-    };
-    let element_composition = required_element_composition(&user_subs)?;
-    let initial_log_moles = LogMolesInitialGuess::from_initial_moles(&n0)?;
-    let conditions = EquilibriumConditions::new(T_start, P, P)?;
-    let problem = EquilibriumProblem::new(
-        user_subs.substances.clone(),
-        n0,
-        initial_log_moles,
-        element_composition,
-        g_vec,
-        vec![Phase {
-            kind: PhaseActivityModel::IdealGas,
-            species: (0..user_subs.substances.len()).collect(),
-        }],
-        conditions,
-    )?;
-    let mut instance = EquilibriumLogMoles::from_problem(problem)?;
-    instance.subs_data = user_subs;
-    instance.solver_settings.scaling_flag = false;
-    instance.with_loglevel(loglevel);
-    instance.solver_settings.solver = solver;
-    instance.solver_settings.solver_policy = Some(SolverPolicy::native_default(solver));
-    instance.solve_for_T_range(T_start, T_end, T_step)?;
     Ok(instance)
 }
 

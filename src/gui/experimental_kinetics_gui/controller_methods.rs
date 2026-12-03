@@ -595,8 +595,12 @@ impl KineticMethods {
                             method.check_input(&view)?;
                             let result = method.compute(&view)?;
                             let warnings = result.warnings.clone();
+                            let sources = model.series.kinetic_source_refs(
+                                &view.experiments,
+                                &method.required_columns_by_nature(),
+                            )?;
 
-                            model.push_isoconversional_result(&result, &output_id)?;
+                            model.push_isoconversional_result(&result, &output_id, &sources)?;
 
                             if warnings.is_empty() {
                                 Ok(format!("Done. Result saved as '{}'.", output_id))
@@ -879,7 +883,7 @@ impl KineticMethods {
                                 None
                             };
                             let cols = SublimationMethod::default().required_columns_by_nature();
-                            let view = model.series.create_kinetic_data_view(Some(&[exp_id.as_str()]), cols)?;
+                            let view = model.series.create_kinetic_data_view(Some(&[exp_id.as_str()]), cols.clone())?;
                             let exp_data = view.experiments.first().ok_or_else(|| TGAGUIError::BindingError("Selected experiment has no usable kinetic data.".into()))?;
                             let (x_min, x_max) = if let (Some(a), Some(b)) = (lower, upper) {
                                 (a, b)
@@ -892,7 +896,13 @@ impl KineticMethods {
                                 )
                             };
                             let method = SublimationMethod::new(x_min, x_max);
-                            let results = method.compute(&view)?;
+                            let mut results = method.compute(&view)?;
+                            let source_refs = model
+                                .series
+                                .kinetic_source_refs(&view.experiments, &cols)?;
+                            for result in &mut results {
+                                result.source_refs = source_refs.clone();
+                            }
                             let result = results.first().ok_or_else(|| TGAGUIError::BindingError("The selected experiment produced no sublimation result.".into()))?;
 
                             state.sublimation_ea_kj = Some(result.ea / 1000.0);

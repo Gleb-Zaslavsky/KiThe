@@ -5,6 +5,7 @@ use crate::Kinetics::experimental_kinetics::experiment_series_main::{
 use crate::Kinetics::experimental_kinetics::one_experiment_dataset::{
     ColumnNature, TGADataset, TGADomainError, TGASchema, TimeMonotonicityReport, Unit,
 };
+use crate::Kinetics::experimental_kinetics::row_identity::ROW_ID_COLUMN;
 
 use polars::prelude::*;
 use std::collections::HashMap;
@@ -431,7 +432,8 @@ impl TGASeries {
             ));
         }
 
-        let select_exprs: Vec<Expr> = columns.iter().map(|&c| col(c)).collect();
+        let mut select_exprs: Vec<Expr> = columns.iter().map(|&c| col(c)).collect();
+        select_exprs.push(col(ROW_ID_COLUMN));
         let new_frame = parent.dataset.frame.clone().select(select_exprs);
 
         let mut new_schema_columns = HashMap::new();
@@ -461,12 +463,13 @@ impl TGASeries {
         let mut new_dataset = TGADataset {
             frame: new_frame,
             schema: new_schema,
+            data_lineage: parent.dataset.data_lineage.clone(),
             oneframeplot: None,
-            history_of_operations:
-                crate::Kinetics::experimental_kinetics::one_experiment_dataset::History::new(),
+            history_of_operations: parent.dataset.history_of_operations.archived_clone(),
             undo_stack: Default::default(),
             undo_snapshot_latch: false,
         };
+        new_dataset.data_lineage.retain_columns(columns);
         new_dataset.initialize_column_provenance();
         new_dataset.log_operation(
             "create_experiment_from_columns",
@@ -637,7 +640,8 @@ pub fn create_experiment_from_columns(
         ));
     }
 
-    let select_exprs: Vec<Expr> = columns.iter().map(|&c| col(c)).collect();
+    let mut select_exprs: Vec<Expr> = columns.iter().map(|&c| col(c)).collect();
+    select_exprs.push(col(ROW_ID_COLUMN));
     let new_frame = parent.dataset.frame.clone().select(select_exprs);
 
     let mut new_schema_columns = HashMap::new();
@@ -667,12 +671,14 @@ pub fn create_experiment_from_columns(
     let mut new_dataset = TGADataset {
         frame: new_frame,
         schema: new_schema,
+        data_lineage: parent.dataset.data_lineage.clone(),
         oneframeplot: None,
         history_of_operations:
             crate::Kinetics::experimental_kinetics::one_experiment_dataset::History::new(),
         undo_stack: Default::default(),
         undo_snapshot_latch: false,
     };
+    new_dataset.data_lineage.retain_columns(columns);
     new_dataset.initialize_column_provenance();
     new_dataset.log_operation(
         "create_experiment_from_columns",
@@ -759,11 +765,13 @@ mod tests {
         let mut dataset = TGADataset {
             frame: df.lazy(),
             schema,
+            data_lineage: Default::default(),
             oneframeplot: None,
             history_of_operations: History::new(),
             undo_stack: Default::default(),
             undo_snapshot_latch: false,
         };
+        dataset.initialize_row_identity().unwrap();
         dataset.initialize_column_provenance();
         dataset
     }
@@ -789,8 +797,30 @@ mod tests {
                 .feed_text()
                 .contains("create_experiment_from_columns")
         );
+        assert!(
+            new_exp
+                .dataset
+                .history_of_operations
+                .vector_of_operations
+                .len()
+                > parent
+                    .dataset
+                    .history_of_operations
+                    .vector_of_operations
+                    .len()
+        );
+        assert!(
+            new_exp.dataset.history_of_operations.vector_of_operations[..new_exp
+                .dataset
+                .history_of_operations
+                .vector_of_operations
+                .len()
+                - 1]
+                .iter()
+                .all(|operation| !operation.reversible && operation.expr.is_none())
+        );
 
-        let df = new_exp.dataset.frame.collect().unwrap();
+        let df = new_exp.dataset.frame().collect().unwrap();
         assert_eq!(df.width(), 2);
         assert!(df.column("time").is_ok());
         assert!(df.column("mass_smooth").is_ok());
@@ -871,6 +901,7 @@ mod tests {
                 isothermal_temperature: None,
                 thermal_mode: crate::Kinetics::experimental_kinetics::experiment_series_main::ExperimentThermalMode::NonIsothermal,
                 comment: Some("test".to_string()),
+                acquisition: Default::default(),
             },
         };
 

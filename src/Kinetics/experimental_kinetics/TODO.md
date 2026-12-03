@@ -1202,6 +1202,187 @@ independent numerical reference before changing the algorithm.
 - [x] Add egui_kittest coverage for entering multiple bindings and a formula,
   successful output creation, and a mismatched formula that produces a visible
   error without changing the experiment.
+# Typed Document Metadata and Data Lineage
+
+## Current Lineage Audit Status
+
+The detailed checklist below was written before the latest implementation pass; use
+this status summary where its checkbox state differs.
+
+- [x] Stable row IDs are created for raw imports, typed single-dataset imports,
+  synthetic data, simple IVP, network IVP, and fitting reconstruction. Restore paths
+  validate saved identities; append and undo preserve the high-water mark.
+- [x] Source lineage is recorded for measured, synthetic, simulated, and reconstructed
+  rows. Mixed measured/simulated/reconstructed contributions in one dataset and mixed
+  origins in one column now have a typed-series CSV round-trip regression test.
+- [x] Append validates schema roles and units, remaps output row IDs, preserves origin
+  references, and offsets operation references into merged history. Child datasets keep
+  archived source history so copied operation IDs remain resolvable.
+- [x] The reserved identity column is protected from user-facing column operations and
+  excluded from public samples and ordinary exports. Typed-series CSV v10 validates row
+  IDs, lineage, and history links atomically.
+- [x] Simple and network IVP source metadata, including run conditions and coefficients,
+  survives typed-series CSV save/open. Fitting reconstruction retains source links and
+  marks only newly generated rows as reconstructed.
+- [x] Preserve lazy data loading for a single-dataset typed CSV: parse only the small
+  metadata header eagerly, scan the original file lazily, and materialize the row-ID
+  projection needed to establish the high-water mark.
+- [x] Treat standalone single-dataset typed CSV as an interchange export, consistent
+  with the Save/Export contract: it writes public values and column metadata, but not
+  row IDs, data lineage, or operation history. Import creates fresh measured lineage;
+  full-fidelity document Save uses typed-series CSV.
+- [x] Complete the mixed-origin acceptance path through sort, cut, Undo, selected-column
+  export, and reopen. The regression checks row IDs, lineage sources, and the actual
+  time/mass values before and after the round-trip.
+- [x] Add a reproducible Criterion baseline for sort/filter/trim/full typed-series save
+  with empty and populated lineage. A 2.5-million-row, 109 MiB CSV fixture measured on
+  2026-12-02, Ryzen 9 9900X / 64 GiB / Windows 11, optimized bench profile without LTO:
+  sort 447/443 ms, filter 204/352 ms, edge trim 410/676 ms, typed-series save
+  1.266/1.363 s (empty/populated lineage). Peak process working set was 288.4 MiB.
+  These are machine-specific baselines, not performance guarantees.
+- [ ] Repeat the baseline on a low-memory/low-end target and track regressions over time.
+
+- [x] Move measurement metadata into the typed experiment document: measurement date,
+  optional time, sample description, initial sample mass with an explicit `g`/`mg`
+  unit, instrument name/asset number, operator, and existing thermal conditions.
+  Acquisition fields are optional; legacy documents load with unknown values. Sample
+  mass rejects non-finite/non-positive values and can be converted to grams.
+- [x] Do not assign a single `Measured`/`Synthetic`/`Reconstructed` origin to a mixed
+  dataset. Represent measured sources, generated IVP/synthetic contributions, and
+  reconstructed contributions independently. Initial `DataLineage`/`DataContribution`
+  types, transactional recording, undo, and full typed-CSV round-trip are in place;
+  stable row identity and its propagation are implemented. Mixed-origin IVP and
+  reconstruction integration is covered by save/open tests.
+- [x] Add stable internal row identity alongside Polars rows. Sort, filter, cut, and
+  trim preserve IDs of surviving physical rows; same-frame column transforms retain
+  IDs; a separate dataset gets its own namespace; append remaps incoming IDs into the
+  target namespace. The reserved ID column is excluded from schema, ordinary frame
+  access, and CSV data columns.
+- [x] Store dataset-level source references and scoped lineage in the typed document;
+  retain `ColumnProvenance` for per-column operation chains. A lineage contribution
+  identifies source snapshot, operation/parameters, output columns, and the affected
+  rows. Catalog fields remain a rebuildable search projection only. Row-scope integrity
+  follows stable IDs through row deletion, sorting, append, rename, and column deletion.
+- [x] Make lineage edits transactional and undoable; row-removal operations update
+  affected ranges before commit, and Undo restores frame, identities, and lineage.
+- [x] Extend typed CSV to version 10 with acquisition, lineage, and stable row identity
+  metadata. Older versions without row IDs receive fresh identities on load; ordinary
+  CSV exports do not expose the internal ID column.
+- [x] Test mixed measured + IVP + reconstructed contributions in one experiment and
+  mixed-origin rows in one column. Coverage includes typed-series round-trip, row identity
+  through sort/filter/cut/append, lineage clipping and Undo, typed metadata, and sample
+  mass validation.
+
+### Lineage kinetic-method outputs
+
+Architecture contract: method-created result columns keep operation-level scientific
+lineage in `ColumnProvenance`; `DataLineage` remains row/source contribution lineage and
+must not invent a one-to-one row mapping for results derived from many experiments.
+Cross-experiment inputs are identified by immutable experiment identity plus the source
+column, with the display ID retained only as a historical label.
+
+- [x] Preserve stable source identity, display-ID snapshot, method, model parameters,
+  input columns, fit/conversion range, units, and result diagnostics when publishing a
+  kinetic-method output column. Do not route fitted outputs through the generic
+  `add_column_from_vec` provenance that labels them only as external numeric data.
+  Method outputs now use operation-level `KineticMethod` provenance; it intentionally
+  does not invent row-to-row `DataLineage` for resampled or multi-source results.
+- [x] For Sublimation fitted-rate columns, record the temperature/input columns and
+  units, fitted `Ea`/`k0` model, conversion interval, diagnostics, and stable source
+  identity; resolve the destination by identity, not mutable display ID. Multi-result
+  publication commits atomically.
+- [x] For isoconversional `Ea(eta)` result datasets, record the method, output grid
+  range/count, all source experiment identities, active source columns/units, and
+  conditions. Do not represent an `Ea(eta)` point as if it came from one source row.
+- [x] Regression coverage includes source rename/ID reuse, input-column rename,
+  multi-experiment isoconversional lineage, typed-series CSV round-trip, and failed
+  publication leaving the series unchanged.
+
+### Ревизия History, ColumnProvenance и DataLineage
+
+Контракт: пара `(namespace, row_id: u64)` идентифицирует строку frame, а не физическое
+измерение во всех её колонках. Например, значение на новой сетке LSQ в той же строке
+не становится измеренным в момент исходного отсчёта. `History` отвечает на вопрос
+«какую операцию выполнили», `ColumnProvenance` хранит входы, оси, метод и параметры
+расчёта, а `DataLineage` указывает происхождение данных для набора строк и колонок.
+Не вводить отдельный граф происхождения для каждой ячейки. Undo восстанавливает
+frame, схему и происхождение согласованно, оставляя в журнале факт отмены.
+
+**Открытый архитектурный вопрос:** resampling строит новую сетку, где каждая точка
+может зависеть от нескольких исходных измерений. Сейчас frame сохраняет общие row ID
+и дополняет новые колонки null-ами для выравнивания; ColumnProvenance фиксирует метод,
+но DataLineage не может точно описать произвольное подмножество выходных строк через
+текущие непрерывные `RowIdRange`. Нельзя объявлять значения на новой сетке измеренными
+только потому, что они занимают прежние frame-слоты. До добавления row-scoped lineage
+для resampling нужно определить, означает ли lineage происхождение frame-строки или
+значение конкретной колонки, и как ссылаться на несколько исходных диапазонов без
+помесячного графа зависимостей. Пока lineage источника и `ColumnProvenance` не теряются;
+точное происхождение вычисленных точек на новой сетке отдельно не утверждается.
+
+- [x] **P1. Создание и восстановление frame.** Разделить создание идентичности для
+  новой сетки и восстановление уже записанных ID с валидацией. Проверить typed CSV
+  одиночного опыта, оба пути IVP и реконструкцию после fitting: новый опыт должен
+  сохраняться сразу, без предварительной сортировки или другой операции.
+- [x] **P1. Заполнение происхождения в рабочих сценариях.** Записывать источник при
+  raw-импорте, генерации синтетики, решении IVP и реконструкции, а не только через
+  явный вызов из теста. В реконструированном опыте сохранить ссылки исходных точек;
+  помечать как восстановленные только добавленные значения соответствующих колонок.
+- [x] **P1. Append и выделение дочернего опыта.** До изменения данных проверять
+  совместимость ролей и единиц всех соединяемых колонок, не только времени, имён
+  и типов Polars. Не склеивать g с mg без явного преобразования. Сохранить ссылки
+  на оба источника и цепочки вычислений: одинаковые численные `operation_id` из
+  разных журналов не должны указывать на чужую операцию, в том числе при копировании
+  provenance в дочерний опыт с новым журналом. These cases have focused regression tests.
+- [x] **P1. Не переиспользовать ID.** `DataLineage::next_row_id` хранит верхнюю
+  границу; Undo сохраняет максимум до/после отката, а append выделяет ID от неё,
+  включая случай удалённого хвоста. Поле сохраняется в JSON-метаданных typed CSV.
+  Для независимых копий добавлен `fork_independent()` с новым namespace. Повреждённый
+  счётчик при восстановлении и исчерпание `u64` проверяются отдельными тестами.
+- [x] **P1. Защитить служебную колонку.** Зарезервировать её имя для публичных
+  операций создания, переименования и удаления. Отсутствие ID в существующем frame
+  не должно молча создавать новый namespace или очищать lineage до валидации/снимка
+  Undo. Новую идентичность создают конструктор и явная миграция старого документа.
+  Явная запись происхождения отклоняет частично отсутствующий диапазон; пересечение
+  с живыми строками уместно при обрезке. Устранить двойное обновление lineage при
+  rename/drop.
+- [x] **P1. Контракт typed CSV.** Отличать миграцию старой версии от повреждения v10:
+  проверить отсутствие, повтор и неполноту записей ROWIDS, null/дубликаты ID,
+  namespace и диапазоны ссылок. Ошибка открытия оставляет текущий документ без
+  изменений. При частичном экспорте проецировать lineage на выбранные опыты и
+  колонки, а не отбрасывать целиком. Служебные ID не являются колонкой данных
+  для обычного табличного экспорта.
+- [x] **P2. Таблица samples.** Получать заголовки и значения из одной упорядоченной
+  проекции публичных колонок. Не выводить служебный ID и не полагаться на порядок
+  обхода карты. Проверить как Column Manager, так и диагностический просмотр.
+- [x] **P2. Сохранить ленивость.** `ensure_row_identity()` теперь проверяет только
+  схему и namespace, не сканируя все ID на каждом вызове; при пустом lineage
+  `lineage_for_frame()` не материализует ID-колонку. Валидация уникальности остаётся
+  на границах восстановления. Bulk row deletion uses one Polars `is_in` predicate;
+  typed single-CSV import keeps scientific columns lazy and materializes only row IDs.
+  Filtering stays lazy when there is no row lineage; with lineage it collects the
+  filtered frame once and reuses that result for both row-range clipping and storage.
+  Hampel replacement no longer scans IDs because it removes no rows. Both paths have
+  alignment/round-trip regression tests.
+
+**Критерии приёмки**
+
+- [x] Raw, typed single, простой IVP, сетевой IVP и реконструкция: создать опыт,
+  сразу Save/Open серии, сверить значения, ID, источники и цепочки колонок.
+- [x] Один документ со смешанным происхождением: измеренные, рассчитанные и
+  восстановленные значения. После sort → cut → Undo и экспорта выбранных колонок
+  сверить каждую ожидаемую пару «значение/источник», а не только число строк.
+- [x] Удаление хвоста → append; append → Undo → другой append; независимые ветви;
+  переполнение ID; несовместимые g/mg; совпадающие локальные номера операций.
+  Для отказов проверить неизменность frame, схемы, истории и lineage.
+- [x] Повреждённые варианты v10 отклоняются без замены открытого документа;
+  валидная старая версия мигрирует. В samples значения t/T/m остаются под своими
+  заголовками независимо от порядка вставки метаданных.
+- [x] Измерить sort/filter/trim/save для CSV 109 MiB с пустым и непустым lineage;
+  результаты и конфигурация записаны выше. Фильтрация с lineage теперь использует
+  один результат выполнения для frame и обновления provenance.
+- [ ] Повторить измерение пиковых затрат на целевой слабой машине; локальный benchmark
+  на рабочей машине не характеризует пользовательские устройства.
+
 # Coefficient Catalogue: General Model
 
 The catalogue is the canonical home for accepted parameter-estimation results, not a DecExp/Arrhenius-only feature. One calculation has one typed result record and any number of named coefficients. A record may refer to one experiment or a series of experiments; a single experiment may have multiple independent fits, stages, or alternative processing branches.
@@ -1217,3 +1398,367 @@ The catalogue is the canonical home for accepted parameter-estimation results, n
 - [ ] Review future kinetic methods for new coefficient outputs and add typed adapters only when their semantics are established.
 
 Isoconversional `Ea(alpha)` methods remain on their existing result-experiment pipeline and are outside this coefficient-catalogue work.
+
+## Лабораторный каталог: библиотека, сервер и синхронизация
+
+Это каталог лабораторных работ, а не замена TGADataset, Polars или typed CSV.
+Локальный SQLite-каталог реализует карточки, публикации и внешние ссылки на
+файлы. Клиентские операции не копируют и не меняют исходники. Обработка и обычное
+сохранение KiThe работают без каталога и сети. Сервер, PostgreSQL и передача между
+машинами отложены отдельным решением и в текущую локальную итерацию не входят.
+GUI-план: [Catalog](../../gui/experimental_kinetics_gui/TODO.md#catalog-локальная-библиотека-и-сервер).
+
+### Зафиксированные локальные архитектурные решения
+
+- Typed KiThe-документ — источник истины для численных данных, binding, History,
+  provenance, калибровочного снимка и каталога коэффициентов. SQLite хранит
+  поисковую проекцию и каталожные аннотации; научные значения не редактируются
+  независимо в двух местах.
+- Поисковая карточка и снимок публикации должны соответствовать именно
+  прикреплённому typed-документу. Если файл не соответствует текущему документу,
+  не выдавать метаданные текущего окна за метаданные опубликованного файла.
+- Локальный каталог уже проверяет typed-series identity и полный упорядоченный список
+  Experiment identity в metadata-префиксе без чтения числовой части файла. Карточка и
+  состав публикации сохраняются отдельным immutable JSON snapshot; legacy-публикации
+  без него остаются читаемыми. Полное извлечение методов/численных условий из typed
+  snapshot остаётся отдельной задачей GUI-проекции.
+- Публикация фиксирует конкретный typed-документ/снимок и состав серии. Авторская
+  интерпретация относится к публикации и её области анализа (опыт или серия);
+  вычисленные результаты остаются типизированными результатами документа.
+- Происхождение данных вычисляется из `DataLineage`, а не выбирается как единая
+  характеристика смешанного опыта. Для краткого поискового фасета поддержать
+  `Mixed`; старые/неполные документы могут иметь `Unknown`.
+- Продолжение измерения остаётся операцией над typed dataset: порядок сегментов,
+  временной сдвиг, выбранная цель замещения/создания фиксируются в History и
+  lineage. Каталог связывает исходные файлы с публикацией и не дублирует логику
+  склейки.
+- Артефакт — неизменяемая запись о конкретной версии внешнего файла: UUID является
+  идентичностью записи, SHA-256 — проверкой содержимого, а не глобальным ключом
+  дедупликации. Один artifact ID может быть связан с несколькими публикациями;
+  изменившееся содержимое регистрируется новой записью.
+- Сырой файл прибора не обязан иметь `DataLineage`: это внешний источник, а не
+  производная колонка. При его регистрации каталог хранит назначение `RawInstrumentData`,
+  формат, путь и checksum; классификация происхождения карточки может оставаться `Unknown`
+  до появления типизированного набора данных.
+- Изображение и `.kplot` прикрепляются к публикации результата; `parent_publication_id`
+  связывает её с исходной обработкой, когда она известна. Старые публикации и
+  вложения не переписываются.
+- Локальный этап рассчитан на одного активного редактора. Обновления атомарны, но
+  защита от stale edits между параллельно открытыми процессами пока не обещается;
+  revision/CAS-конфликты обязательны до многопользовательской синхронизации.
+- Catalog UI/state принадлежит отдельному модулю GUI; `TestOptions` содержит только
+  настройки корня библиотеки и будущего серверного профиля.
+
+### Сущности и научная идентичность
+
+- [x] Расширить карточку опыта датой ISO, тегами и явной классификацией
+  измеренный/синтетический/реконструированный источник. GUI сохраняет и
+  восстанавливает эти поля; повторная регистрация серии сохраняет метаданные
+  остальных карточек. Дата проверяется до записи, старые JSON-карточки получают
+  пустые date/tags по умолчанию.
+- [x] Использовать существующую ExperimentMeta::identity для связи физического
+  опыта с каталогом; переименование отображаемого id не создаёт новый опыт.
+- [x] Текущая версия каталога хранит грубую классификацию источника в карточке;
+  это поле не является авторитетной lineage и не должно трактоваться как описание
+  всех строк смешанного документа.
+- [x] Формировать coarse-классификацию происхождения из `DataLineage`, включая
+  `Mixed`; фиксировать её в snapshot публикации, а не принимать как ручное утверждение
+  о происхождении всех данных опыта. Для неизвестных legacy contributions сохранять
+  `Unknown`.
+- [x] Ввести постоянную идентичность серии, независимую от имени, пути документа
+  и счётчиков data_revision/document_revision.
+- [x] Представить состав серии отдельными связями с порядком: один опыт может
+  участвовать в нескольких сериях без копирования карточки.
+- [x] Ввести публикацию как неизменяемый снимок обработки опыта или серии:
+  версия, автор, время, описание, исходная публикация, файлы и состав серии
+  на момент публикации. Новая обработка создаёт новую публикацию, а не заменяет
+  файлы, на которые ссылаются прежние графики и выводы. Snapshot поисковых карточек
+  опытов/серий хранится внутри публикации и не меняется при последующей регистрации.
+- [x] Авторская интерпретация хранится в `CatalogPublication.description` вместе
+  с целью публикации (Experiment или Series); computed results остаются типизированными
+  в typed document. Для `Ea(η)` target — Series, результат не копируется участникам.
+  GUI явно подписывает поле как описание/интерпретацию публикации.
+
+### Артефакты и источники истины
+
+- [x] Представить файл отдельным артефактом: стабильный ID, назначение, формат,
+  имя, размер, контрольная сумма, расположения и связи с публикациями.
+  Одинаковый файл может использоваться несколькими публикациями.
+- [x] Разделить назначение и формат. Поддержать пять пользовательских категорий:
+  сырые файлы прибора; типизированные документы KiThe; беловики обработанных
+  данных/результатов; изображения графиков; редактируемые .kplot.
+- [x] К одной публикации опыта можно прикрепить несколько raw-файлов как отдельные
+  артефакты; это покрыто тестом атомарной публикации двух файлов.
+- [x] Сохранять lineage продолжения измерения в typed-series CSV: упорядоченные raw
+  сегменты и их row ranges остаются раздельными, операция временного сдвига входит в
+  History. Регрессия проверяет round-trip двух источников и диапазоны строк; GUI-тесты
+  отдельно покрывают добавление объединённого опыта и явное замещение исходного.
+  Каталог связывает raw-артефакты с публикацией и не выполняет склейку самостоятельно.
+- [x] При открытии вложения `Typed KiThe document` различать typed dataset и
+  typed series по сигнатуре содержимого: dataset открывает форму импорта отдельного
+  опыта, series идёт через штатное Open/unsaved-changes подтверждение. Это не
+  меняет классификацию беловиков CSV/TXT/XLSX как обменных артефактов.
+- [x] Связывать новую публикацию PNG/JPEG/`.kplot` с выбранной родительской
+  публикацией того же опыта/серии. Родитель необязателен; mismatch цели отклоняется
+  до записи, исходная публикация и её вложения остаются неизменными.
+- [x] Извлекать из прикреплённого typed-series CSV компактный научный summary
+  публикации (AnalysisResultCatalog и kinetic-method provenance); не переписывать
+  поисковые карточки и не переносить результат серии на отдельные опыты.
+
+### Локальное и серверное хранение
+
+### Проверка надёжности локального каталога
+
+- [x] **P1. Проверять типизированный документ независимо от выбранного GUI purpose.**
+  Прикрепление KiThe typed CSV как `Other` сейчас обходит проверку ID и состава:
+  распознавать формат по содержимому до фиксации публикации и отклонять файл
+  серии/опыта, не соответствующий цели. Purpose остаётся описанием назначения,
+  а не переключателем защиты. Проверить GUI-default `Other`, ручной выбор purpose,
+  неверный target и отсутствие частичных строк в SQLite. Ядро распознаёт тип
+  по заголовку также при `Other`; regression проверяет отклонение чужого dataset ID.
+- [x] **P1. Сверять заголовок и SHA-256 одной версии файла.** Сейчас заголовок typed
+  CSV читается до отдельного прохода хеширования; замена файла между проходами
+  может связать метаданные A с checksum B. Читать метаданные и считать хеш из
+  одного открытого файла либо повторно проверять идентичность файла/метаданных
+  перед commit. Typed-заголовок теперь разбирается с того же открытого file handle,
+  с которого затем потоково вычисляется checksum; стабильность файла проверяется
+  от исходного metadata snapshot до завершения хеширования. Parsing/target validation
+  выполняются до транзакции. Все 36 store-тестов проходят.
+- [x] **P1. Не пропускать проверку acquisition metadata молча.** Для typed-series
+  CSV отсутствие записи `ACQ` при наличии даты/образца/прибора/оператора в карточке
+  должно давать понятный отказ или явно типизированный режим legacy-документа;
+  не приравнивать `не удалось сверить` к `совпало`. Dataset-only CSV содержит лишь
+  ID и метаданные колонок: оставить его ограниченный контракт явным и проверить
+  отдельным тестом. Missing `ACQ` теперь отклоняется, если в карточке есть хотя бы
+  одно acquisition-поле; при пустой acquisition metadata omission допустим.
+  Регрессия покрывает заполненную карточку и отсутствие `ACQ`.
+- [x] **P1. Привязать запись к ожидаемой локальной библиотеке.** Фоновый worker
+  повторно открывает путь после подготовки команды. Перед commit сверять
+  сохранённый `library_id`, чтобы смена/пересоздание каталога по тому же пути
+  не перенаправила публикацию. GUI worker фиксирует ID до spawn и сверяет его
+  после повторного открытия SQLite, до операции записи. Store regression проверяет
+  match/mismatch двух библиотек; worker mismatch уходит в обычный видимый error flow.
+- [x] **P2. Явно подтверждать сокращение текущего состава серии.** Повторная
+  регистрация старой копии с тем же series ID заменяет `series_members`, не удаляя
+  карточки опытов и исторические публикации. До изменения отдавать GUI список
+  исключаемых ID; без подтверждения состав остаётся прежним. Тест: 5 -> 3 опыта,
+  тесты: сокращение 2 -> 1, отказ без изменения списка и применение после подтверждения;
+  отдельные store-тесты закрепляют неизменность ранее созданных publication snapshots.
+- [x] **P1. Не выдавать изменённое вложение за исторический документ.** Открытие
+  артефакта публикации должно проверять SHA-256 по требованию, вне render loop;
+  при mismatch запрещать открытие как опубликованной версии и отдельно позволять
+  осознанно открыть текущий файл с диска. Проверить изменённый и отсутствующий
+  файл, успешную проверку и сохранение workspace при отказе. GUI не предлагает Open/Import
+  до успешного Verify; при mismatch отдельная явно названная команда открывает текущий
+  файл с диска. egui_kittest покрывает typed series, dataset, raw и `.kplot`.
+
+- [x] Закрепить тестом регистрацию первичного сырого файла
+  до импорта/создания `TGADataset`: карточка опыта с `SourceKind::Unknown`, raw artifact,
+  публикация и чтение из SQLite; никакая `DataLineage` не требуется и не синтезируется.
+- [x] GUI-маршрут `Register raw source` создаёт самостоятельную карточку до импорта,
+  помечает происхождение как `Unknown`, регистрирует только выбранные raw-файлы и не
+  меняет открытую рабочую серию; lifecycle проверяется egui_kittest.
+- [x] Typed CSV одиночного опыта несёт стабильный experiment identity, а
+  публикация должна отклонять файл, ID которого не совпадает с карточкой. Сейчас в
+  отличие от typed-series CSV одиночный dataset CSV не содержал этой идентичности.
+  Полный и выборочный экспорт её записывают, оба пути импорта восстанавливают; каталог
+  отвергает missing, malformed, duplicate и несовпадающий ID. Есть доменные и GUI-тесты.
+- [x] `.kplot` открывается во встроенном KiThePlot Editor через `OpenProject`; при
+  несохранённых правках есть отдельное подтверждение замены. PNG/JPEG открываются
+  системным приложением, а ошибки открытия выводятся в статус GUI.
+- [x] Проверить, что изменение/удаление внешнего файла не меняет запись публикации, а
+  checksum verification надёжно различает missing/modified/verified; проверка больших
+  файлов остаётся потоковой и вне UI render loop. Изменения отмечаются как Modified,
+  отсутствующий файл как Missing; перепривязка не меняет публикации.
+- [x] Перенос внешнего каталога поддержан явным `Relink moved folder`: фоновая операция
+  проверяет каждый файл по размеру и SHA-256, сохраняет старую ссылку при несовпадении;
+  покрыта доменным и egui_kittest маршрутами.
+- [x] Повреждённая SQLite-БД даёт явную ошибку, а неизвестная schema version
+  отвергается без переинициализации; обе регрессии проверены.
+- [x] Символическая ссылка из выбранного root наружу отклоняется при relink на Unix;
+  запись старого root остаётся неизменной. Проверка containment также действует при
+  обычном разрешении пути.
+- [x] Проверить повторное открытие SQLite после фиксации публикации и восстановление
+  доступности внешнего файла после временного исчезновения его корня. Запись каталога
+  сохраняется, а артефакт получает `Missing`, не подменяя путь и не удаляя данные.
+- [ ] Перед релизом вручную проверить отключение/повторное подключение реального
+  съёмного или сетевого тома и запуск приложения после аварийного завершения ОС;
+  автоматические тесты закрывают чистое повторное открытие, missing-root и откат
+  незавершённых транзакций, но не имитируют физическое отключение питания.
+- [x] Добавить регрессии атомарности: ошибка чтения/хеширования любого вложения не должна
+  оставлять частичную публикацию, карточку или orphan artifact; повтор после исправления
+  должен завершаться штатно. Проверены и отказ инспекции набора файлов до транзакции, и
+  откат записи после ошибки внутри публикации.
+- [x] Сверить локальный каталог с GUI TODO и RU/EN Help: локальные сценарии регистрации,
+  публикации, typed/raw открытия, проверки целостности и relink описаны; сервер,
+  передача/синхронизация и агентные интеграции явно исключены из этого этапа.
+
+- [x] Выделить самостоятельный доменный модуль `catalog/` вне численного ядра
+  операций: типизированные карточки опыта/серии, публикации, артефакты и ID.
+  Реализации операций хранилища и транспорта остаются отдельными этапами.
+- [x] Добавить локальный SQLite store с транзакционным созданием схемы,
+  foreign keys, busy timeout, проверкой schema version и хранением JSON payload
+  рядом с индексируемыми ключами. Файл БД располагается только в выбранном
+  пользователем корне библиотеки; данные экспериментов остаются вне БД.
+- [x] Реализовать автономный локальный каталог без PostgreSQL: регистрировать
+  серии и отдельные опыты, создавать локальные публикации, хранить внешние ссылки,
+  metadata, size и SHA-256, разрешать ссылку в существующий локальный файл.
+  Файлы остаются на месте; локальная очередь копирования/передачи не вводилась.
+- [ ] На сервере использовать PostgreSQL для метаданных и отдельное файловое
+  хранилище для артефактов. В первой реализации достаточно серверной папки.
+- [ ] Доступ клиента и агентов выполнять через серверный API, не через прямые
+  SQL-запросы из GUI. Подключение к PostgreSQL и серверные пути знает сервер.
+- [x] Не хардкодить путь локальной библиотеки и БД. Путь задаётся пользователем
+  через TGA Settings; серверные URL-профили хранятся отдельно, но сам серверный
+  клиент пока отложен.
+- [x] Хранить постоянный library_id независимо от расположения библиотеки.
+  Перенос библиотеки на другой диск должен требовать только выбора нового пути.
+- [x] Контракт артефакта хранит локальное расположение как root ID + относительный
+  путь и серверное расположение как storage key. Store регистрирует canonical root
+  при локальном вложении и разрешает ссылку с проверкой containment; физические
+  файлы остаются вне каталога. Межмашинная серверная адресация отложена.
+- [x] В локальной библиотеке хранить внешние файлы через именованный root ID и
+  относительный путь с проверкой containment; физические файлы остаются снаружи.
+  Межмашинная передача ID/checksum вместо локальных путей относится к отложенному
+  серверному API. Не выдавать клиенту серверные учётные данные PostgreSQL.
+- [x] Различать регистрацию внешней ссылки и копирование в управляемое хранилище.
+  Не перемещать и не удалять оригиналы неявно. Регистрация ссылки не является
+  резервным копированием. Политику управляемого локального копирования явно
+  закрепить перед реализацией соответствующей команды.
+
+### Публикация и обмен
+
+### Принятый контракт: исследование, вещество и экспериментальная серия
+
+- [x] Развести **исследование/кампанию** и **экспериментальную серию**. Исследование
+  группирует родственные вещества и их серии для программы работ/сравнения; это
+  организационный уровень, не вход кинетического метода.
+- [x] Экспериментальная серия — набор опытов, предназначенный для совместной
+  кинетической обработки: например, одно вещество при нескольких температурах или
+  программах нагрева. Одна серия относится к одному веществу; серии по нескольким
+  веществам не объединяются в один `TGASeries` только ради сравнения.
+- [x] Различать химическое **вещество** и физический **образец/партию**. Исследование
+  может включать несколько веществ; вещество может иметь несколько серий, включая
+  отдельные изотермические и неизотермические наборы. Разные навески/образцы можно
+  фиксировать на уровне опытов без превращения их в разные химические вещества.
+- [x] Источник истины для состава, таблиц, колонок, binding, истории/provenance и
+  результатов экспериментальной серии — её KiThe typed-series CSV. Каталог хранит
+  идентичность/организацию исследования, связи исследования-вещества-серии, карточки,
+  публикации и ссылки на файлы; он не дублирует frame и не переопределяет состав CSV.
+- [x] Установить контракт публикаций: `Save` typed CSV и обновление карточки через
+  Register не создают архивный снимок. Только явный `Publish snapshot` создаёт новую
+  неизменяемую запись с текущим составом серии, метаданными, summary и вложениями.
+  Добавление опыта в существующую серию с последующей публикацией создаёт новую
+  публикацию той же серии; прежние публикации остаются историей.
+- [x] Зафиксировать масштабирование истории: публикация всей серии после каждого из
+  пяти добавлений даст пять снимков с составами 1, 2, 3, 4 и 5 опытов. Это явное
+  действие пользователя, не автоматический эффект Save/Append. История группируется
+  под серией и не должна смешиваться с карточками участников.
+- [x] Зафиксировать предел текущей неизменяемости: публикация сохраняет метаданные,
+  checksum и внешнюю ссылку, но не копирует байты файла. Поэтому прежняя публикация
+  не гарантирует восстановление файла, если пользователь перезаписал его по тому же
+  пути. Сохранение исторической версии требует отдельного versioned path или явно
+  управляемой копии; Register/Publish не должны молча объявляться резервным копированием.
+- [x] Расширить модель каталога сущностями `Study/Campaign`, `Substance/Material`
+  и отдельными образцами/партиями; одна серия связана с одним веществом, а исследование
+  может включать несколько веществ и независимых серий. Образец связывается с опытом;
+  `TGASeries` не объединяет данные разных веществ.
+- [x] Добавить проверяемый JSON manifest исследования: он фиксирует вещества,
+  серии, текущий упорядоченный состав, связи опытов с образцами и ссылки на публикации.
+  Численные данные и файлы не копируются. Store и GUI export покрыты round-trip тестом.
+- [x] Зафиксировать предел локальной истории: publication сохраняет checksum и
+  внешнюю ссылку, но не восстанавливает байты после перезаписи исходного файла.
+  GUI предупреждает о том же пути с другим checksum. Versioned paths или managed
+  copies не входят в выбранный локальный контракт и потребуют отдельного решения.
+- [x] В Browse показывать последнюю публикацию первой; предыдущие snapshots доступны
+  через отдельный переключатель истории. Публикации упорядочены по времени и не
+  удаляются автоматически.
+- [x] Добавить фильтрацию Browse по Study и Substance с сохранением раздельных
+  серий и образцов. Фильтры Series/Experiment, метода, происхождения и тегов также доступны.
+
+- [x] Зафиксировать версионированный transport-neutral wire contract для карточек,
+  immutable publication и файлов без локальных путей. `CatalogRemoteClient` включает
+  capabilities, поиск карточек/публикаций с cursor, manifest, chunked upload,
+  resume offsets, commit/abort и chunked download.
+- [x] Расширить `VirtualCatalogServer` до явного writable test endpoint. Пакет содержит
+  snapshot карточек, публикацию и manifest файлов; размер/имя/SHA проверяются, retry
+  с тем же publication ID идемпотентен, конфликт не перезаписывает существующие записи.
+  Публикация видна только после полного checksum-verified commit. SQLite не затрагивается.
+- [x] Передавать файлы клиентом в фоне потоково, чанками по 1 MiB. Повтор с тем же
+  publication ID получает принятый offset; переданный manifest не содержит локальных
+  путей, а карточки должны совпадать с immutable publication snapshot.
+- [x] Принимать пакет в новую staging-папку, проверять размер и SHA каждого файла,
+  сохранять `catalog-transfer.json` с карточками/публикацией и публиковать папку только
+  после полной проверки. Существующие файлы не перезаписываются.
+- [x] Виртуальная реализация доступна только из явно подписанного GUI Transfers;
+  она не подменяет production backend и не может выглядеть как настоящая сеть.
+- [ ] Реальный HTTP transport, аутентификация, серверные права и согласование
+  PostgreSQL/file store появятся после доступности backend. Автоматический обмен не
+  включать до проверки ручных операций на реальном сервере.
+- [ ] Durable upload queue и продолжение после перезапуска клиента/сервера остаются
+  следующим этапом; resume offsets текущего прототипа живут в памяти endpoint.
+- [ ] Разделить состояния метаданных и файлов. Разрешить явную публикацию только
+  карточки; удалённый пользователь видит, какие файлы ещё не загружены.
+- [ ] Публиковать весь согласованный снимок серии без повторной отправки одного
+  series CSV для каждого включённого опыта. Не отправлять уже принятые файлы повторно.
+- [x] В прототипе считать контрольные суммы и передавать файлы в фоне потоково,
+  чанками по 1 MiB; GUI не загружает весь файл в память и не блокирует кадр.
+- [x] Виртуальный endpoint держит staged bytes отдельно до commit; неполный или
+  checksum-invalid файл не виден как принятый артефакт.
+- [ ] Для реального endpoint сохранять очередь после перезапуска и делать повтор
+  идемпотентным; прототип проверяет retry/resume только в живом процессе.
+- [x] При скачивании проверять целостность до публикации локального пакета; новая
+  папка не заменяет typed document или исходники, существующее имя отклоняется.
+- [ ] Хранить обе независимые обработки одного опыта. Конфликт редактирования
+  карточки обнаруживать по версии, не применять молча last-write-wins.
+- [ ] Разделить удаление скачанной копии, удаление из рабочего пространства и
+  серверное удаление. Delete All в GUI не должен удалять архив на сервере.
+- [ ] Отсутствующий/изменённый внешний файл не удаляет карточку: возвращать
+  содержательную диагностику недоступности или несовпадения контрольной суммы.
+- [ ] Типизировать ошибки конфигурации, доступа, отсутствия файла, сети, конфликта
+  версий, несовместимой версии схемы и целостности; сохранять причины и контекст.
+  Определить аутентификацию, права чтения/публикации/удаления и защищённое хранение
+  клиентских секретов до включения удалённой записи.
+
+### Машиночитаемость и агентные системы
+
+- [ ] Зафиксировать версионированное JSON-представление карточек и публикаций:
+  ID, тип источника, условия и единицы, состав серии, методы, ссылки и доступность.
+- [ ] Основные поля и связи хранить реляционно, дополнительные метаданные прибора
+  и метода в структурированном jsonb с документированным контрактом.
+- [ ] Поддержать числовой/структурный поиск по условиям и методам независимо от
+  текстового сходства; эмбеддинги не заменяют проверки температуры и единиц.
+- [ ] Предусмотреть постраничное чтение и устойчивый курсор изменений для клиентов
+  и поисковых индексов, без перечитывания всех карточек и файлов измерений.
+- [ ] Эмбеддинги описаний и выводов оставить перестраиваемым производным индексом
+  с указанием модели/версии источника. Агент по умолчанию имеет только чтение.
+
+### Этапы и приёмочные проверки
+
+- [x] Локальный этап: идентичности и модель публикаций/артефактов, SQLite,
+  миграция схемы, настраиваемые корни и внешние файлы для серии и отдельного опыта.
+- [ ] Этап 2: серверный API, PostgreSQL и файловое хранилище, явная публикация
+  выбранных файлов и выборочное скачивание на другую машину.
+- [x] Этап 3, часть GUI: маршрут Transfers доступен из каталога; виртуальный клиент
+  отправляет snapshot и файлы, ищет публикации и принимает проверенный пакет в новую
+  папку. Подробные проверки находятся в GUI TODO.
+- [ ] Этап 3, открытие принятого пакета: связать его manifest/вложения со штатным
+  typed loader, raw binding и KiThePlot без автоматического изменения рабочей серии.
+- [ ] Этап 4: инкрементальная синхронизация, разрешение конфликтов и агентный поиск;
+  автоматическую двустороннюю синхронизацию не включать до проверки ручных операций.
+- [ ] Проверить rename, участие опыта в двух сериях, независимые обработки,
+  сохранение старого состава серии, происхождение реконструкции и typed round-trip.
+- [x] Проверить создание/повторное открытие SQLite-библиотеки, round-trip карточки
+  и публикации, откат публикации при отсутствующем артефакте и отказ от размера
+  файла вне диапазона SQLite integer.
+- [x] Проверить перенос библиотеки вместе с вложениями и безопасное перепривязывание
+  локальных корней. `Relink moved folder` проверяет наличие, containment, размер и
+  checksum каждого вложения до транзакционного обновления root; при несовпадении
+  ни одна ссылка не меняется. Покрыто доменными и egui_kittest-тестами.
+- [ ] Главный gate: оборвать передачу серии, перезапустить и повторить запрос;
+  получить ровно одну публикацию с целыми файлами. Проверить ошибку checksum,
+  отказ БД после загрузки файла и отказ файлового хранилища до завершения публикации.
+- [ ] Проверить одновременное изменение карточки, права доступа, работу offline,
+  миграции локальной/серверной схемы и несовместимость версий API без порчи данных.
+- [ ] Проверить нагрузку на серии порядка 1 ГБ: ограниченную память передачи,
+  отзывчивость GUI, отсутствие повторного хеширования на каждом кадре/просмотре.

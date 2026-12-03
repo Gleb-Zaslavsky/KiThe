@@ -71,7 +71,9 @@ use super::super::kinetic_methods::{
 };
 use super::Vyazovkin::VyazovkinSolver;
 use super::kinetic_regression::{LinearRegressionResult, linear_regression};
-use crate::Kinetics::experimental_kinetics::column_provenance::ColumnProvenance;
+use crate::Kinetics::experimental_kinetics::column_provenance::{
+    ColumnProvenance, KineticSourceRef,
+};
 use crate::Kinetics::experimental_kinetics::one_experiment_dataset::{
     AffectedColumns, ColumnMeta, ColumnNature, ColumnOrigin, History, TGADataset, TGASchema, Unit,
 };
@@ -132,6 +134,33 @@ pub struct IsoconversionalResult {
     pub warnings: Vec<String>,
 }
 
+fn isoconversional_provenance(
+    output: &str,
+    result: &IsoconversionalResult,
+    sources: &[KineticSourceRef],
+) -> ColumnProvenance {
+    let eta_min = result.layers.iter().map(|layer| layer.eta).reduce(f64::min);
+    let eta_max = result.layers.iter().map(|layer| layer.eta).reduce(f64::max);
+    let value_range = eta_min
+        .zip(eta_max)
+        .map(|(min, max)| ("eta".to_string(), min, max));
+    ColumnProvenance::kinetic_method(
+        output,
+        result.method,
+        Some("Ea(eta)".into()),
+        Some("regression across selected experiments".into()),
+        match output {
+            "Ea" => "J/mol",
+            "eta" | "R2" => "dimensionless",
+            _ => "unknown",
+        },
+        vec![("layer_count".into(), result.layers.len() as f64)],
+        sources.to_vec(),
+        value_range,
+        result.warnings.clone(),
+    )
+}
+
 impl IsoconversionalResult {
     /// Converts the result to a Polars eager `DataFrame` with columns
     /// `alpha`, `Ea` (J/mol), and `R2`.
@@ -159,6 +188,14 @@ impl IsoconversionalResult {
     /// Column origin is set to NumericDerived and ColumnNature is filled.
     /// An operation record is added to the dataset history.
     pub fn to_tga_dataset(&self) -> Result<TGADataset, TGADomainError> {
+        self.to_tga_dataset_with_sources(&[])
+    }
+
+    /// Converts the result while preserving the identities and active inputs of source runs.
+    pub fn to_tga_dataset_with_sources(
+        &self,
+        sources: &[KineticSourceRef],
+    ) -> Result<TGADataset, TGADomainError> {
         let eta: Vec<f64> = self.layers.iter().map(|l| l.eta).collect();
         let ea: Vec<f64> = self.layers.iter().map(|l| l.ea).collect();
         let r2: Vec<f64> = self.layers.iter().map(|l| l.regression.r2).collect();
@@ -181,11 +218,7 @@ impl IsoconversionalResult {
                 Unit::Dimensionless,
                 ColumnOrigin::NumericDerived,
                 ColumnNature::Conversion,
-                ColumnProvenance::manual(
-                    "eta",
-                    "create_from_isoconversional_result",
-                    Some("conversion result".to_string()),
-                ),
+                isoconversional_provenance("eta", self, sources),
             ),
         );
         columns.insert(
@@ -195,11 +228,7 @@ impl IsoconversionalResult {
                 Unit::Unknown,
                 ColumnOrigin::NumericDerived,
                 ColumnNature::ActivationEnergy,
-                ColumnProvenance::manual(
-                    "Ea",
-                    "create_from_isoconversional_result",
-                    Some("activation energy result".to_string()),
-                ),
+                isoconversional_provenance("Ea", self, sources),
             ),
         );
         columns.insert(
@@ -209,11 +238,7 @@ impl IsoconversionalResult {
                 Unit::Dimensionless,
                 ColumnOrigin::NumericDerived,
                 ColumnNature::R2,
-                ColumnProvenance::manual(
-                    "R2",
-                    "create_from_isoconversional_result",
-                    Some("regression goodness of fit".to_string()),
-                ),
+                isoconversional_provenance("R2", self, sources),
             ),
         );
 
@@ -228,11 +253,13 @@ impl IsoconversionalResult {
         let mut dataset = TGADataset {
             frame: df.lazy(),
             schema,
+            data_lineage: Default::default(),
             oneframeplot: None,
             history_of_operations: History::new(),
             undo_stack: Default::default(),
             undo_snapshot_latch: false,
         };
+        dataset.initialize_row_identity()?;
         dataset.initialize_column_provenance();
 
         dataset.log_operation(

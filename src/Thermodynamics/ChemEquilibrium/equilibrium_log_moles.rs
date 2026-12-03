@@ -95,7 +95,7 @@
 //!   └─────────────────────────────────────────────────────────────────────┘
 //! ```
 //!
-//! ## Temperature Range Pipeline
+//! ## Temperature Range Pipeline (Test-Only Compatibility Oracle)
 //!
 //! ```text
 //!   solve_for_T_range(T_start, T_end, T_step)
@@ -110,6 +110,11 @@
 //!           └── publish_solve_candidate() ──> store result
 //! ```
 //!
+//! The mutable sweep workers and publication buffers are compiled only in
+//! unit-test builds. Production temperature ranges are orchestrated by
+//! `equilibrium_temperature_range`; this module remains the mutable
+//! single-point solver host.
+//!
 //! # Key Structures
 //!
 //! | Structure | Role |
@@ -119,9 +124,9 @@
 //! | [`EquilibriumSolverSettings`] | High-level settings (backend policy, scaling, K_eq validation) |
 //! | [`EquilibriumSolveContract`] | Bundles residual, Jacobian, and feasibility closures |
 //! | [`EquilibriumSolveCandidate`] | One accepted candidate (solution + reports) |
-//! | [`TemperatureWorkerSeed`] | Snapshot of solver state for temperature-range parallelism |
-//! | [`TemperatureSolveSnapshot`] | Result of one temperature point solve |
-//! | [`TemperatureSolveFailure`] | Error information for a failed temperature point |
+//! | [`TemperatureWorkerSeed`] | Test-only mutable sweep oracle state |
+//! | [`TemperatureSolveSnapshot`] | Test-only accepted point snapshot |
+//! | [`TemperatureSolveFailure`] | Test-only mutable sweep failure record |
 //! | [`Phase`] | Phase descriptor (activity model + species indices) |
 //! | [`Solvers`] | Enum: LM, NR, TR |
 //!
@@ -216,10 +221,13 @@ use crate::Thermodynamics::ChemEquilibrium::equilibrium_problem::{
 use crate::Thermodynamics::ChemEquilibrium::equilibrium_rst_backend::{
     RstPreparedProblem, RstSymbolicFrontend, prepare_rst_symbolic_problem,
 };
+#[cfg(test)]
+use crate::Thermodynamics::ChemEquilibrium::equilibrium_solver_policy::SolverAttemptReport;
 use crate::Thermodynamics::ChemEquilibrium::equilibrium_solver_policy::{
-    EquilibriumSolveReport, SolverAttemptFailureKind, SolverAttemptReport, SolverBackend,
-    SolverCascadeBudget, SolverPolicy,
+    EquilibriumSolveReport, SolverAttemptFailureKind, SolverBackend, SolverCascadeBudget,
+    SolverPolicy,
 };
+#[cfg(test)]
 use crate::Thermodynamics::ChemEquilibrium::equilibrium_temperature_postprocessing::{
     TemperaturePostprocessingPolicy, TemperaturePostprocessingResult,
     postprocess_temperature_series,
@@ -235,13 +243,16 @@ use crate::Thermodynamics::User_substances::{SubsData, WhatIsFound};
 use crate::Thermodynamics::User_substances_error::SubsDataError;
 use RustedSciThe::symbolic::symbolic_engine::Expr;
 use RustedSciThe::symbolic::symbolic_functions::Jacobian;
-use log::{debug, error, info, warn};
+use log::{debug, error};
+#[cfg(test)]
+use log::{info, warn};
 use nalgebra::{DMatrix, DVector};
 use prettytable::{Cell, Row, Table};
 use std::collections::{HashMap, HashSet};
 use std::default::Default;
 use std::f64;
 use std::rc::Rc;
+#[cfg(test)]
 use std::time::Instant;
 /// Universal gas constant in J/(mol·K)
 /// CODATA 2018 molar gas constant in J/(mol K).
@@ -519,14 +530,17 @@ pub struct EquilibriumLogMoles {
     /// It survives outer-loop restarts and is reset only when a new problem
     /// or phase inventory is staged.
     pub(crate) phase_active_mask: Vec<bool>,
-    /// Legacy temperature-only failure list retained for callers that only
-    /// need a quick visual summary. Prefer [`Self::temperature_failures`].
+    /// Legacy temperature-only failure list retained for test-only parity checks.
+    ///
+    /// Production range results are represented by `TemperatureRangeSolution`.
+    #[cfg(test)]
     pub list_of_failed_T: Vec<f64>,
     /// Typed diagnostics for every temperature point whose solve was not
-    /// accepted during the most recent sweep.
+    /// accepted during the most recent mutable compatibility sweep.
+    #[cfg(test)]
     pub temperature_failures: Vec<TemperatureSolveFailure>,
-    /// Immutable evidence for every accepted temperature point from the most
-    /// recent sweep, in deterministic temperature order.
+    /// Immutable evidence for every accepted point from the mutable test oracle.
+    #[cfg(test)]
     pub temperature_solutions: Vec<TemperatureSolveSnapshot>,
     /// Accepted solution in log-mole space: `y_i = ln(n_i)`.
     /// Published by [`publish_solve_candidate()`](Self::publish_solve_candidate).
@@ -554,7 +568,8 @@ pub struct EquilibriumLogMoles {
     /// Map from substance name to vector of moles across temperature points.
     /// Populated by [`map_of_moles_for_each_substance()`](Self::map_of_moles_for_each_substance).
     pub map_of_moles_for_each_substance: HashMap<String, Vec<f64>>,
-    /// Raw temperature-range results: `(temperature, moles_at_this_T)` pairs.
+    /// Raw mutable temperature-range results, available only to unit-test oracles.
+    #[cfg(test)]
     pub moles_for_T_range: Vec<(f64, Vec<f64>)>,
     /// Solver configuration: backend policy, scaling, K_eq validation, etc.
     pub solver_settings: EquilibriumSolverSettings,
@@ -627,6 +642,7 @@ impl EquilibriumSolveContract {
 /// rayon never sees the `Rc`-backed fields that make the facade itself
 /// non-`Sync`.
 #[derive(Clone)]
+#[cfg(test)]
 pub(crate) struct TemperatureWorkerSeed {
     /// Cloned substance database for the worker.
     subs_data: SubsData,
@@ -658,6 +674,7 @@ pub(crate) struct TemperatureWorkerSeed {
     p0: f64,
 }
 
+#[cfg(test)]
 impl TemperatureWorkerSeed {
     /// Copies the frozen seed state into a local solver instance for one temperature point.
     ///
@@ -769,6 +786,7 @@ impl TemperatureWorkerSeed {
 /// Failure diagnostics are kept separate from successful rows so consumers
 /// cannot mistake a stale solution for a result at the failed temperature.
 #[derive(Debug, Clone)]
+#[cfg(test)]
 pub struct TemperatureSolveFailure {
     /// Temperature requested for this point, in K.
     pub temperature: f64,
@@ -780,6 +798,7 @@ pub struct TemperatureSolveFailure {
 
 /// One accepted temperature point together with the evidence that admitted it.
 #[derive(Debug, Clone)]
+#[cfg(test)]
 pub struct TemperatureSolveSnapshot {
     /// Temperature requested for this point, in K.
     pub temperature: f64,
@@ -798,6 +817,7 @@ pub struct TemperatureSolveSnapshot {
 /// Extracts the ordered backend cascade trace from `AllBackendsFailed` errors,
 /// or creates a simple diagnostic message for non-cascade failures (e.g., invalid
 /// temperature range, dimension mismatch).
+#[cfg(test)]
 pub(crate) fn temperature_failure(
     temperature: f64,
     error: &ReactionExtentError,
@@ -877,6 +897,7 @@ impl EquilibriumLogMoles {
     ///
     /// This prevents division by zero, infinite loops, and nonsensical temperature
     /// inputs before any solver resources are allocated.
+    #[cfg(test)]
     pub(crate) fn validate_temperature_range(
         T_start: f64,
         T_end: f64,
@@ -960,6 +981,7 @@ impl EquilibriumLogMoles {
     }
 
     /// Copies the complete accepted-solve evidence into one sweep snapshot.
+    #[cfg(test)]
     pub(crate) fn snapshot_published_solution(
         &self,
         temperature: f64,
@@ -1255,10 +1277,14 @@ impl EquilibriumLogMoles {
             last_solve_report: None,
             last_keq_validation_status: None,
             last_phase_control_report: None,
+            #[cfg(test)]
             list_of_failed_T: Vec::new(),
+            #[cfg(test)]
             temperature_failures: Vec::new(),
+            #[cfg(test)]
             temperature_solutions: Vec::new(),
             map_of_moles_for_each_substance: HashMap::new(),
+            #[cfg(test)]
             moles_for_T_range: Vec::new(),
             moles: Vec::new(),
             elements_vector: Vec::new(),
@@ -1302,10 +1328,14 @@ impl EquilibriumLogMoles {
             last_solve_report: None,
             last_keq_validation_status: None,
             last_phase_control_report: None,
+            #[cfg(test)]
             list_of_failed_T: Vec::new(),
+            #[cfg(test)]
             temperature_failures: Vec::new(),
+            #[cfg(test)]
             temperature_solutions: Vec::new(),
             map_of_moles_for_each_substance: HashMap::new(),
+            #[cfg(test)]
             moles_for_T_range: Vec::new(),
             moles: Vec::new(),
             elements_vector: Vec::new(),
@@ -1438,9 +1468,13 @@ impl EquilibriumLogMoles {
         self.last_solve_report = None;
         self.last_keq_validation_status = None;
         self.last_phase_control_report = None;
+        #[cfg(test)]
         self.list_of_failed_T.clear();
+        #[cfg(test)]
         self.temperature_failures.clear();
+        #[cfg(test)]
         self.temperature_solutions.clear();
+        #[cfg(test)]
         self.moles_for_T_range.clear();
         self.map_of_moles_for_each_substance.clear();
     }
@@ -1706,6 +1740,7 @@ impl EquilibriumLogMoles {
     /// (substances, element composition, reaction basis, phases, solver settings).
     /// This avoids borrowing the main solver object inside a rayon closure, which
     /// would fail because `EquilibriumLogMoles` contains `Rc` fields and is not `Sync`.
+    #[cfg(test)]
     pub(crate) fn temperature_worker_seed(&self) -> TemperatureWorkerSeed {
         TemperatureWorkerSeed {
             subs_data: self.subs_data.clone(),
@@ -1734,6 +1769,7 @@ impl EquilibriumLogMoles {
     ///
     /// Both sequential and parallel sweeps use the same interval discovery
     /// logic so a coefficient update is handled once, in one place.
+    #[cfg(test)]
     pub(crate) fn build_temperature_ranges(
         &mut self,
         T_start: f64,
@@ -1793,6 +1829,7 @@ impl EquilibriumLogMoles {
     ///
     /// This is intentionally separate from interval discovery so the code can
     /// reuse the same range plan for sequential and parallel execution.
+    #[cfg(test)]
     pub(crate) fn build_temperature_gibbs_cache(
         &mut self,
         temp_ranges: &[(f64, f64)],
@@ -1831,6 +1868,7 @@ impl EquilibriumLogMoles {
     /// Returns a vector of `(temperature, range_id)` pairs where `range_id` indexes
     /// into the cache built by [`build_temperature_gibbs_cache`]. Points outside all
     /// declared ranges are silently omitted.
+    #[cfg(test)]
     pub(crate) fn build_temperature_point_index(
         temp_ranges: &[(f64, f64)],
         T_start: f64,
@@ -1866,6 +1904,7 @@ impl EquilibriumLogMoles {
     ///
     /// Both parallel sweep variants call this helper so the worker setup,
     /// backend contract, and snapshot publication all stay identical.
+    #[cfg(test)]
     pub(crate) fn solve_temperature_point_from_seed(
         worker_seed: &TemperatureWorkerSeed,
         temperature: f64,
@@ -2059,6 +2098,7 @@ impl EquilibriumLogMoles {
     ///
     /// This is shared by ordinary and phase-controlled sweeps so both paths
     /// rebuild Gibbs closures under the same `SubsData` validity contract.
+    #[cfg(test)]
     fn refresh_temperature_gibbs(&mut self, temperature: f64) -> Result<(), ReactionExtentError> {
         let refreshed_coefficients = self
             .subs_data
@@ -2081,6 +2121,7 @@ impl EquilibriumLogMoles {
     /// prepared runner. The compatibility host still owns the legacy sweep
     /// publication contract: failed points are recorded and later points may
     /// continue from the last accepted seed and phase set.
+    #[cfg(test)]
     pub(crate) fn try_solve_prepared_phase_control_range(
         &mut self,
         t_start: f64,
@@ -2164,6 +2205,7 @@ impl EquilibriumLogMoles {
     /// fields (`moles_for_T_range`, `temperature_failures`, `temperature_solutions`,
     /// `map_of_moles_for_each_substance`) in one shot. If the table construction fails,
     /// the previous published sweep state is preserved.
+    #[cfg(test)]
     fn publish_temperature_sweep(
         &mut self,
         rows: Vec<(f64, Vec<f64>)>,
@@ -2177,6 +2219,39 @@ impl EquilibriumLogMoles {
         self.temperature_solutions = snapshots;
         self.map_of_moles_for_each_substance = mole_table;
         Ok(rows)
+    }
+
+    #[cfg(test)]
+    fn collect_temperature_sweep_results(
+        results: impl IntoIterator<Item = Result<TemperatureSolveSnapshot, (f64, ReactionExtentError)>>,
+    ) -> (
+        Vec<(f64, Vec<f64>)>,
+        Vec<TemperatureSolveFailure>,
+        Vec<TemperatureSolveSnapshot>,
+    ) {
+        let mut rows = Vec::new();
+        let mut failures = Vec::new();
+        let mut snapshots = Vec::new();
+
+        for result in results {
+            match result {
+                Ok(snapshot) => {
+                    rows.push((snapshot.temperature, snapshot.moles.clone()));
+                    snapshots.push(snapshot);
+                }
+                Err((temperature, error)) => {
+                    error!(
+                        "Equilibrium calculation failed at T = {} K: {:?}",
+                        temperature, error
+                    );
+                    failures.push(temperature_failure(temperature, &error));
+                }
+            }
+        }
+
+        rows.sort_by(|left, right| left.0.total_cmp(&right.0));
+        snapshots.sort_by(|left, right| left.temperature.total_cmp(&right.temperature));
+        (rows, failures, snapshots)
     }
 
     /// Solves equilibrium at every point in a serial temperature sweep.
@@ -2193,6 +2268,7 @@ impl EquilibriumLogMoles {
     /// #[deprecated(
     ///     note = "use solve_resolved_pt for fixed-P,T points and typed postprocessing for ranges"
     /// )]
+    #[cfg(test)]
     pub fn solve_for_T_range(
         &mut self,
         T_start: f64,
@@ -2206,6 +2282,7 @@ impl EquilibriumLogMoles {
         let mut failures = Vec::new();
         let mut snapshots = Vec::new();
         let configured_seed = self.initial_guess.clone();
+        let mut point_index = 0usize;
 
         while T < T_end {
             info!("\n solving equilibrium for T = {} \n", T);
@@ -2215,11 +2292,19 @@ impl EquilibriumLogMoles {
                 &self.initial_guess,
             );
             self.refresh_temperature_gibbs(T)?;
+            #[cfg(test)]
+            if let Some(error) = crate::Thermodynamics::ChemEquilibrium::equilibrium_temperature_range::take_test_range_failure(point_index) {
+                failures.push(temperature_failure(T, &error));
+                point_index += 1;
+                T += T_step;
+                continue;
+            }
             match self.solve() {
                 Ok(()) => {}
                 Err(e) => {
                     error!("Equilibrium calculation failed at T = {} K: {:?}", T, e);
                     failures.push(temperature_failure(T, &e));
+                    point_index += 1;
                     T += T_step;
                     continue;
                 }
@@ -2233,6 +2318,7 @@ impl EquilibriumLogMoles {
             }
             moles_for_T_range.push((T, snapshot.moles.clone()));
             snapshots.push(snapshot);
+            point_index += 1;
             T += T_step;
         }
         info!(
@@ -2252,6 +2338,7 @@ impl EquilibriumLogMoles {
     #[deprecated(
         note = "use repeated typed solve_resolved_pt requests; mutable phase-control ranges are compatibility-only"
     )]
+    #[cfg(test)]
     pub fn solve_for_T_range_with_phase_control(
         &mut self,
         T_start: f64,
@@ -2321,6 +2408,7 @@ impl EquilibriumLogMoles {
     #[deprecated(
         note = "use the typed resolved-phase workflow; this mutable temperature sweep is compatibility-only"
     )]
+    #[cfg(test)]
     pub fn solve_for_T_range_par(
         &mut self,
         T_start: f64,
@@ -2426,37 +2514,14 @@ impl EquilibriumLogMoles {
         let results: Vec<Result<(TemperatureSolveSnapshot, f64), (f64, ReactionExtentError)>> =
             chunk_results.into_iter().flatten().collect();
 
-        // Step 4: Process results
-        let mut moles_for_T_range = Vec::new();
-        let mut failed_temps = Vec::new();
-        let mut failures = Vec::new();
-        let mut snapshots = Vec::new();
+        let results = results
+            .into_iter()
+            .map(|result| result.map(|(snapshot, _elapsed)| snapshot));
+        let (moles_for_T_range, failures, snapshots) =
+            Self::collect_temperature_sweep_results(results);
 
-        for result in results {
-            match result {
-                Ok((snapshot, _time)) => {
-                    moles_for_T_range.push((snapshot.temperature, snapshot.moles.clone()));
-                    snapshots.push(snapshot);
-                }
-                Err((T, e)) => {
-                    error!("Equilibrium calculation failed at T = {} K: {:?}", T, e);
-                    failed_temps.push(T);
-                    failures.push(temperature_failure(T, &e));
-                }
-            }
-        }
-
-        moles_for_T_range.sort_by(|a, b| a.0.total_cmp(&b.0));
-        snapshots.sort_by(|a, b| a.temperature.total_cmp(&b.temperature));
-
-        let mole_table = build_mole_series_table(&self.subs_data.substances, &moles_for_T_range)?;
-        self.moles_for_T_range = moles_for_T_range.clone();
-        self.list_of_failed_T = failed_temps;
-        self.temperature_failures = failures;
-        self.temperature_solutions = snapshots;
-        self.map_of_moles_for_each_substance = mole_table;
         info!("time for parallel solving {:?}", now.elapsed());
-        Ok(moles_for_T_range)
+        self.publish_temperature_sweep(moles_for_T_range, failures, snapshots)
     }
 
     /// Solves every temperature point fully independently in parallel.
@@ -2469,6 +2534,7 @@ impl EquilibriumLogMoles {
     #[deprecated(
         note = "use typed resolved-phase requests and explicit postprocessing; this mutable parallel sweep is compatibility-only"
     )]
+    #[cfg(test)]
     pub fn solve_for_T_range_par2(
         &mut self,
         T_start: f64,
@@ -2513,37 +2579,11 @@ impl EquilibriumLogMoles {
                 })
                 .collect();
 
-        // Step 4: Process results
-        let mut moles_for_T_range = Vec::new();
-        let mut failed_temps = Vec::new();
-        let mut failures = Vec::new();
-        let mut snapshots = Vec::new();
+        let (moles_for_T_range, failures, snapshots) =
+            Self::collect_temperature_sweep_results(results);
 
-        for result in results {
-            match result {
-                Ok(snapshot) => {
-                    moles_for_T_range.push((snapshot.temperature, snapshot.moles.clone()));
-                    snapshots.push(snapshot);
-                }
-                Err((T, e)) => {
-                    error!("Equilibrium calculation failed at T = {} K: {:?}", T, e);
-                    failed_temps.push(T);
-                    failures.push(temperature_failure(T, &e));
-                }
-            }
-        }
-
-        moles_for_T_range.sort_by(|a, b| a.0.total_cmp(&b.0));
-        snapshots.sort_by(|a, b| a.temperature.total_cmp(&b.temperature));
-
-        let mole_table = build_mole_series_table(&self.subs_data.substances, &moles_for_T_range)?;
-        self.moles_for_T_range = moles_for_T_range.clone();
-        self.list_of_failed_T = failed_temps;
-        self.temperature_failures = failures;
-        self.temperature_solutions = snapshots;
-        self.map_of_moles_for_each_substance = mole_table;
         info!("time for parallel solving {:?}", now.elapsed());
-        Ok(moles_for_T_range)
+        self.publish_temperature_sweep(moles_for_T_range, failures, snapshots)
     }
 
     /// Rebuilds the substance-to-mole-series map from the current sweep results.
@@ -2551,6 +2591,7 @@ impl EquilibriumLogMoles {
     /// Validates that every row in `moles_for_T_range` has the correct length before
     /// updating `map_of_moles_for_each_substance`. This prevents a malformed sweep
     /// from corrupting the column-oriented lookup table used by plotting and export.
+    #[cfg(test)]
     pub fn map_of_moles_for_each_substance(&mut self) -> Result<(), ReactionExtentError> {
         let published =
             build_mole_series_table(&self.subs_data.substances, &self.moles_for_T_range)?;
@@ -2563,6 +2604,7 @@ impl EquilibriumLogMoles {
     /// The solver keeps the raw solved points as the source of truth. This helper
     /// packages them into a [`TemperaturePostprocessingResult`] that supports PCHIP
     /// interpolation, log-space resampling, and formatted tables for plotting or export.
+    #[cfg(test)]
     pub fn temperature_postprocessing(
         &self,
         policy: &TemperaturePostprocessingPolicy,

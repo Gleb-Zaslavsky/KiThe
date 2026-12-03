@@ -965,6 +965,7 @@ pub mod tests {
                 isothermal_temperature: run.meta.isothermal_temperature,
                 thermal_mode: run.meta.thermal_mode,
                 comment: run.meta.comment.clone(),
+                acquisition: run.meta.acquisition.clone(),
             };
             series
                 .create_from_synthetic_data(&run.virtual_tga, meta)

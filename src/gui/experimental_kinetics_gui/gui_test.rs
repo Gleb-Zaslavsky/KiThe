@@ -1,5 +1,6 @@
 use crate::gui::experimental_kinetics_gui::model::PlotModel;
 
+use crate::Kinetics::experimental_kinetics::experiment_series_main::SampleMassUnit;
 use crate::Kinetics::experimental_kinetics::one_experiment_dataset::{ColumnNature, Unit};
 
 use std::path::{Path, PathBuf};
@@ -364,6 +365,7 @@ mod tests {
             harness.get_by_label("Kinetic Methods");
             harness.get_by_label("Direct Problem");
             harness.get_by_label("Test Options");
+            assert!(harness.query_by_label("Catalog").is_none());
 
             // Quick actions + controls
             harness.get_by_label("Create Plots");
@@ -429,6 +431,26 @@ mod tests {
         // A single representative submenu click is enough here. The detailed
         // action-specific behavior is covered by the tier-2 and tier-3 tests.
         assert_menu_entry_clickable("File Manager", "Import Data");
+    }
+
+    #[test]
+    fn catalog_actions_are_nested_under_file_manager() {
+        let app = PlotApp::for_testing(load_model_with_one_curve());
+        with_plot_app_harness(app, |harness| {
+            harness.run();
+            harness.get_by_label("File Manager").click();
+            harness.run();
+            harness.get_by_label("Catalog...").click();
+            harness.run();
+
+            harness.get_by_label("Register Current Series...");
+            harness.get_by_label("Browse Local Catalog...");
+            assert!(harness.query_by_label("Catalog Settings...").is_none());
+
+            harness.get_by_label("Test Options").click();
+            harness.run();
+            harness.get_by_label("TGA Settings...");
+        });
     }
 
     #[test]
@@ -769,6 +791,12 @@ mod tests {
             assert!(!state.app.new_experiment_dialog.open);
             assert!(state.app.kinetic_methods_state.fit_pending_batch.is_none());
             assert!(harness.query_by_label("Thermal regime:").is_none());
+            assert!(
+                harness
+                    .query_by_label("Measurement date (YYYY-MM-DD):")
+                    .is_none()
+            );
+            assert!(harness.query_by_label("Initial sample mass:").is_none());
             assert!(harness.query_by_label("bind t").is_none());
             assert!(harness.query_by_label("bind T").is_none());
             assert!(harness.query_by_label("bind m").is_none());
@@ -811,6 +839,17 @@ mod tests {
                 experiment.meta.thermal_mode =
                     crate::Kinetics::experimental_kinetics::experiment_series_main::ExperimentThermalMode::Isothermal;
                 experiment.meta.comment = Some("single experiment export".to_string());
+                experiment.meta.acquisition = crate::Kinetics::experimental_kinetics::experiment_series_main::AcquisitionMetadata {
+                    measurement_date: Some(chrono::NaiveDate::from_ymd_opt(2026, 12, 1).unwrap()),
+                    measurement_time: Some(chrono::NaiveTime::from_hms_opt(9, 30, 0).unwrap()),
+                    sample_description: Some("single-export sample".into()),
+                    initial_sample_mass: Some(crate::Kinetics::experimental_kinetics::experiment_series_main::SampleMass {
+                        value: 4.2,
+                        unit: SampleMassUnit::Milligram,
+                    }),
+                    instrument: Some("TGA-04".into()),
+                    operator: Some("A. User".into()),
+                };
                 Ok(())
             })
             .unwrap();
@@ -855,16 +894,30 @@ mod tests {
                 .unwrap();
             assert_eq!(experiment.meta.isothermal_temperature, Some(510.0));
             assert_eq!(
+                experiment.meta.acquisition.measurement_date,
+                Some(chrono::NaiveDate::from_ymd_opt(2026, 12, 1).unwrap())
+            );
+            assert_eq!(
+                experiment
+                    .meta
+                    .acquisition
+                    .initial_sample_mass
+                    .unwrap()
+                    .unit,
+                SampleMassUnit::Milligram
+            );
+            assert_eq!(
+                experiment.meta.acquisition.operator.as_deref(),
+                Some("A. User")
+            );
+            assert_eq!(
                 experiment.meta.comment.as_deref(),
                 Some("single experiment export")
             );
             assert_eq!(experiment.dataset.schema.time.as_deref(), Some("t"));
             assert_eq!(experiment.dataset.schema.mass.as_deref(), Some("m"));
             assert_eq!(experiment.dataset.schema.temperature, None);
-            assert_eq!(
-                experiment.dataset.frame.clone().collect().unwrap().width(),
-                2
-            );
+            assert_eq!(experiment.dataset.frame().collect().unwrap().width(), 2);
         });
         fs::remove_dir_all(export_dir).unwrap();
     }
@@ -1331,12 +1384,36 @@ mod tests {
         fs::copy(test_data_path(), &raw_path).expect("failed to copy raw import fixture");
         let raw_contents = fs::read(&raw_path).unwrap();
 
-        let mut app = PlotApp::for_testing(PlotModel::new());
+        let mut model = PlotModel::new();
+        model
+            .settings
+            .set_acquisition_defaults(Some("TGA-04 / INV-882".into()), Some("A. User".into()));
+        let mut app = PlotApp::for_testing(model);
         app.new_experiment_dialog.current_dir = import_dir.clone();
         with_plot_app_state_harness(app, |harness| {
             harness.run();
             queue_open_path(harness, raw_path.clone());
             click_menu_entry(harness, "File Manager", "Import Data");
+            for (label, value) in [
+                ("Measurement date (YYYY-MM-DD):", "2026-12-01"),
+                ("Measurement time (HH:MM[:SS]):", "09:30"),
+                ("Sample description:", "alumina powder"),
+                ("Initial sample mass:", "12.4"),
+            ] {
+                harness.get_by_label(label).focus();
+                harness.get_by_label(label).type_text(value);
+                harness.run();
+            }
+            assert_eq!(
+                harness
+                    .get_by_label("Instrument name / inventory number:")
+                    .value(),
+                Some("TGA-04 / INV-882".into())
+            );
+            assert_eq!(
+                harness.get_by_label("Operator:").value(),
+                Some("A. User".into())
+            );
             harness.get_by_label("Import experiment").click();
             harness.run();
 
@@ -1355,6 +1432,31 @@ mod tests {
             assert!(model.series.get_time_col(id).is_ok());
             assert!(model.series.get_temperature_col(id).is_ok());
             assert!(model.series.get_mass_col(id).is_ok());
+            let acquisition = &model
+                .series
+                .get_experiment_by_id(id)
+                .unwrap()
+                .meta
+                .acquisition;
+            assert_eq!(
+                acquisition.measurement_date,
+                Some(chrono::NaiveDate::from_ymd_opt(2026, 12, 1).unwrap())
+            );
+            assert_eq!(
+                acquisition.measurement_time,
+                Some(chrono::NaiveTime::from_hms_opt(9, 30, 0).unwrap())
+            );
+            assert_eq!(
+                acquisition.sample_description.as_deref(),
+                Some("alumina powder")
+            );
+            assert_eq!(acquisition.initial_sample_mass.unwrap().value, 12.4);
+            assert_eq!(
+                acquisition.initial_sample_mass.unwrap().unit,
+                SampleMassUnit::Gram
+            );
+            assert_eq!(acquisition.instrument.as_deref(), Some("TGA-04 / INV-882"));
+            assert_eq!(acquisition.operator.as_deref(), Some("A. User"));
             assert!(
                 model.plots.iter().any(|curve| curve.experiment_id == *id),
                 "successful import should create default curves"
@@ -1367,6 +1469,42 @@ mod tests {
             assert_eq!(fs::read(&raw_path).unwrap(), raw_contents);
         });
         fs::remove_dir_all(import_dir).expect("failed to remove import fixture directory");
+    }
+
+    #[test]
+    fn tier3_raw_import_rejects_invalid_sample_metadata_without_creating_experiment() {
+        let import_dir = unique_temp_dir("invalid_acquisition_import");
+        fs::create_dir_all(&import_dir).unwrap();
+        let raw_path = import_dir.join("raw_tga.csv");
+        fs::write(&raw_path, "t,T,m\n0,500,10\n1,501,9\n").unwrap();
+
+        let mut app = PlotApp::for_testing(PlotModel::new());
+        app.new_experiment_dialog.current_dir = import_dir.clone();
+        with_plot_app_state_harness(app, |harness| {
+            harness.run();
+            queue_open_path(harness, raw_path.clone());
+            click_menu_entry(harness, "File Manager", "Import Data");
+            harness.get_by_label("Initial sample mass:").focus();
+            harness
+                .get_by_label("Initial sample mass:")
+                .type_text("NaN");
+            harness.run();
+            harness.get_by_label("Import experiment").click();
+            harness.run();
+
+            assert!(harness.state().app.model.list_of_experiments().is_empty());
+            assert!(harness.state().app.new_experiment_dialog.open);
+            assert!(
+                harness
+                    .state()
+                    .app
+                    .new_experiment_dialog
+                    .last_error
+                    .as_deref()
+                    .is_some_and(|message| message.contains("finite positive value"))
+            );
+        });
+        fs::remove_dir_all(import_dir).unwrap();
     }
 
     #[test]
@@ -1860,7 +1998,7 @@ mod tests {
 
         assert!(
             model
-                .push_isoconversional_result(&result, "unplottable_result")
+                .push_isoconversional_result(&result, "unplottable_result", &[])
                 .is_err()
         );
         assert_eq!(model.list_of_experiments(), ids);
@@ -2967,7 +3105,12 @@ mod tests {
                 .unwrap();
             let frame = reconstructed.dataset.frame.clone().collect().unwrap();
             assert_eq!(frame.height(), source_height + 3);
-            assert_eq!(frame.width(), 3);
+            assert_eq!(
+                frame.width(),
+                4,
+                "physical frame includes the hidden row ID"
+            );
+            assert_eq!(reconstructed.dataset.list_of_columns().len(), 3);
             assert!(
                 frame
                     .columns()
@@ -3136,7 +3279,12 @@ mod tests {
                 .unwrap();
             let frame = reconstructed.dataset.frame.clone().collect().unwrap();
             assert_eq!(frame.height(), source_height + 3);
-            assert_eq!(frame.width(), 3);
+            assert_eq!(
+                frame.width(),
+                4,
+                "physical frame includes the hidden row ID"
+            );
+            assert_eq!(reconstructed.dataset.list_of_columns().len(), 3);
             assert!(
                 frame
                     .columns()

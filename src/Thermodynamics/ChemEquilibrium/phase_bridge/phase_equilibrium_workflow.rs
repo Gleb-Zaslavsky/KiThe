@@ -45,7 +45,8 @@ use crate::Thermodynamics::ChemEquilibrium::equilibrium_solver_policy::{
     SolverBackend, SolverCascadeBudget, SolverPolicy,
 };
 use crate::Thermodynamics::ChemEquilibrium::equilibrium_temperature_range::{
-    TemperatureGrid, TemperatureRangeRequest, TemperatureRangeSolution,
+    TemperatureGrid, TemperatureRangeBestEffortOutcome, TemperatureRangeRequest,
+    TemperatureRangeSolution,
 };
 use crate::Thermodynamics::ChemEquilibrium::equilibrium_timing::{
     EquilibriumTimingMode, EquilibriumTimingReport, EquilibriumTimingStage,
@@ -957,6 +958,25 @@ impl PhaseEquilibriumPipelineRequest {
         self,
         temperatures: TemperatureGrid,
     ) -> Result<TemperatureRangeSolution, PhaseEquilibriumPipelineError> {
+        self.run_temperature_range(temperatures, false)
+            .map(TemperatureRangeBestEffortOutcome::into_solution)
+    }
+
+    /// Solves a temperature range while retaining successful points around
+    /// point-local failures. Range-wide preparation errors and cancellation
+    /// still abort the request.
+    pub fn solve_temperature_range_best_effort(
+        self,
+        temperatures: TemperatureGrid,
+    ) -> Result<TemperatureRangeBestEffortOutcome, PhaseEquilibriumPipelineError> {
+        self.run_temperature_range(temperatures, true)
+    }
+
+    fn run_temperature_range(
+        self,
+        temperatures: TemperatureGrid,
+        best_effort: bool,
+    ) -> Result<TemperatureRangeBestEffortOutcome, PhaseEquilibriumPipelineError> {
         let Self {
             spec,
             initial_composition,
@@ -1038,7 +1058,14 @@ impl PhaseEquilibriumPipelineRequest {
             None => request,
         };
 
-        request.solve().map_err(PhaseEquilibriumPipelineError::from)
+        let outcome = if best_effort {
+            request.solve_best_effort()
+        } else {
+            request
+                .solve()
+                .map(TemperatureRangeBestEffortOutcome::from_solution)
+        };
+        outcome.map_err(PhaseEquilibriumPipelineError::from)
     }
 }
 
@@ -1829,7 +1856,12 @@ mod tests {
     use crate::Thermodynamics::ChemEquilibrium::equilibrium_diagnostics::{
         EquilibriumDiagnosticEvent, EquilibriumDiagnosticsMode, EquilibriumDiagnosticsOptions,
     };
+    use crate::Thermodynamics::ChemEquilibrium::equilibrium_temperature_range::{
+        TemperatureGrid, TemperatureRangePointPreparation,
+    };
     use crate::Thermodynamics::ChemEquilibrium::equilibrium_workflows::PhaseStatus;
+    #[allow(deprecated)]
+    use crate::Thermodynamics::ChemEquilibrium::equilibrium_workflows::gas_solver_for_T_range;
     use crate::Thermodynamics::ChemEquilibrium::phase_equilibrium_problem::{
         PhaseEquilibriumInputKind, PhaseEquilibriumSeedSource,
     };
@@ -2705,6 +2737,678 @@ mod tests {
             pipeline_solution.build_report().layout_fingerprint(),
             direct_solution.build_report().layout_fingerprint()
         );
+    }
+
+    #[test]
+    #[allow(deprecated)]
+    fn mutable_and_typed_serial_temperature_ranges_match_on_o2_o_fixture() {
+        let temperatures = vec![1_000.0, 1_200.0, 1_400.0];
+        let pressure = 101_325.0;
+        let initial_moles = vec![1.0, 1.0e-5];
+        let policy = SolverPolicy::native_default(Solvers::LM);
+
+        let legacy = gas_solver_for_T_range(
+            vec!["O2".to_string(), "O".to_string()],
+            initial_moles.clone(),
+            pressure,
+            temperatures[0],
+            1_500.0,
+            200.0,
+            Solvers::LM,
+            None,
+            false,
+        )
+        .expect("mutable compatibility sweep should solve the O2/O fixture");
+
+        let spec = SubstanceSystemSpecBuilder::new(SubstancesContainer::SinglePhase(vec![
+            "O2".to_string(),
+            "O".to_string(),
+        ]))
+        .with_library_priorities(vec!["NASA_gas".to_string()])
+        .with_search_in_nist(false)
+        .build()
+        .expect("local O2/O system specification must validate");
+        let options = EquilibriumSolveOptions::new()
+            .with_scaling(false)
+            .with_solver_policy(policy)
+            .expect("matched native solver policy must validate");
+        let typed = PhaseEquilibriumPipelineRequest::new(
+            spec,
+            initial_moles,
+            EquilibriumConditions::new(temperatures[0], pressure, pressure).unwrap(),
+        )
+        .with_solve_options(options)
+        .solve_temperature_range(TemperatureGrid::new(temperatures.clone()).unwrap())
+        .expect("typed transactional sweep should solve the O2/O fixture");
+
+        assert!(legacy.temperature_failures.is_empty());
+        assert!(legacy.list_of_failed_T.is_empty());
+        assert_eq!(legacy.moles_for_T_range.len(), temperatures.len());
+        assert_eq!(typed.points().len(), temperatures.len());
+        assert_eq!(
+            typed.points()[0].report().preparation(),
+            TemperatureRangePointPreparation::InitialFormulation
+        );
+        assert!(typed.points()[1..].iter().all(|point| {
+            point.report().preparation() == TemperatureRangePointPreparation::ReusedFormulation
+        }));
+
+        for ((legacy_temperature, legacy_moles), typed_point) in
+            legacy.moles_for_T_range.iter().zip(typed.points())
+        {
+            assert_eq!(*legacy_temperature, typed_point.report().temperature());
+            let typed_moles = typed_point.solution().component_moles();
+            assert_eq!(legacy_moles.len(), typed_moles.len());
+            let mut max_abs_mole_delta: f64 = 0.0;
+            let mut max_relative_mole_delta: f64 = 0.0;
+            for (legacy_moles, typed_moles) in legacy_moles.iter().zip(typed_moles) {
+                let scale = legacy_moles.abs().max(typed_moles.abs()).max(1.0e-12);
+                let delta = (legacy_moles - typed_moles).abs();
+                max_abs_mole_delta = max_abs_mole_delta.max(delta);
+                max_relative_mole_delta = max_relative_mole_delta.max(delta / scale);
+                assert!(
+                    delta <= 1.0e-4 * scale + 1.0e-14,
+                    "range parity mismatch at T={legacy_temperature}: mutable={legacy_moles:.16e}, typed={typed_moles:.16e}"
+                );
+            }
+            let typed_balance = typed_point
+                .solution()
+                .accepted_solution()
+                .validation()
+                .max_abs_element_balance_error;
+            let legacy_balance = legacy
+                .temperature_solutions
+                .iter()
+                .find(|snapshot| snapshot.temperature == *legacy_temperature)
+                .expect("legacy sweep must retain one snapshot per accepted point")
+                .validation
+                .max_abs_element_balance_error;
+            eprintln!(
+                "O2/O range parity T={legacy_temperature:.0} K max_abs_mole_delta={max_abs_mole_delta:.3e} max_relative_mole_delta={max_relative_mole_delta:.3e} mutable_balance={legacy_balance:.3e} typed_balance={typed_balance:.3e}"
+            );
+            assert!(typed_balance < 1.0e-8);
+            assert!(legacy_balance < 1.0e-8);
+        }
+    }
+
+    #[test]
+    #[allow(deprecated)]
+    fn mutable_and_typed_temperature_ranges_characterize_large_inventory_recovery() {
+        let temperatures = vec![1_000.0, 1_200.0, 1_400.0];
+        let pressure = 101_325.0;
+        let scale = 1.0e8;
+        let initial_moles = vec![scale, scale * 1.0e-5];
+        let policy = SolverPolicy::native_default(Solvers::LM);
+
+        let legacy = gas_solver_for_T_range(
+            vec!["O2".to_string(), "O".to_string()],
+            initial_moles.clone(),
+            pressure,
+            temperatures[0],
+            1_500.0,
+            200.0,
+            Solvers::LM,
+            None,
+            false,
+        )
+        .expect("mutable compatibility sweep should prepare the scaled O2/O case");
+
+        let spec = SubstanceSystemSpecBuilder::new(SubstancesContainer::SinglePhase(vec![
+            "O2".to_string(),
+            "O".to_string(),
+        ]))
+        .with_library_priorities(vec!["NASA_gas".to_string()])
+        .with_search_in_nist(false)
+        .build()
+        .expect("local O2/O system specification must validate");
+        let options = EquilibriumSolveOptions::new()
+            .with_scaling(false)
+            .with_solver_policy(policy)
+            .expect("matched native solver policy must validate")
+            .with_extensive_normalization_policy(ExtensiveNormalizationPolicy::OnNumericalFailure);
+        let typed_result = PhaseEquilibriumPipelineRequest::new(
+            spec,
+            initial_moles,
+            EquilibriumConditions::new(temperatures[0], pressure, pressure).unwrap(),
+        )
+        .with_solve_options(options)
+        .solve_temperature_range(TemperatureGrid::new(temperatures.clone()).unwrap());
+
+        assert_eq!(
+            legacy.moles_for_T_range.len() + legacy.temperature_failures.len(),
+            temperatures.len(),
+            "mutable range must account for each requested point as accepted or failed"
+        );
+        assert_eq!(
+            legacy.list_of_failed_T,
+            legacy
+                .temperature_failures
+                .iter()
+                .map(|failure| failure.temperature)
+                .collect::<Vec<_>>()
+        );
+
+        let legacy_accepted = legacy
+            .moles_for_T_range
+            .iter()
+            .map(|(temperature, _)| *temperature)
+            .collect::<Vec<_>>();
+        let legacy_failed = legacy
+            .temperature_failures
+            .iter()
+            .map(|failure| failure.temperature)
+            .collect::<Vec<_>>();
+        assert!(legacy_accepted.is_empty());
+        assert_eq!(legacy_failed, temperatures);
+        eprintln!(
+            "O2/O scale={scale:.1e}: mutable rejected all points; first failure: {}",
+            legacy.temperature_failures[0].message
+        );
+
+        let typed = typed_result.expect("typed range should recover the scaled O2/O case");
+        assert_eq!(typed.points().len(), temperatures.len());
+        assert_eq!(
+            typed.points()[0].report().preparation(),
+            TemperatureRangePointPreparation::RecoveryFormulation
+        );
+        assert!(typed.points()[1..].iter().all(|point| {
+            point.report().preparation() == TemperatureRangePointPreparation::ReusedFormulation
+        }));
+        let recovery = typed.points()[0]
+            .solution()
+            .extensive_normalization_recovery()
+            .expect("first point must retain normalization recovery provenance");
+        assert!(
+            (recovery.physical_inventory_scale - scale * (1.0 + 1.0e-5)).abs()
+                <= 1.0e-12 * recovery.physical_inventory_scale
+        );
+        let reference_spec =
+            SubstanceSystemSpecBuilder::new(SubstancesContainer::SinglePhase(vec![
+                "O2".to_string(),
+                "O".to_string(),
+            ]))
+            .with_library_priorities(vec!["NASA_gas".to_string()])
+            .with_search_in_nist(false)
+            .build()
+            .expect("unit-scale O2/O system specification must validate");
+        let reference = PhaseEquilibriumPipelineRequest::new(
+            reference_spec,
+            vec![1.0, 1.0e-5],
+            EquilibriumConditions::new(temperatures[0], pressure, pressure).unwrap(),
+        )
+        .with_solve_options(
+            EquilibriumSolveOptions::new()
+                .with_scaling(false)
+                .with_solver_policy(SolverPolicy::native_default(Solvers::LM))
+                .expect("reference native solver policy must validate"),
+        )
+        .solve_temperature_range(TemperatureGrid::new(temperatures.clone()).unwrap())
+        .expect("unit-scale O2/O reference range should solve");
+
+        for (point, reference_point) in typed.points().iter().zip(reference.points()) {
+            let solution = point.solution();
+            let totals = solution.build_report().element_totals();
+            let relative_balance = solution
+                .accepted_solution()
+                .validation()
+                .max_abs_element_balance_error
+                / totals
+                    .iter()
+                    .map(|total| total.abs())
+                    .fold(1.0e-30, f64::max);
+            let relative_mole_error = solution
+                .component_moles()
+                .iter()
+                .zip(reference_point.solution().component_moles())
+                .map(|(scaled, unit)| (scaled / scale - unit).abs() / unit.abs().max(1.0e-20))
+                .fold(0.0, f64::max);
+            eprintln!(
+                "O2/O scale={scale:.1e} T={:.0} K preparation={:?} recovery={} relative_mole_error={relative_mole_error:.3e} relative_balance={relative_balance:.3e}",
+                point.report().temperature(),
+                point.report().preparation(),
+                solution.extensive_normalization_recovery().is_some()
+            );
+            assert!(relative_mole_error < 1.0e-4);
+            assert!(relative_balance < 1.0e-12);
+        }
+    }
+
+    #[test]
+    #[allow(deprecated)]
+    fn mutable_and_typed_temperature_ranges_characterize_solver_budget_failures() {
+        let temperatures = vec![400.0, 1_900.0, 3_400.0, 4_900.0];
+        let pressure = 101_325.0;
+        let mut found_mutable_partial_sweep = false;
+        let mut found_mutable_continuation_after_failure = false;
+        let mut no_worse_failures = Vec::new();
+
+        for max_iterations in [1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 12, 16, 20, 30] {
+            let mut mutable = gas_solver_for_T_range(
+                vec!["O2".to_string(), "O".to_string()],
+                vec![1.0, 1.0e-5],
+                pressure,
+                temperatures[0],
+                5_000.0,
+                1_500.0,
+                Solvers::LM,
+                None,
+                false,
+            )
+            .expect("mutable O2/O range should prepare");
+            let mutable_initial_seed = mutable
+                .initial_guess
+                .clone()
+                .expect("mutable setup should retain its generated first-point seed");
+            mutable.solver_settings.solver_params.max_iter = max_iterations;
+            let mutable_result = mutable
+                .solve_for_T_range(temperatures[0], 5_000.0, 1_500.0)
+                .expect("mutable sweep should record per-point solver failures");
+            assert_eq!(
+                mutable_result.len() + mutable.temperature_failures.len(),
+                temperatures.len()
+            );
+
+            let spec = SubstanceSystemSpecBuilder::new(SubstancesContainer::SinglePhase(vec![
+                "O2".to_string(),
+                "O".to_string(),
+            ]))
+            .with_library_priorities(vec!["NASA_gas".to_string()])
+            .with_search_in_nist(false)
+            .build()
+            .expect("local O2/O system specification must validate");
+            let options = EquilibriumSolveOptions::new()
+                .with_scaling(false)
+                .with_solver_policy(SolverPolicy::native_default(Solvers::LM))
+                .expect("native solver policy must validate")
+                .with_max_iterations(max_iterations)
+                .expect("iteration budget must validate")
+                .with_extensive_normalization_policy(ExtensiveNormalizationPolicy::Disabled);
+            let old_params = &mutable.solver_settings.solver_params;
+            let typed_params = &options.settings.solver_params;
+            assert_eq!(mutable.solver_settings.solver, options.settings.solver);
+            assert_eq!(
+                mutable.solver_settings.solver_policy,
+                options.settings.solver_policy
+            );
+            assert_eq!(
+                mutable.solver_settings.solver_budget,
+                options.settings.solver_budget
+            );
+            assert_eq!(old_params.max_iter, typed_params.max_iter);
+            assert_eq!(old_params.tol, typed_params.tol);
+            assert_eq!(old_params.lambda, typed_params.lambda);
+            assert_eq!(old_params.alpha_min, typed_params.alpha_min);
+            assert_eq!(old_params.delta_init, typed_params.delta_init);
+            assert_eq!(old_params.delta_max, typed_params.delta_max);
+            assert_eq!(old_params.eta, typed_params.eta);
+            assert_eq!(
+                mutable.solver_settings.scaling_flag,
+                options.settings.scaling_flag
+            );
+            let resolved = SubstanceSystemFactory::resolve_phase_system(spec)
+                .expect("O2/O records should resolve once for the prepared range");
+            let seed_composition = MultiphaseInitialComposition::from_dense(
+                &MultiphaseEquilibriumLayout::new(resolved.phase_specs().to_vec()).unwrap(),
+                mutable_initial_seed
+                    .iter()
+                    .map(|value| value.exp())
+                    .collect(),
+            )
+            .expect("generated mutable seed should map into the resolved species layout");
+            let typed_result = TemperatureRangeRequest::from_element_inventory(
+                &resolved,
+                ElementInventory::from_amounts([("O", 2.0 + 1.0e-5)])
+                    .expect("physical oxygen inventory should validate"),
+                pressure,
+                pressure,
+                TemperatureGrid::new(temperatures.clone()).unwrap(),
+            )
+            .expect("element-defined typed range should prepare")
+            .with_initial_composition(seed_composition)
+            .expect("mutable generated seed should validate as a numerical seed")
+            .with_solve_options(options)
+            .solve_best_effort()
+            .expect("best-effort typed range should return point-level outcomes");
+
+            let mutable_failed = mutable
+                .temperature_failures
+                .iter()
+                .map(|failure| failure.temperature)
+                .collect::<Vec<_>>();
+            let mutable_accepted = mutable
+                .moles_for_T_range
+                .iter()
+                .map(|(temperature, _)| *temperature)
+                .collect::<Vec<_>>();
+            if !mutable_failed.is_empty() && !mutable_accepted.is_empty() {
+                found_mutable_partial_sweep = true;
+                found_mutable_continuation_after_failure |= mutable_accepted
+                    .iter()
+                    .any(|accepted| *accepted > mutable_failed[0]);
+            }
+            let typed_accepted = typed_result
+                .solution()
+                .points()
+                .iter()
+                .map(|point| point.report().temperature())
+                .collect::<Vec<_>>();
+            let typed_failed = typed_result
+                .failures()
+                .iter()
+                .map(|failure| failure.temperature())
+                .collect::<Vec<_>>();
+            eprintln!(
+                "range budget={max_iterations}: mutable accepted={mutable_accepted:?} failed={mutable_failed:?}; typed accepted={typed_accepted:?} failed={typed_failed:?}"
+            );
+            assert_eq!(
+                typed_accepted.len() + typed_failed.len(),
+                temperatures.len()
+            );
+            for temperature in &mutable_accepted {
+                if !typed_accepted.contains(temperature) {
+                    no_worse_failures.push((max_iterations, *temperature));
+                }
+            }
+            for (temperature, mutable_moles) in &mutable.moles_for_T_range {
+                let Some(typed_point) = typed_result
+                    .solution()
+                    .points()
+                    .iter()
+                    .find(|point| point.report().temperature() == *temperature)
+                else {
+                    continue;
+                };
+                for (typed_mole, mutable_mole) in typed_point
+                    .solution()
+                    .component_moles()
+                    .iter()
+                    .zip(mutable_moles)
+                {
+                    let scale = typed_mole.abs().max(mutable_mole.abs()).max(1.0e-12);
+                    assert!(
+                        (typed_mole - mutable_mole).abs() <= 1.0e-4 * scale + 1.0e-14,
+                        "typed/mutable mole mismatch at {temperature} K with budget {max_iterations}: typed={typed_mole}, mutable={mutable_mole}"
+                    );
+                }
+            }
+        }
+
+        assert!(
+            found_mutable_partial_sweep,
+            "budget scan did not find a mutable sweep with both accepted and failed points"
+        );
+        assert!(
+            found_mutable_continuation_after_failure,
+            "mutable range did not resume after an isolated failed point"
+        );
+        assert_eq!(
+            no_worse_failures,
+            Vec::<(usize, f64)>::new(),
+            "typed prepared ranges must not lose any point accepted by the mutable route"
+        );
+    }
+
+    #[test]
+    #[allow(deprecated)]
+    fn mutable_and_typed_high_temperature_problem_contract_diagnostic() {
+        let temperature = 4_900.0;
+        let pressure = 101_325.0;
+        let mutable = gas_solver_for_T_range(
+            vec!["O2".to_string(), "O".to_string()],
+            vec![1.0, 1.0e-5],
+            pressure,
+            temperature,
+            5_000.0,
+            1_500.0,
+            Solvers::LM,
+            None,
+            false,
+        )
+        .expect("mutable high-temperature problem should prepare");
+        let seed = LogMolesInitialGuess::new(
+            mutable
+                .initial_guess
+                .clone()
+                .expect("mutable setup should retain its generated seed"),
+        )
+        .unwrap();
+        let old_delta_n = crate::Thermodynamics::ChemEquilibrium::equilibrium_log_moles::
+            reaction_phase_stoichiometry(&mutable.stoich_matrix, &mutable.phases);
+        let old_residual_fn = crate::Thermodynamics::ChemEquilibrium::equilibrium_log_moles::
+            equilibrium_logmole_residual(
+                mutable.stoich_matrix.clone(),
+                mutable.elem_composition.clone(),
+                mutable.elements_vector.clone(),
+                mutable.gibbs.clone(),
+                mutable.phases.clone(),
+                temperature,
+                mutable.P,
+                mutable.p0,
+                mutable.species_phase.clone(),
+                mutable.species_eps,
+                mutable.substate_eps,
+            )
+            .expect("mutable residual contract should build");
+        let spec = SubstanceSystemSpecBuilder::new(SubstancesContainer::SinglePhase(vec![
+            "O2".to_string(),
+            "O".to_string(),
+        ]))
+        .with_library_priorities(vec!["NASA_gas".to_string()])
+        .with_search_in_nist(false)
+        .build()
+        .unwrap();
+        let resolved = SubstanceSystemFactory::resolve_phase_system(spec).unwrap();
+        let layout = MultiphaseEquilibriumLayout::new(resolved.phase_specs().to_vec()).unwrap();
+        let composition = MultiphaseInitialComposition::from_dense(
+            &layout,
+            seed.as_slice().iter().map(|value| value.exp()).collect(),
+        )
+        .expect("mutable generated seed should map into the typed species layout");
+        let build_request = PhaseEquilibriumBuildRequest::from_element_inventory(
+            &resolved,
+            EquilibriumConditions::new(temperature, pressure, pressure).unwrap(),
+            ElementInventory::from_amounts([("O", 2.0 + 1.0e-5)])
+                .expect("physical oxygen inventory should validate"),
+            TraceSpeciesSeedPolicy::Absolute {
+                floor: crate::Thermodynamics::ChemEquilibrium::equilibrium_problem::
+                    DEFAULT_TRACE_MOLE_FLOOR,
+            },
+            SupportedPhaseModelPolicy::default(),
+        )
+        .unwrap()
+        .with_numerical_seed(composition)
+        .unwrap();
+        let bundle = crate::Thermodynamics::ChemEquilibrium::phase_equilibrium_problem::
+            build_phase_equilibrium_problem_with_timing(
+                build_request,
+                EquilibriumTimingMode::Disabled,
+            )
+            .unwrap();
+        let typed_initial_seed = bundle.problem().initial_log_moles().as_slice().to_vec();
+        assert_eq!(typed_initial_seed, seed.as_slice());
+        assert_eq!(mutable.initial_guess.as_deref(), Some(seed.as_slice()));
+        let typed_prepared = crate::Thermodynamics::ChemEquilibrium::equilibrium_problem::
+            PreparedEquilibriumProblem::new(bundle.into_problem())
+            .unwrap();
+        assert_eq!(mutable.elements_vector, typed_prepared.element_totals());
+
+        for perturbation in [[0.0, 0.0], [0.2, -0.1], [-1.0, 0.5], [1.0, -0.7]] {
+            let probe = seed
+                .as_slice()
+                .iter()
+                .zip(perturbation)
+                .map(|(value, delta)| value + delta)
+                .collect::<Vec<_>>();
+            let old_residual = old_residual_fn(&probe).unwrap();
+            let typed_residual = typed_prepared.residual(&probe).unwrap();
+            let old_jacobian = crate::Thermodynamics::ChemEquilibrium::equilibrium_log_moles::
+                evaluate_equilibrium_logmole_jacobian(
+                    &probe,
+                    &mutable.stoich_matrix,
+                    &mutable.elem_composition,
+                    &mutable.species_phase,
+                    &old_delta_n,
+                    mutable.phases.len(),
+                )
+                .unwrap();
+            let typed_jacobian = typed_prepared.jacobian(&probe).unwrap();
+            let residual_max_abs_delta = old_residual
+                .iter()
+                .zip(&typed_residual)
+                .map(|(old, typed)| (old - typed).abs())
+                .fold(0.0, f64::max);
+            let jacobian_max_abs_delta = old_jacobian
+                .iter()
+                .zip(typed_jacobian.iter())
+                .map(|(old, typed)| (old - typed).abs())
+                .fold(0.0, f64::max);
+            assert_eq!(old_residual.len(), typed_residual.len());
+            assert_eq!(old_jacobian.shape(), typed_jacobian.shape());
+            assert!(
+                residual_max_abs_delta <= 1.0e-12,
+                "same-state residual drift at perturbation {perturbation:?}: old={old_residual:?}, typed={typed_residual:?}"
+            );
+            assert!(
+                jacobian_max_abs_delta <= 1.0e-12,
+                "same-state Jacobian drift at perturbation {perturbation:?}: max_abs_delta={jacobian_max_abs_delta:e}"
+            );
+            eprintln!(
+                "4900 K perturbation={perturbation:?} max_residual_delta={residual_max_abs_delta:.3e} max_jacobian_delta={jacobian_max_abs_delta:.3e} old={old_residual:?}"
+            );
+        }
+    }
+
+    #[test]
+    #[allow(deprecated)]
+    fn typed_best_effort_range_matches_mutable_partial_sweep_after_middle_failure() {
+        let temperatures = vec![1_000.0, 1_200.0, 1_400.0];
+        let pressure = 101_325.0;
+        let typed_request = || {
+            let spec = SubstanceSystemSpecBuilder::new(SubstancesContainer::SinglePhase(vec![
+                "O2".to_string(),
+                "O".to_string(),
+            ]))
+            .with_library_priorities(vec!["NASA_gas".to_string()])
+            .with_search_in_nist(false)
+            .build()
+            .expect("local O2/O system specification must validate");
+            PhaseEquilibriumPipelineRequest::new(
+                spec,
+                vec![1.0, 1.0e-5],
+                EquilibriumConditions::new(temperatures[0], pressure, pressure).unwrap(),
+            )
+            .with_solve_options(
+                EquilibriumSolveOptions::new()
+                    .with_scaling(false)
+                    .with_solver_policy(SolverPolicy::native_default(Solvers::LM))
+                    .expect("native solver policy must validate"),
+            )
+        };
+        let reference = typed_request()
+            .solve_temperature_range(TemperatureGrid::new(temperatures.clone()).unwrap())
+            .expect("clean typed reference range must solve");
+
+        crate::Thermodynamics::ChemEquilibrium::equilibrium_temperature_range::
+            arm_test_range_failure(1);
+        let typed_error = typed_request()
+            .solve_temperature_range(TemperatureGrid::new(temperatures.clone()).unwrap())
+            .expect_err("typed range must abort atomically at the injected point");
+        match typed_error {
+            PhaseEquilibriumPipelineError::Solve(
+                ReactionExtentError::TemperatureRangePointFailed {
+                    point_index,
+                    temperature,
+                    cause,
+                },
+            ) => {
+                assert_eq!(point_index, 1);
+                assert_eq!(temperature, temperatures[1]);
+                assert!(matches!(
+                    *cause,
+                    ReactionExtentError::InvalidProblem {
+                        field: "test_temperature_range_failure",
+                        ref message,
+                    } if message == "test-only injected point failure"
+                ));
+            }
+            other => panic!("expected indexed typed range failure, got {other:?}"),
+        }
+
+        crate::Thermodynamics::ChemEquilibrium::equilibrium_temperature_range::
+            arm_test_range_failure(1);
+        let typed_partial = typed_request()
+            .solve_temperature_range_best_effort(
+                TemperatureGrid::new(temperatures.clone()).unwrap(),
+            )
+            .expect("best-effort typed range should retain points around an isolated failure");
+        assert_eq!(typed_partial.failures().len(), 1);
+        assert_eq!(typed_partial.failures()[0].point_index(), 1);
+        assert_eq!(typed_partial.failures()[0].temperature(), temperatures[1]);
+        assert_eq!(
+            typed_partial
+                .solution()
+                .points()
+                .iter()
+                .map(|point| point.report().temperature())
+                .collect::<Vec<_>>(),
+            vec![temperatures[0], temperatures[2]]
+        );
+
+        crate::Thermodynamics::ChemEquilibrium::equilibrium_temperature_range::
+            arm_test_range_failure(1);
+        let mutable = gas_solver_for_T_range(
+            vec!["O2".to_string(), "O".to_string()],
+            vec![1.0, 1.0e-5],
+            pressure,
+            temperatures[0],
+            1_500.0,
+            200.0,
+            Solvers::LM,
+            None,
+            false,
+        )
+        .expect("mutable O2/O compatibility range should prepare");
+        let rows = &mutable.moles_for_T_range;
+
+        assert_eq!(
+            rows.iter()
+                .map(|(temperature, _)| *temperature)
+                .collect::<Vec<_>>(),
+            vec![temperatures[0], temperatures[2]]
+        );
+        assert_eq!(mutable.list_of_failed_T, vec![temperatures[1]]);
+        assert_eq!(mutable.temperature_failures.len(), 1);
+        assert!(
+            mutable.temperature_failures[0]
+                .message
+                .contains("test-only injected point failure")
+        );
+        for ((temperature, moles), reference_point) in rows
+            .iter()
+            .zip([&reference.points()[0], &reference.points()[2]])
+        {
+            assert_eq!(*temperature, reference_point.report().temperature());
+            for (actual, expected) in moles
+                .iter()
+                .zip(reference_point.solution().component_moles())
+            {
+                let scale = actual.abs().max(expected.abs()).max(1.0e-12);
+                assert!((actual - expected).abs() <= 1.0e-4 * scale + 1.0e-14);
+            }
+        }
+        for (typed_point, mutable_row) in typed_partial.solution().points().iter().zip(rows.iter())
+        {
+            assert_eq!(typed_point.report().temperature(), mutable_row.0);
+            for (typed_mole, mutable_mole) in typed_point
+                .solution()
+                .component_moles()
+                .iter()
+                .zip(&mutable_row.1)
+            {
+                let scale = typed_mole.abs().max(mutable_mole.abs()).max(1.0e-12);
+                assert!((typed_mole - mutable_mole).abs() <= 1.0e-4 * scale + 1.0e-14);
+            }
+        }
     }
 
     #[test]

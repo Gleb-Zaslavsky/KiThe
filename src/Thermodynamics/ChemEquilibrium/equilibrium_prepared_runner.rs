@@ -136,9 +136,21 @@ impl PreparedEquilibriumRunner {
         &mut self.settings
     }
 
+    /// Rebinds conditions, continuation seed, and temperature-selected Gibbs
+    /// closures while retaining the validated structural preparation.
+    pub(crate) fn retarget_numeric(
+        &mut self,
+        conditions: crate::Thermodynamics::ChemEquilibrium::equilibrium_problem::EquilibriumConditions,
+        seed: LogMolesInitialGuess,
+        gibbs: Vec<crate::Thermodynamics::ChemEquilibrium::equilibrium_log_moles::GibbsFn>,
+    ) -> Result<(), ReactionExtentError> {
+        self.prepared = self.prepared.retarget_with_gibbs(conditions, seed, gibbs)?;
+        Ok(())
+    }
+
     /// Solves the prepared fixed formulation without constructing the mutable
     /// legacy orchestration object.
-    pub(crate) fn solve(self) -> Result<PreparedSolveOutcome, ReactionExtentError> {
+    pub(crate) fn solve(&self) -> Result<PreparedSolveOutcome, ReactionExtentError> {
         let initial_guess = self
             .prepared
             .problem()
@@ -608,6 +620,87 @@ mod tests {
     };
     use nalgebra::DMatrix;
     use std::rc::Rc;
+
+    fn two_species_problem(
+        temperature: f64,
+        gibbs_a: f64,
+        gibbs_b: f64,
+    ) -> PreparedEquilibriumProblem {
+        let initial_moles = vec![1.0, 1.0];
+        PreparedEquilibriumProblem::new(
+            EquilibriumProblem::new(
+                vec!["A".to_string(), "B".to_string()],
+                initial_moles.clone(),
+                LogMolesInitialGuess::from_moles(&initial_moles, 1e-20).unwrap(),
+                DMatrix::from_column_slice(2, 1, &[1.0, 1.0]),
+                vec![
+                    Rc::new(move |_| gibbs_a) as GibbsFn,
+                    Rc::new(move |_| gibbs_b) as GibbsFn,
+                ],
+                vec![Phase {
+                    kind: PhaseKind::IdealGas,
+                    species: vec![0, 1],
+                }],
+                EquilibriumConditions::new(temperature, 101_325.0, 101_325.0).unwrap(),
+            )
+            .unwrap(),
+        )
+        .unwrap()
+    }
+
+    #[test]
+    fn prepared_runner_retargets_numeric_bindings_without_rebuilding_structure() {
+        let initial = two_species_problem(1_000.0, 0.0, 2_000.0);
+        let initial_seed = initial.problem().initial_log_moles().clone();
+        let mut runner = PreparedEquilibriumRunner::new(initial).unwrap();
+        runner.configure().solver_policy =
+            Some(SolverPolicy::Single(SolverBackend::Native(Solvers::LM)));
+
+        let invalid_retarget = runner.retarget_numeric(
+            EquilibriumConditions::new(2_000.0, 101_325.0, 101_325.0).unwrap(),
+            initial_seed.clone(),
+            Vec::new(),
+        );
+        assert!(invalid_retarget.is_err());
+
+        let initial_outcome = runner
+            .solve()
+            .expect("failed rebind must preserve old binding");
+        assert_eq!(initial_outcome.solution.conditions().temperature(), 1_000.0);
+
+        let rebound_seed = initial_outcome.solution.log_moles().to_vec();
+        let rebound_gibbs = vec![Rc::new(|_| 0.0) as GibbsFn, Rc::new(|_| 2_000.0) as GibbsFn];
+        runner
+            .retarget_numeric(
+                EquilibriumConditions::new(2_000.0, 101_325.0, 101_325.0).unwrap(),
+                LogMolesInitialGuess::new(rebound_seed.clone()).unwrap(),
+                rebound_gibbs,
+            )
+            .expect("valid numeric rebind should succeed");
+        let rebound_outcome = runner.solve().expect("retargeted solve should succeed");
+
+        let fresh_prepared = two_species_problem(2_000.0, 0.0, 2_000.0);
+        let mut fresh_runner = PreparedEquilibriumRunner::new(fresh_prepared).unwrap();
+        fresh_runner.configure().solver_policy =
+            Some(SolverPolicy::Single(SolverBackend::Native(Solvers::LM)));
+        let fresh_outcome = fresh_runner
+            .solve_from_seed(LogMolesInitialGuess::new(rebound_seed).unwrap())
+            .expect("freshly prepared comparison solve should succeed");
+
+        assert_eq!(rebound_outcome.solution.conditions().temperature(), 2_000.0);
+        assert_eq!(
+            rebound_outcome.solve_report.accepted_backend,
+            fresh_outcome.solve_report.accepted_backend
+        );
+        for (rebound, fresh) in rebound_outcome
+            .solution
+            .log_moles()
+            .iter()
+            .zip(fresh_outcome.solution.log_moles())
+        {
+            assert!((rebound - fresh).abs() <= 1e-12);
+        }
+    }
 
     #[test]
     fn prepared_runner_all_seed_failure_preserves_each_original_cause() {

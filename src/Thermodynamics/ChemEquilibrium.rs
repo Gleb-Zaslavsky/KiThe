@@ -546,9 +546,10 @@ pub mod prelude {
         postprocess_temperature_range_solution, postprocess_temperature_series,
     };
     pub use crate::Thermodynamics::ChemEquilibrium::equilibrium_temperature_range::{
-        TemperatureGrid, TemperatureRangeDirection, TemperatureRangeDurationSummary,
-        TemperatureRangePoint, TemperatureRangePointPreparation, TemperatureRangePointReport,
-        TemperatureRangeRequest, TemperatureRangeSolution, TemperatureRangeSolveReport,
+        TemperatureGrid, TemperatureRangeBestEffortOutcome, TemperatureRangeDirection,
+        TemperatureRangeDurationSummary, TemperatureRangePoint, TemperatureRangePointFailure,
+        TemperatureRangePointPreparation, TemperatureRangePointReport, TemperatureRangeRequest,
+        TemperatureRangeSolution, TemperatureRangeSolveReport,
     };
     pub use crate::Thermodynamics::ChemEquilibrium::equilibrium_timing::{
         EquilibriumTimingMode, EquilibriumTimingReport, RstPreparationArtifactAction,

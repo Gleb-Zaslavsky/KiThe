@@ -249,11 +249,11 @@ pub fn make_clean_export_series(model: &PlotModel, ids: &[String]) -> TGASeries 
     for id in ids {
         let source = model.series.get_experiment_by_id(id).unwrap();
         let mut experiment = source.clone();
-        experiment.dataset.frame = source
-            .dataset
-            .frame
-            .clone()
-            .select(columns.iter().map(|name| col(*name)).collect::<Vec<_>>());
+        let mut export_columns = columns.iter().map(|name| col(*name)).collect::<Vec<_>>();
+        export_columns.push(col(
+            crate::Kinetics::experimental_kinetics::row_identity::ROW_ID_COLUMN,
+        ));
+        experiment.dataset.frame = source.dataset.frame.clone().select(export_columns);
         experiment
             .dataset
             .schema

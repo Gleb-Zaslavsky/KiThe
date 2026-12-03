@@ -50,6 +50,17 @@ pub struct TransformCoverage {
     pub rows_removed: usize,
 }
 
+/// Stable reference to an experiment used by a kinetic-method result.
+#[derive(Debug, Clone, PartialEq, serde::Serialize, serde::Deserialize)]
+pub struct KineticSourceRef {
+    pub experiment_identity: String,
+    pub experiment_id_snapshot: String,
+    pub columns: Vec<String>,
+    #[serde(default)]
+    pub column_units: Vec<(String, String)>,
+    pub conditions: Vec<(String, f64)>,
+}
+
 impl TransformCoverage {
     pub fn from_values(input: &[Option<f64>], output: &[Option<f64>], rows_removed: usize) -> Self {
         fn counts(values: &[Option<f64>]) -> (usize, usize, usize, usize, usize) {
@@ -216,6 +227,23 @@ pub enum ColumnTransformKind {
         tolerance: f64,
         max_iter: usize,
     },
+    KineticMethod {
+        method: String,
+        #[serde(default)]
+        model: Option<String>,
+        #[serde(default)]
+        solver: Option<String>,
+        #[serde(default)]
+        output_unit: String,
+        #[serde(default)]
+        parameters: Vec<(String, f64)>,
+        #[serde(default)]
+        sources: Vec<KineticSourceRef>,
+        #[serde(default)]
+        value_range: Option<(String, f64, f64)>,
+        #[serde(default)]
+        diagnostics: Vec<String>,
+    },
     Formula {
         x_column: String,
         expression: String,
@@ -285,6 +313,53 @@ impl ColumnProvenance {
                 None,
                 None,
                 true,
+            )],
+        }
+    }
+
+    /// Create operation-level provenance for a result computed from one or more experiments.
+    /// This deliberately does not claim row-by-row lineage for resampled method outputs.
+    pub fn kinetic_method(
+        output_column: impl Into<String>,
+        method: impl Into<String>,
+        model: Option<String>,
+        solver: Option<String>,
+        output_unit: impl Into<String>,
+        parameters: Vec<(String, f64)>,
+        sources: Vec<KineticSourceRef>,
+        value_range: Option<(String, f64, f64)>,
+        diagnostics: Vec<String>,
+    ) -> Self {
+        let output_column = output_column.into();
+        let method = method.into();
+        let input_columns = sources
+            .iter()
+            .flat_map(|source| {
+                source
+                    .columns
+                    .iter()
+                    .map(|column| format!("{}::{}", source.experiment_identity, column))
+            })
+            .collect::<Vec<_>>();
+        let root_columns = input_columns.clone();
+        Self {
+            root_columns,
+            steps: vec![ColumnTransformStep::new(
+                input_columns,
+                output_column,
+                ColumnTransformKind::KineticMethod {
+                    method,
+                    model,
+                    solver,
+                    output_unit: output_unit.into(),
+                    parameters,
+                    sources,
+                    value_range,
+                    diagnostics,
+                },
+                None,
+                None,
+                false,
             )],
         }
     }
@@ -580,6 +655,36 @@ impl std::fmt::Display for ColumnTransformKind {
                     f,
                     "fitting(model={}, equation={}, x={}, y={}, method={}, params=[{}], R2={:.6}, tol={}, max_iter={})",
                     model, equation, x_col, y_col, method, params, r2, tolerance, max_iter
+                )
+            }
+            ColumnTransformKind::KineticMethod {
+                method,
+                model,
+                solver,
+                output_unit,
+                parameters,
+                sources,
+                value_range,
+                diagnostics,
+            } => {
+                let parameters = parameters
+                    .iter()
+                    .map(|(name, value)| format!("{name}={value:.6}"))
+                    .collect::<Vec<_>>()
+                    .join(", ");
+                let source_ids = sources
+                    .iter()
+                    .map(|source| source.experiment_id_snapshot.as_str())
+                    .collect::<Vec<_>>()
+                    .join(", ");
+                let range = value_range
+                    .as_ref()
+                    .map(|(name, min, max)| format!(", {name}=[{min:.6}, {max:.6}]"))
+                    .unwrap_or_default();
+                write!(
+                    f,
+                    "kinetic_method(method={method}, model={model:?}, solver={solver:?}, output_unit={output_unit}, params=[{parameters}], sources=[{source_ids}]{range}, diagnostics={})",
+                    diagnostics.join("; ")
                 )
             }
             ColumnTransformKind::Formula {

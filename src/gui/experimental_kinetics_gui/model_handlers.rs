@@ -2916,11 +2916,14 @@ impl PlotModel {
         &mut self,
         result: &IsoconversionalResult,
         id: &str,
+        sources: &[crate::Kinetics::experimental_kinetics::column_provenance::KineticSourceRef],
     ) -> Result<(), TGAGUIError> {
         // Prepare the dataset and its plot on a candidate model. A failed plot
         // must not leave the series mutated or hide the user's existing curves.
         let mut candidate = self.clone();
-        candidate.series.push_isoconversional_result(result, id)?;
+        candidate
+            .series
+            .push_isoconversional_result(result, id, sources)?;
         let x_col = "eta";
         let y_col = "Ea";
         candidate.set_x(id, x_col)?;
@@ -3056,6 +3059,7 @@ mod fitting_gui_model_tests {
                     isothermal_temperature: Some(500.0),
                     thermal_mode: crate::Kinetics::experimental_kinetics::experiment_series_main::ExperimentThermalMode::Isothermal,
                     comment: Some("fit gui model test".to_string()),
+                    acquisition: Default::default(),
                 },
             )
             .unwrap();

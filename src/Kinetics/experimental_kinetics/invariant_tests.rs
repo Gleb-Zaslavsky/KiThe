@@ -132,7 +132,7 @@ proptest! {
                 _ => {}
             }
 
-            let frame = dataset.frame.clone().collect().unwrap();
+            let frame = dataset.frame().collect().unwrap();
             let frame_names: HashSet<String> = frame
                 .get_column_names()
                 .into_iter()

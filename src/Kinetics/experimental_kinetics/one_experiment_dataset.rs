@@ -76,10 +76,14 @@ use crate::Kinetics::experimental_kinetics::column_provenance::{
     ColumnProvenance, ColumnTransformKind, QualityReference, QualityStatus, TransformCoverage,
     TransformQuality,
 };
+use crate::Kinetics::experimental_kinetics::data_lineage::{DataContribution, DataLineage};
+use crate::Kinetics::experimental_kinetics::row_identity::{
+    ROW_ID_COLUMN, attach_new_row_ids, fresh_namespace,
+};
 use log::info;
 use std::collections::{HashMap, HashSet, VecDeque};
 use std::fmt::Write as FmtWrite;
-use std::io::Write;
+use std::io::{BufRead, BufReader, Write};
 use std::path::Path;
 use std::sync::Arc;
 use std::time::Instant;
@@ -1228,6 +1232,18 @@ impl History {
             columns_has_changed: Vec::new(),
         }
     }
+
+    /// Copy audit context into a derived dataset without implying that the
+    /// original operations can be replayed or undone against the new frame.
+    pub(crate) fn archived_clone(&self) -> Self {
+        let mut history = self.clone();
+        history.columns_has_changed.clear();
+        for operation in &mut history.vector_of_operations {
+            operation.expr = None;
+            operation.reversible = false;
+        }
+        history
+    }
     pub fn columns_has_changed(&self) -> Vec<Option<String>> {
         self.columns_has_changed.clone()
     }
@@ -1369,6 +1385,7 @@ impl ColumnHistory {
 pub(crate) struct TGADatasetSnapshot {
     frame: LazyFrame,
     schema: TGASchema,
+    data_lineage: DataLineage,
     oneframeplot: Option<OneFramePlot>,
     columns_has_changed: Vec<Option<String>>,
     operation_index: usize,
@@ -1423,6 +1440,7 @@ impl UndoStack {
 pub struct TGADataset {
     pub(crate) frame: LazyFrame,
     pub(crate) schema: TGASchema,
+    pub(crate) data_lineage: DataLineage,
     pub oneframeplot: Option<OneFramePlot>,
     pub history_of_operations: History,
     pub(crate) undo_stack: UndoStack,
@@ -1431,9 +1449,12 @@ pub struct TGADataset {
 
 impl Default for TGADataset {
     fn default() -> Self {
+        let mut data_lineage = DataLineage::default();
+        data_lineage.row_namespace = fresh_namespace();
         Self {
             frame: LazyFrame::default(),
             schema: TGASchema::default(),
+            data_lineage,
             oneframeplot: None,
             history_of_operations: History::default(),
             undo_stack: UndoStack::default(),
@@ -1491,13 +1512,263 @@ impl TGADataset {
     /// Read-only access to the lazy data frame.
     ///
     /// Mutations must go through dataset operations so history and undo remain aligned.
-    pub fn frame(&self) -> &LazyFrame {
-        &self.frame
+    pub fn frame(&self) -> LazyFrame {
+        match self.frame.clone().collect_schema() {
+            Ok(schema) => self.frame.clone().select(
+                schema
+                    .iter_names()
+                    .filter(|name| {
+                        name.as_str() != ROW_ID_COLUMN
+                            && self.schema.columns.contains_key(name.as_str())
+                    })
+                    .map(|name| col(name.as_str()))
+                    .collect::<Vec<_>>(),
+            ),
+            _ => self.frame.clone(),
+        }
     }
 
     /// Read-only access to column metadata and active bindings.
     pub fn schema(&self) -> &TGASchema {
         &self.schema
+    }
+
+    /// Read-only row-scoped source history for mixed measured/generated data.
+    pub fn data_lineage(&self) -> &DataLineage {
+        &self.data_lineage
+    }
+
+    /// Create an independently editable copy with a distinct row-ID namespace.
+    /// Plain `clone()` remains a same-identity copy for calculations and Undo.
+    pub fn fork_independent(&self) -> Self {
+        let mut fork = self.clone();
+        fork.data_lineage.fork_namespace(fresh_namespace());
+        fork.undo_stack.clear();
+        fork.undo_snapshot_latch = false;
+        fork.log_operation(
+            "fork_independent",
+            AffectedColumns::All,
+            None,
+            "Created an independent dataset identity namespace".into(),
+            false,
+        );
+        fork
+    }
+
+    /// Add stable IDs to every row without exposing the reserved column as data.
+    pub(crate) fn initialize_row_identity(&mut self) -> PolarsResult<()> {
+        let frame_schema = self.frame.clone().collect_schema()?;
+        if frame_schema.get(ROW_ID_COLUMN).is_some() {
+            return Err(PolarsError::Duplicate(
+                "reserved internal row-ID column".into(),
+            ));
+        }
+        if self.data_lineage.row_namespace.is_empty() {
+            self.data_lineage.row_namespace = fresh_namespace();
+        }
+        self.frame = attach_new_row_ids(self.frame.clone());
+        let row_ids = self.internal_row_ids()?;
+        self.data_lineage.next_row_id = row_ids.len() as u64;
+        Ok(())
+    }
+
+    pub(crate) fn initialize_source_lineage(
+        &mut self,
+        source: crate::Kinetics::experimental_kinetics::data_lineage::DataSource,
+        columns: Vec<String>,
+    ) {
+        if self.data_lineage.next_row_id == 0 || columns.is_empty() {
+            return;
+        }
+        self.data_lineage.contributions = vec![DataContribution {
+            source,
+            columns,
+            row_ranges: vec![
+                crate::Kinetics::experimental_kinetics::data_lineage::RowIdRange {
+                    namespace: self.data_lineage.row_namespace.clone(),
+                    first: 0,
+                    last: self.data_lineage.next_row_id - 1,
+                },
+            ],
+            input_refs: Vec::new(),
+            operation_id: None,
+        }];
+    }
+
+    pub(crate) fn ensure_row_identity(&mut self) -> Result<(), TGADomainError> {
+        let frame_schema = self.frame.clone().collect_schema()?;
+        if frame_schema.get(ROW_ID_COLUMN).is_none() {
+            return Err(TGADomainError::InvalidOperation(
+                "Dataset is missing its reserved row-identity column; refusing to replace row IDs implicitly".into(),
+            ));
+        }
+        if self.data_lineage.row_namespace.is_empty() {
+            return Err(TGADomainError::InvalidOperation(
+                "Dataset has row IDs without an identity namespace".into(),
+            ));
+        }
+        // Full ID scans belong at import/restore boundaries. This guard is used
+        // by routine operations and must stay metadata-only for large lazy frames.
+        Ok(())
+    }
+
+    pub(crate) fn internal_row_ids(&self) -> PolarsResult<Vec<u64>> {
+        let schema = self.frame.clone().collect_schema()?;
+        if schema.get(ROW_ID_COLUMN).is_none() && schema.is_empty() {
+            return Ok(Vec::new());
+        }
+        let frame = self.frame.clone().select([col(ROW_ID_COLUMN)]).collect()?;
+        let ids = frame.column(ROW_ID_COLUMN)?.u64()?;
+        (0..ids.len())
+            .map(|index| {
+                ids.get(index).ok_or_else(|| {
+                    PolarsError::ComputeError(
+                        format!("Internal row ID is null at row {index}").into(),
+                    )
+                })
+            })
+            .collect()
+    }
+
+    pub(crate) fn restore_row_identity(
+        &mut self,
+        namespace: String,
+        row_ids: Vec<u64>,
+    ) -> PolarsResult<()> {
+        if namespace.trim().is_empty() {
+            return Err(PolarsError::ComputeError(
+                "Internal row identity namespace cannot be empty".into(),
+            ));
+        }
+        let frame = self.frame.clone().collect()?;
+        if frame.height() != row_ids.len() {
+            return Err(PolarsError::ShapeMismatch(
+                "Internal row ID count does not match dataframe height".into(),
+            ));
+        }
+        let mut unique = HashSet::with_capacity(row_ids.len());
+        if row_ids.iter().any(|id| !unique.insert(*id)) {
+            return Err(PolarsError::ComputeError(
+                "Internal row IDs must be unique within a dataset".into(),
+            ));
+        }
+        let minimum_next_row_id = row_ids
+            .iter()
+            .copied()
+            .max()
+            .map(|max_id| {
+                max_id.checked_add(1).ok_or_else(|| {
+                    PolarsError::ComputeError("Internal row ID space is exhausted".into())
+                })
+            })
+            .transpose()?
+            .unwrap_or(0);
+        if self.data_lineage.next_row_id != 0 && self.data_lineage.next_row_id < minimum_next_row_id
+        {
+            return Err(PolarsError::ComputeError(
+                "Saved next row ID is not greater than every persisted row ID".into(),
+            ));
+        }
+        self.data_lineage.row_namespace = namespace;
+        self.data_lineage.next_row_id = self.data_lineage.next_row_id.max(minimum_next_row_id);
+        self.frame = self
+            .frame
+            .clone()
+            .with_column(lit(Series::new(ROW_ID_COLUMN.into(), row_ids)));
+        Ok(())
+    }
+
+    pub(crate) fn lineage_for_frame(
+        &self,
+        frame: &LazyFrame,
+    ) -> Result<DataLineage, TGADomainError> {
+        if self.data_lineage.contributions.is_empty() {
+            return Ok(self.data_lineage.clone());
+        }
+        let frame = frame.clone().select([col(ROW_ID_COLUMN)]).collect()?;
+        let ids = frame.column(ROW_ID_COLUMN)?.u64()?;
+        let ids = (0..ids.len())
+            .map(|index| {
+                ids.get(index).ok_or_else(|| {
+                    TGADomainError::InvalidOperation(format!(
+                        "Internal row ID is null at row {index}"
+                    ))
+                })
+            })
+            .collect::<Result<Vec<_>, _>>()?;
+        let mut lineage = self.data_lineage.clone();
+        lineage.retain_current_rows(&ids);
+        Ok(lineage)
+    }
+
+    /// Attach explicit row/column provenance as an undoable dataset operation.
+    pub fn record_data_contribution(
+        &mut self,
+        mut contribution: DataContribution,
+    ) -> Result<(), TGADomainError> {
+        contribution
+            .validate()
+            .map_err(TGADomainError::InvalidOperation)?;
+        for column in &contribution.columns {
+            if !self.schema.columns.contains_key(column) {
+                return Err(TGADomainError::ColumnNotFound(column.clone()));
+            }
+        }
+        if contribution
+            .row_ranges
+            .iter()
+            .any(|range| range.namespace != self.data_lineage.row_namespace)
+        {
+            return Err(TGADomainError::InvalidOperation(
+                "Lineage row ranges must use this dataset's row identity namespace".into(),
+            ));
+        }
+        let current_ids = self.internal_row_ids()?;
+        let mut sorted_ids = current_ids;
+        sorted_ids.sort_unstable();
+        sorted_ids.dedup();
+        for range in &contribution.row_ranges {
+            let begin = sorted_ids.partition_point(|id| *id < range.first);
+            let end = sorted_ids.partition_point(|id| *id <= range.last);
+            let expected = range
+                .last
+                .checked_sub(range.first)
+                .and_then(|length| length.checked_add(1))
+                .ok_or_else(|| {
+                    TGADomainError::InvalidOperation(
+                        "Lineage row range overflows the supported ID range".into(),
+                    )
+                })?;
+            if (end - begin) as u64 != expected {
+                return Err(TGADomainError::InvalidOperation(format!(
+                    "Lineage range {}..={} does not exactly match live rows; record only present row IDs",
+                    range.first, range.last
+                )));
+            }
+        }
+        if contribution.operation_id.is_none() {
+            contribution.operation_id = Some(self.history_of_operations.vector_of_operations.len());
+        } else if contribution.operation_id.is_some_and(|operation_id| {
+            operation_id > self.history_of_operations.vector_of_operations.len()
+        }) {
+            return Err(TGADomainError::InvalidOperation(
+                "Lineage operation reference is beyond the next history entry".into(),
+            ));
+        }
+        self.push_undo_snapshot();
+        let columns = contribution.columns.clone();
+        self.data_lineage.contributions.push(contribution);
+        self.log_operation(
+            "record_data_contribution",
+            AffectedColumns::Specific(columns.clone()),
+            None,
+            format!(
+                "Recorded source lineage for columns [{}]",
+                columns.join(", ")
+            ),
+            true,
+        );
+        Ok(())
     }
 
     fn ensure_column_is_bindable(&self, name: &str) -> Result<(), TGADomainError> {
@@ -1563,6 +1834,7 @@ impl TGADataset {
         self.undo_stack.push(TGADatasetSnapshot {
             frame: self.frame.clone(),
             schema: self.schema.clone(),
+            data_lineage: self.data_lineage.clone(),
             oneframeplot: self.oneframeplot.clone(),
             columns_has_changed: self.history_of_operations.columns_has_changed.clone(),
             operation_index: self.history_of_operations.vector_of_operations.len(),
@@ -1790,8 +2062,14 @@ impl TGADataset {
             .get(snapshot.operation_index)
             .cloned();
 
+        let next_row_id = self
+            .data_lineage
+            .next_row_id
+            .max(snapshot.data_lineage.next_row_id);
         self.frame = snapshot.frame;
         self.schema = snapshot.schema;
+        self.data_lineage = snapshot.data_lineage;
+        self.data_lineage.next_row_id = next_row_id;
         self.oneframeplot = snapshot.oneframeplot;
         self.history_of_operations.columns_has_changed = snapshot.columns_has_changed;
 
@@ -2005,11 +2283,23 @@ impl TGADataset {
                 mass: Some(mass_col.into()),
                 ..TGASchema::default()
             },
+            data_lineage: Default::default(),
             oneframeplot: None,
             history_of_operations: History::new(),
             undo_stack: UndoStack::default(),
             undo_snapshot_latch: false,
         };
+        dataset.initialize_row_identity()?;
+        dataset.initialize_source_lineage(
+            crate::Kinetics::experimental_kinetics::data_lineage::DataSource::Measured {
+                artifact_id: Some(path.to_string()),
+            },
+            vec![
+                time_col.to_string(),
+                temp_col.to_string(),
+                mass_col.to_string(),
+            ],
+        );
         dataset.initialize_column_provenance();
 
         dataset.log_operation(
@@ -2036,11 +2326,33 @@ impl TGADataset {
     /// The function checks that the vector length matches the dataset height,
     /// then appends the column as `NumericDerived` and logs the operation.
     pub fn add_column_from_vec(
+        self,
+        name: &str,
+        unit: Unit,
+        nature: ColumnNature,
+        data: Vec<f64>,
+    ) -> Result<Self, TGADomainError> {
+        self.add_column_from_vec_with_provenance(
+            name,
+            unit,
+            nature,
+            data,
+            ColumnProvenance::manual(
+                name,
+                "add_column_from_vec",
+                Some("external numeric data".to_string()),
+            ),
+        )
+    }
+
+    /// Add a numeric result column with its actual operation provenance.
+    pub fn add_column_from_vec_with_provenance(
         mut self,
         name: &str,
         unit: Unit,
         nature: ColumnNature,
         data: Vec<f64>,
+        provenance: ColumnProvenance,
     ) -> Result<Self, TGADomainError> {
         self.ensure_column_name_is_available(name)?;
         let height = self.frame.clone().collect()?.height();
@@ -2064,11 +2376,7 @@ impl TGADataset {
                 unit,
                 ColumnOrigin::NumericDerived,
                 nature,
-                ColumnProvenance::manual(
-                    name,
-                    "add_column_from_vec",
-                    Some("external numeric data".to_string()),
-                ),
+                provenance,
             ),
         );
 
@@ -2438,11 +2746,13 @@ impl TGADataset {
                 columns,
                 ..TGASchema::default()
             },
+            data_lineage: Default::default(),
             oneframeplot: None,
             history_of_operations: History::new(),
             undo_stack: UndoStack::default(),
             undo_snapshot_latch: false,
         };
+        dataset.initialize_row_identity()?;
         dataset.initialize_column_provenance();
 
         dataset.log_operation(
@@ -2494,10 +2804,12 @@ impl TGADataset {
         let next_schema = next.frame.clone().collect_schema()?;
         let target_names = target_schema
             .iter_names()
+            .filter(|name| name.as_str() != ROW_ID_COLUMN)
             .map(|name| name.to_string())
             .collect::<Vec<_>>();
         let next_names = next_schema
             .iter_names()
+            .filter(|name| name.as_str() != ROW_ID_COLUMN)
             .map(|name| name.to_string())
             .collect::<Vec<_>>();
         if target_names != next_names {
@@ -2509,6 +2821,22 @@ impl TGADataset {
             if target_schema.get(name) != next_schema.get(name) {
                 return Err(TGADomainError::InvalidOperation(format!(
                     "Continuation schema differs for column '{name}'"
+                )));
+            }
+            let target_meta = self
+                .schema
+                .columns
+                .get(name)
+                .ok_or_else(|| TGADomainError::ColumnNotFound(name.clone()))?;
+            let next_meta = next
+                .schema
+                .columns
+                .get(name)
+                .ok_or_else(|| TGADomainError::ColumnNotFound(name.clone()))?;
+            if target_meta.unit != next_meta.unit || target_meta.nature != next_meta.nature {
+                return Err(TGADomainError::InvalidOperation(format!(
+                    "Continuation metadata differs for column '{name}': target is {:?}/{:?}, continuation is {:?}/{:?}",
+                    target_meta.unit, target_meta.nature, next_meta.unit, next_meta.nature
                 )));
             }
         }
@@ -2534,8 +2862,20 @@ impl TGADataset {
             }
             Ok(values)
         };
-        let target_time = read_time(self)?;
-        let next_time = read_time(next)?;
+        let mut target = self.clone();
+        target.ensure_row_identity()?;
+        let mut continuation = next.clone();
+        continuation.ensure_row_identity()?;
+        let target_time = read_time(&target)?;
+        let next_time = read_time(&continuation)?;
+        let offset = target.data_lineage.next_row_id;
+        let next_row_id = offset
+            .checked_add(continuation.data_lineage.next_row_id)
+            .ok_or_else(|| {
+                TGADomainError::InvalidOperation(
+                    "Continuation row identities exceed the UInt64 range".into(),
+                )
+            })?;
         let mut steps = target_time
             .windows(2)
             .rev()
@@ -2549,15 +2889,64 @@ impl TGADataset {
         } else {
             target_time[target_time.len() - 1] + step - next_time[0]
         };
-        let next_frame = if time_shift == 0.0 {
-            next.frame.clone()
+        let mut next_frame = if time_shift == 0.0 {
+            continuation.frame.clone()
         } else {
-            next.frame.clone().with_column(
+            continuation.frame.clone().with_column(
                 (col(time_col).cast(DataType::Float64) + lit(time_shift)).alias(time_col),
             )
         };
-        let mut result = self.clone();
-        result.frame = concat([self.frame.clone(), next_frame], UnionArgs::default())?;
+        next_frame = next_frame.with_column(
+            (col(ROW_ID_COLUMN).cast(DataType::UInt64) + lit(offset)).alias(ROW_ID_COLUMN),
+        );
+        let mut result = target.clone();
+        result.push_undo_snapshot();
+        result.frame = concat([target.frame.clone(), next_frame], UnionArgs::default())?;
+        result.data_lineage.next_row_id = next_row_id;
+        let history_offset = result.history_of_operations.vector_of_operations.len();
+        let mut appended_lineage = continuation.data_lineage.clone();
+        appended_lineage
+            .remap_appended_rows(
+                &continuation.data_lineage.row_namespace,
+                &result.data_lineage.row_namespace,
+                offset,
+            )
+            .map_err(TGADomainError::InvalidOperation)?;
+        for contribution in &mut appended_lineage.contributions {
+            if let Some(operation_id) = contribution.operation_id {
+                contribution.operation_id =
+                    Some(operation_id.checked_add(history_offset).ok_or_else(|| {
+                        TGADomainError::InvalidOperation(
+                            "Continuation operation reference exceeds the supported range".into(),
+                        )
+                    })?);
+            }
+        }
+        result
+            .data_lineage
+            .contributions
+            .extend(appended_lineage.contributions);
+        let archived_operations = continuation
+            .history_of_operations
+            .vector_of_operations
+            .iter()
+            .cloned()
+            .enumerate()
+            .map(|(index, mut operation)| {
+                operation.timestamp = history_offset.checked_add(index).ok_or_else(|| {
+                    TGADomainError::InvalidOperation(
+                        "Merged operation history exceeds the supported range".into(),
+                    )
+                })?;
+                operation.expr = None;
+                operation.reversible = false;
+                Ok(operation)
+            })
+            .collect::<Result<Vec<_>, TGADomainError>>()?;
+        result
+            .history_of_operations
+            .vector_of_operations
+            .extend(archived_operations);
         result.log_operation(
             "append_continuation",
             AffectedColumns::All,
@@ -2785,7 +3174,15 @@ impl TGADataset {
 
     /// Экспорт данных в CSV файл с указанием единиц измерения в заголовке
     pub fn to_csv_with_units(&self, path: &Path) -> PolarsResult<()> {
-        let df = &mut self.frame.clone().collect()?;
+        self.to_csv_with_units_and_identity(path, None)
+    }
+
+    pub(crate) fn to_csv_with_units_and_identity(
+        &self,
+        path: &Path,
+        experiment_identity: Option<&str>,
+    ) -> PolarsResult<()> {
+        let df = &mut self.frame().collect()?;
         let mut file = std::fs::File::create(path)?;
 
         // Meta header
@@ -2827,6 +3224,9 @@ impl TGADataset {
                 )
             })?
         )?;
+        if let Some(identity) = experiment_identity {
+            writeln!(file, "# Experiment identity: {identity}")?;
+        }
 
         CsvWriter::new(&mut file).include_header(true).finish(df)?;
 
@@ -2839,6 +3239,15 @@ impl TGADataset {
     /// ??????? ????????? ??????? ? CSV ???? ? ????????? ?????? ?????????.
     /// Экспорт выбранных колонок в CSV файл с указанием единиц измерения
     pub fn to_csv_with_units_selected(&self, path: &Path, columns: &[&str]) -> PolarsResult<()> {
+        self.to_csv_with_units_selected_and_identity(path, columns, None)
+    }
+
+    pub(crate) fn to_csv_with_units_selected_and_identity(
+        &self,
+        path: &Path,
+        columns: &[&str],
+        experiment_identity: Option<&str>,
+    ) -> PolarsResult<()> {
         if columns.is_empty() {
             // Nothing to export
             return Ok(());
@@ -2846,10 +3255,19 @@ impl TGADataset {
 
         // Validate that requested columns exist in the frame schema
         let schema = self.frame.clone().collect_schema()?;
+        let mut selected = HashSet::with_capacity(columns.len());
         for &name in columns {
-            if !schema.iter_names().any(|n| n == name) {
+            if name == ROW_ID_COLUMN
+                || !selected.insert(name)
+                || !self.schema.columns.contains_key(name)
+                || !schema.iter_names().any(|n| n == name)
+            {
                 return Err(PolarsError::ColumnNotFound(
-                    format!("Column '{}' not found", name).into(),
+                    format!(
+                        "Column '{}' is unavailable for scientific-data export",
+                        name
+                    )
+                    .into(),
                 ));
             }
         }
@@ -2901,6 +3319,9 @@ impl TGADataset {
                 )
             })?
         )?;
+        if let Some(identity) = experiment_identity {
+            writeln!(file, "# Experiment identity: {identity}")?;
+        }
 
         CsvWriter::new(&mut file)
             .include_header(true)
@@ -2910,11 +3331,14 @@ impl TGADataset {
 
     /// Создание TGA сущности из CSV файла с единицами измерения
     pub fn from_csv_with_units(path: &Path) -> PolarsResult<Self> {
-        let text = std::fs::read_to_string(path)?;
-        let mut lines = text.lines().peekable();
+        let file = std::fs::File::open(path)?;
+        let mut lines = BufReader::new(file).lines();
 
-        lines.next(); // "# KiThe TGA Dataset"
-        let meta_line = lines.next().ok_or_else(|| {
+        lines
+            .next()
+            .transpose()?
+            .ok_or_else(|| PolarsError::ComputeError("Missing TGA CSV title line".into()))?;
+        let meta_line = lines.next().transpose()?.ok_or_else(|| {
             PolarsError::ComputeError("Missing column metadata line in TGA CSV".into())
         })?;
         let meta_line = meta_line.strip_prefix("# ").ok_or_else(|| {
@@ -2941,16 +3365,14 @@ impl TGADataset {
 
         let mut bindings = None;
         let mut column_metadata = None;
-        while let Some(line) = lines.peek().copied() {
+        while let Some(line) = lines.next().transpose()? {
             if let Some(json) = line.strip_prefix("# Bindings: ") {
-                lines.next();
                 bindings = Some(serde_json::from_str::<CsvSchemaBindings>(json).map_err(
                     |err| {
                         PolarsError::ComputeError(format!("Malformed CSV bindings: {err}").into())
                     },
                 )?);
             } else if let Some(json) = line.strip_prefix("# Column metadata: ") {
-                lines.next();
                 column_metadata = Some(
                     serde_json::from_str::<Vec<CsvColumnMetadata>>(json).map_err(|err| {
                         PolarsError::ComputeError(
@@ -2958,23 +3380,16 @@ impl TGADataset {
                         )
                     })?,
                 );
-            } else {
+            } else if !line.starts_with('#') {
                 break;
             }
         }
 
-        let data = lines.collect::<Vec<_>>().join("\n");
-        let tmp = tempfile::NamedTempFile::new()?;
-        std::fs::write(tmp.path(), data)?;
-
-        let plpath = PlRefPath::try_from_path(tmp.path())?;
-        // Materialize while the temporary CSV still exists, then release the
-        // file normally; the returned lazy frame owns the in-memory data.
+        let plpath = PlRefPath::try_from_path(path)?;
         let frame = LazyCsvReader::new(plpath)
             .with_has_header(true)
-            .finish()?
-            .collect()?
-            .lazy();
+            .with_comment_prefix(Some("#".into()))
+            .finish()?;
 
         let mut schema = TGASchema::from_columns(names, units)?;
         if let Some(column_metadata) = column_metadata {
@@ -2987,11 +3402,20 @@ impl TGADataset {
         let mut dataset = Self {
             frame,
             schema,
+            data_lineage: Default::default(),
             oneframeplot: None,
             history_of_operations: History::new(),
             undo_stack: UndoStack::default(),
             undo_snapshot_latch: false,
         };
+        dataset.initialize_row_identity()?;
+        let imported_columns = dataset.list_of_columns();
+        dataset.initialize_source_lineage(
+            crate::Kinetics::experimental_kinetics::data_lineage::DataSource::Measured {
+                artifact_id: Some(path.display().to_string()),
+            },
+            imported_columns,
+        );
         dataset.initialize_column_provenance();
 
         dataset.log_operation(
@@ -3445,8 +3869,12 @@ impl TGADataset {
     }
 
     pub fn drop_nulls(&mut self) -> Result<(), TGADomainError> {
+        self.ensure_row_identity()?;
+        let frame = self.frame.clone().drop_nulls(None);
+        let lineage = self.lineage_for_frame(&frame)?;
         self.push_undo_snapshot();
-        self.frame = self.frame.clone().drop_nulls(None);
+        self.frame = frame;
+        self.data_lineage = lineage;
         self.log_operation(
             "drop_nulls",
             AffectedColumns::All,

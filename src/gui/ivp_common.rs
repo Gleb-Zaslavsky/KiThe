@@ -44,6 +44,8 @@ impl SolverTypeShotcut {
 pub struct IvpResult {
     pub time: DVector<f64>,
     pub values: DMatrix<f64>,
+    pub model: String,
+    pub parameters: Vec<(String, f64)>,
 }
 
 impl IvpResult {
@@ -258,7 +260,30 @@ impl IvpTaskState {
         kinetic_model.solve()?;
         let (time, values) = kinetic_model.get_result()?;
 
-        Ok(IvpResult { time, values })
+        let parameters = std::iter::once(("t_final_s".to_string(), self.t_final))
+            .chain(std::iter::once(("beta_K_per_s".to_string(), self.beta)))
+            .chain(std::iter::once(("T0_K".to_string(), self.t0)))
+            .chain(std::iter::once((
+                "activation_energy_J_per_mol".to_string(),
+                self.e,
+            )))
+            .chain(std::iter::once((
+                "pre_exponential_factor_per_s".to_string(),
+                self.a,
+            )))
+            .chain(
+                self.required_params
+                    .iter()
+                    .cloned()
+                    .zip(self.params.iter().copied()),
+            )
+            .collect();
+        Ok(IvpResult {
+            time,
+            values,
+            model: format!("{:?}; solver={:?}", model, self.selected_solver),
+            parameters,
+        })
     }
 }
 
@@ -344,11 +369,20 @@ pub fn ivp_result_to_experiment(
             time: Some("time".to_string()),
             ..TGASchema::default()
         },
+        data_lineage: Default::default(),
         oneframeplot: None,
         history_of_operations: History::new(),
         undo_stack: Default::default(),
         undo_snapshot_latch: false,
     };
+    dataset.initialize_row_identity()?;
+    dataset.initialize_source_lineage(
+        crate::Kinetics::experimental_kinetics::data_lineage::DataSource::Simulated {
+            model: result.model.clone(),
+            parameters: result.parameters.clone(),
+        },
+        dataset.list_of_columns(),
+    );
     dataset.initialize_column_provenance();
 
     Ok(
@@ -466,11 +500,21 @@ pub fn network_solution_to_experiment(
             temperature: Some("temperature".to_string()),
             ..TGASchema::default()
         },
+        data_lineage: Default::default(),
         oneframeplot: None,
         history_of_operations: History::new(),
         undo_stack: Default::default(),
         undo_snapshot_latch: false,
     };
+    dataset.initialize_row_identity()?;
+    let simulation_parameters = network_run_parameters(solution);
+    dataset.initialize_source_lineage(
+        crate::Kinetics::experimental_kinetics::data_lineage::DataSource::Simulated {
+            model: network_description.to_string(),
+            parameters: simulation_parameters,
+        },
+        dataset.list_of_columns(),
+    );
     dataset.initialize_column_provenance();
 
     let metadata = &solution.run_metadata;
@@ -496,6 +540,58 @@ pub fn network_solution_to_experiment(
         "Reaction-network IVP; {condition_comment}; interval {:?} s; initial concentrations {:?}; rate coefficients {:?}; model: {network_description}",
         metadata.time_interval_seconds, metadata.initial_concentrations, metadata.rate_coefficients
     )))
+}
+
+fn network_run_parameters(solution: &NetworkIvpSolution) -> Vec<(String, f64)> {
+    let metadata = &solution.run_metadata;
+    let mut parameters = vec![
+        ("time_start_s".into(), metadata.time_interval_seconds.0),
+        ("time_end_s".into(), metadata.time_interval_seconds.1),
+    ];
+    for (species, value) in solution
+        .species_ids
+        .iter()
+        .zip(&metadata.initial_concentrations)
+    {
+        parameters.push((
+            format!("initial_concentration:{species}_mol_per_m3"),
+            *value,
+        ));
+    }
+    match metadata.temperature_binding {
+        Some(TemperatureBinding::Constant(kelvin)) => {
+            parameters.push(("temperature_constant_K".into(), kelvin));
+        }
+        Some(TemperatureBinding::Linear {
+            initial_kelvin,
+            kelvin_per_second,
+        }) => {
+            parameters.push(("temperature_initial_K".into(), initial_kelvin));
+            parameters.push(("heating_rate_K_per_s".into(), kelvin_per_second));
+        }
+        None => {}
+    }
+    for binding in &metadata.rate_coefficients {
+        match binding.coefficient {
+            crate::Kinetics::reaction_network_ivp::RateCoefficient::Constant(value) => {
+                parameters.push((format!("rate_constant:{}", binding.reaction_id), value));
+            }
+            crate::Kinetics::reaction_network_ivp::RateCoefficient::Arrhenius {
+                prefactor,
+                activation_energy,
+            } => {
+                parameters.push((
+                    format!("arrhenius_prefactor:{}", binding.reaction_id),
+                    prefactor,
+                ));
+                parameters.push((
+                    format!("activation_energy:{}_J_per_mol", binding.reaction_id),
+                    activation_energy,
+                ));
+            }
+        }
+    }
+    parameters
 }
 
 pub fn network_solution_species_columns(solution: &NetworkIvpSolution) -> Vec<String> {
@@ -554,11 +650,98 @@ mod tests {
         let result = IvpResult {
             time: DVector::from_vec(vec![0.0, 1.0, 2.0]),
             values: DMatrix::from_vec(3, 1, vec![0.0, 0.4, 1.0]),
+            model: "test model".into(),
+            parameters: vec![("k".into(), 1.0)],
         };
 
         let experiment = ivp_result_to_experiment(&result, "demo".to_string()).unwrap();
         assert_eq!(experiment.meta.id, "demo");
         assert!(experiment.dataset.get_column("time").is_ok());
         assert!(experiment.dataset.get_column("conversion").is_ok());
+        assert_eq!(
+            experiment.dataset.internal_row_ids().unwrap(),
+            vec![0, 1, 2]
+        );
+        assert!(matches!(
+            experiment.dataset.data_lineage().contributions[0].source,
+            crate::Kinetics::experimental_kinetics::data_lineage::DataSource::Simulated { .. }
+        ));
+
+        let mut series =
+            crate::Kinetics::experimental_kinetics::experiment_series_main::TGASeries::new();
+        series.push(experiment).unwrap();
+        let path = tempfile::NamedTempFile::new().unwrap();
+        series.to_csv_series(path.path()).unwrap();
+        let restored = crate::Kinetics::experimental_kinetics::experiment_series_main::TGASeries::from_csv_series(path.path()).unwrap();
+        assert!(matches!(
+            restored.experiments()[0]
+                .dataset
+                .data_lineage()
+                .contributions[0]
+                .source,
+            crate::Kinetics::experimental_kinetics::data_lineage::DataSource::Simulated { .. }
+        ));
+        let contribution = &restored.experiments()[0]
+            .dataset
+            .data_lineage()
+            .contributions[0];
+        assert!(matches!(
+            &contribution.source,
+            crate::Kinetics::experimental_kinetics::data_lineage::DataSource::Simulated { model, parameters }
+                if model == "test model" && parameters == &vec![("k".into(), 1.0)]
+        ));
+    }
+
+    #[test]
+    fn network_ivp_lineage_keeps_run_conditions_and_coefficients() {
+        use crate::Kinetics::reaction_network_ivp::{
+            NetworkIvpRunMetadata, RateCoefficient, RateCoefficientBinding, TemperatureBinding,
+        };
+
+        let solution = NetworkIvpSolution {
+            run_metadata: NetworkIvpRunMetadata {
+                initial_concentrations: vec![2.0],
+                time_interval_seconds: (0.0, 5.0),
+                temperature_binding: Some(TemperatureBinding::Constant(500.0)),
+                rate_coefficients: vec![RateCoefficientBinding::new(
+                    "r1",
+                    RateCoefficient::Constant(0.25),
+                )],
+            },
+            species_ids: vec!["A".into()],
+            solid_state_reaction_ids: vec!["r1".into()],
+            time_seconds: vec![0.0, 5.0],
+            concentrations: vec![vec![2.0], vec![1.0]],
+            conversions: vec![vec![0.0], vec![0.5]],
+            temperature_kelvin: vec![500.0, 500.0],
+            telemetry: None,
+            stage_diagnostics: None,
+        };
+        let experiment =
+            network_solution_to_experiment(&solution, "network".into(), "A -> B").unwrap();
+        let contribution = &experiment.dataset.data_lineage().contributions[0];
+        let crate::Kinetics::experimental_kinetics::data_lineage::DataSource::Simulated {
+            model,
+            parameters,
+        } = &contribution.source
+        else {
+            panic!("expected a simulated lineage record");
+        };
+        assert_eq!(model, "A -> B");
+        assert!(parameters.contains(&("initial_concentration:A_mol_per_m3".into(), 2.0)));
+        assert!(parameters.contains(&("temperature_constant_K".into(), 500.0)));
+        assert!(parameters.contains(&("rate_constant:r1".into(), 0.25)));
+
+        let expected_lineage = experiment.dataset.data_lineage().clone();
+        let mut series =
+            crate::Kinetics::experimental_kinetics::experiment_series_main::TGASeries::new();
+        series.push(experiment).unwrap();
+        let path = tempfile::NamedTempFile::new().unwrap();
+        series.to_csv_series(path.path()).unwrap();
+        let restored = crate::Kinetics::experimental_kinetics::experiment_series_main::TGASeries::from_csv_series(path.path()).unwrap();
+        assert_eq!(
+            restored.experiments()[0].dataset.data_lineage(),
+            &expected_lineage
+        );
     }
 }

@@ -361,6 +361,11 @@ mod tests {
         let ds = ds_from_csv(&csv);
         // Use a relatively large window to ensure smoothing effect
         let ds_sm = ds.clone().rolling_mean("mass", 125).unwrap();
+        assert_eq!(
+            ds_sm.internal_row_ids().unwrap(),
+            ds.internal_row_ids().unwrap(),
+            "same-frame smoothing must preserve physical row identities"
+        );
         let df0 = ds.frame.collect().unwrap();
         let df_smooth = ds_sm.frame.collect().unwrap();
 
@@ -624,6 +629,8 @@ mod tests {
         )
         .unwrap()
         .lazy();
+        ds.data_lineage = Default::default();
+        ds.initialize_row_identity().unwrap();
 
         let trimmed = ds
             .trim_null_edges_for_columns(&["mass"])
@@ -693,6 +700,7 @@ mod tests {
         use crate::Kinetics::experimental_kinetics::math::exp_kinetics_smooth_filter::HampelStrategy;
         let csv = make_csv(1000, 777);
         let mut ds = ds_from_csv(&csv);
+        let lineage_before = ds.data_lineage().clone();
 
         // Add artificial outliers
         let df = ds.frame.clone().collect().unwrap();
@@ -711,10 +719,11 @@ mod tests {
         let ds_filtered = ds
             .hampel_filter("mass", 11, 3.0, HampelStrategy::ReplaceWithMedian)
             .unwrap();
-        let df_filtered = ds_filtered.frame.collect().unwrap();
+        let df_filtered = ds_filtered.frame.clone().collect().unwrap();
 
         assert_eq!(df_filtered.height(), df.height());
         assert!(df_filtered.column("mass").is_ok());
+        assert_eq!(ds_filtered.data_lineage(), &lineage_before);
     }
 
     #[test]
@@ -1360,7 +1369,7 @@ mod tests {
         assert_eq!(frame.column("mass_hampel").unwrap().len(), frame.height());
 
         let mut gapped = dataset.clone();
-        let mut gapped_frame = gapped.frame().clone().collect().unwrap();
+        let mut gapped_frame = gapped.frame.clone().collect().unwrap();
         let mut gapped_mass = gapped_frame
             .column("mass")
             .unwrap()
@@ -1435,7 +1444,7 @@ mod tests {
     fn hampel_drop_rejects_nulls_in_bound_time_before_recording_operation() {
         let csv = make_csv(80, 9942);
         let mut dataset = ds_from_csv(&csv);
-        let mut frame = dataset.frame().clone().collect().unwrap();
+        let mut frame = dataset.frame.clone().collect().unwrap();
         let mut times = frame
             .column("time")
             .unwrap()
@@ -1611,6 +1620,7 @@ mod tests {
     fn lowess_smooth_columns_as_adds_named_columns() {
         let csv = make_csv(700, 91011);
         let ds = ds_from_csv(&csv);
+        let source_row_ids = ds.internal_row_ids().unwrap();
 
         let ds2 = ds
             .lowess_smooth_columns_as(
@@ -1623,6 +1633,12 @@ mod tests {
                 },
             )
             .unwrap();
+
+        assert_eq!(
+            ds2.internal_row_ids().unwrap(),
+            source_row_ids,
+            "same-frame LOWESS must preserve physical row identities"
+        );
 
         let df = ds2.frame.collect().unwrap();
         assert!(df.column("mass_lowess").is_ok());
@@ -1720,6 +1736,8 @@ mod tests {
         )
         .unwrap()
         .lazy();
+        ds.data_lineage = Default::default();
+        ds.initialize_row_identity().unwrap();
         let history_len = ds.history_of_operations.vector_of_operations.len();
         let undo_depth = ds.undo_depth();
 
@@ -2571,6 +2589,7 @@ mod tests {
         let source_mass_unit = ds.schema.columns["mass"].unit;
         let source_time_nature = ds.schema.columns["time"].nature;
         let source_mass_nature = ds.schema.columns["mass"].nature;
+        let source_row_ids = ds.internal_row_ids().unwrap();
 
         let ds2 = ds
             .lsq_spline_resample_columns_as(
@@ -2584,6 +2603,12 @@ mod tests {
                 RustedSciThe::numerical::data_processing::LSQSplines::SolverKind::Banded,
             )
             .unwrap();
+
+        assert_eq!(
+            ds2.internal_row_ids().unwrap(),
+            source_row_ids,
+            "same-frame LSQ resampling must keep row-slot identities while padding its new grid"
+        );
 
         let df = ds2.frame.collect().unwrap();
         assert_eq!(df.height(), 1000);
@@ -2848,6 +2873,8 @@ mod tests {
         base.frame = df!("time" => time, "temperature" => temperature, "mass" => mass)
             .unwrap()
             .lazy();
+        base.data_lineage = Default::default();
+        base.initialize_row_identity().unwrap();
 
         let methods = [
             Method::Rolling,

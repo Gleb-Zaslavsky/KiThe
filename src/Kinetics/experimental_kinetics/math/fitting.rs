@@ -1,6 +1,9 @@
 use crate::Kinetics::experimental_kinetics::column_provenance::{
     ColumnProvenance, ColumnTransformKind, ColumnTransformStep,
 };
+use crate::Kinetics::experimental_kinetics::data_lineage::{
+    DataContribution, DataRowReference, DataSource, RowIdRange,
+};
 use crate::Kinetics::experimental_kinetics::experiment_series_main::{TGAExperiment, TGASeries};
 use crate::Kinetics::experimental_kinetics::one_experiment_dataset::{
     AffectedColumns, ColumnMeta, ColumnNature, ColumnOrigin, TGADataset, TGADomainError, TGASchema,
@@ -1886,9 +1889,10 @@ impl TGASeries {
                 "X column metadata changed after fitting".to_string(),
             ));
         }
-        let (current_x, source_values) =
+        let (current_x, source_values, source_row_ids) =
             materialize_fit_columns_many(&source, &batch.x_col, &source_y_columns)?;
         if current_x != batch.source_x
+            || source_row_ids.len() != batch.source_x.len()
             || batch.source_x.iter().any(|x| {
                 batch
                     .evaluation_x
@@ -1974,6 +1978,9 @@ impl TGASeries {
         let df = DataFrame::new(batch.x_values.len(), df_columns)?;
         let mut dataset = TGADataset::default();
         dataset.frame = df.lazy();
+        dataset.initialize_row_identity()?;
+        let output_row_ids = dataset.internal_row_ids()?;
+        dataset.history_of_operations = source.dataset.history_of_operations.archived_clone();
         dataset.schema = TGASchema::default();
         let x_provenance = source
             .dataset
@@ -2003,6 +2010,19 @@ impl TGASeries {
                 ),
             );
         }
+        let reconstruction_operation_id = dataset.history_of_operations.vector_of_operations.len();
+        dataset.data_lineage.contributions = reconstruction_lineage(
+            &source.dataset.data_lineage,
+            &source.meta.id,
+            &dataset.data_lineage.row_namespace,
+            reconstruction_operation_id,
+            &batch.x_col,
+            &source_row_ids,
+            &output_row_ids,
+            &batch.source_x,
+            &batch.x_values,
+            &batch.columns,
+        );
         let mut bind_nature = |name: &str, nature: ColumnNature| {
             let slot = match nature {
                 ColumnNature::Time => &mut dataset.schema.time,
@@ -2074,7 +2094,7 @@ fn materialize_fit_columns_many(
     exp: &TGAExperiment,
     x_col: &str,
     y_cols: &[String],
-) -> Result<(Vec<f64>, HashMap<String, Vec<f64>>), TGADomainError> {
+) -> Result<(Vec<f64>, HashMap<String, Vec<f64>>, Vec<u64>), TGADomainError> {
     let x_meta = exp
         .dataset
         .schema
@@ -2090,9 +2110,12 @@ fn materialize_fit_columns_many(
             unique_y.push(name.clone());
         }
     }
-    let mut expressions = Vec::with_capacity(unique_y.len() + 1);
+    let mut expressions = Vec::with_capacity(unique_y.len() + 2);
     expressions.push(col(x_col));
     expressions.extend(unique_y.iter().map(|name| col(name)));
+    expressions.push(col(
+        crate::Kinetics::experimental_kinetics::row_identity::ROW_ID_COLUMN,
+    ));
     let df = exp.dataset.frame.clone().select(expressions).collect()?;
     if df.height() == 0 {
         return Err(TGADomainError::EmptyColumn(x_col.to_string()));
@@ -2109,6 +2132,10 @@ fn materialize_fit_columns_many(
         })
         .collect::<Result<Vec<_>, TGADomainError>>()?;
     let mut x_values = Vec::with_capacity(df.height());
+    let row_id_values = df
+        .column(crate::Kinetics::experimental_kinetics::row_identity::ROW_ID_COLUMN)?
+        .u64()?;
+    let mut source_row_ids = Vec::with_capacity(df.height());
     let mut y_values = unique_y
         .iter()
         .map(|name| (name.clone(), Vec::with_capacity(df.height())))
@@ -2134,6 +2161,11 @@ fn materialize_fit_columns_many(
         }
         let Some(x) = x else { continue };
         x_values.push(x);
+        source_row_ids.push(row_id_values.get(index).ok_or_else(|| {
+            TGADomainError::InvalidOperation(format!(
+                "Missing internal row identity for fit source row {index}"
+            ))
+        })?);
         for (name, values) in &y_rows {
             let Some(value) = values[index] else { continue };
             y_values
@@ -2150,7 +2182,195 @@ fn materialize_fit_columns_many(
     if y_cols.iter().any(|name| name == x_col) {
         y_values.insert(x_col.to_string(), x_values.clone());
     }
-    Ok((x_values, y_values))
+    Ok((x_values, y_values, source_row_ids))
+}
+
+fn reconstruction_lineage(
+    source: &crate::Kinetics::experimental_kinetics::data_lineage::DataLineage,
+    source_experiment_id: &str,
+    output_namespace: &str,
+    reconstruction_operation_id: usize,
+    x_column: &str,
+    source_row_ids: &[u64],
+    output_row_ids: &[u64],
+    source_x: &[f64],
+    output_x: &[f64],
+    fitted_columns: &[EvaluatedColumn],
+) -> Vec<DataContribution> {
+    let source_namespace = source.row_namespace.clone();
+    let map_column = |source_column: &str| -> Option<String> {
+        if source_column == x_column {
+            return Some(x_column.to_string());
+        }
+        fitted_columns
+            .iter()
+            .find(|column| column.fit.y_col == source_column)
+            .map(|column| column.name.clone())
+    };
+    let copied_rows = source_row_ids
+        .iter()
+        .zip(source_x)
+        .filter_map(|(source_id, x)| {
+            output_x
+                .binary_search_by(|value| value.total_cmp(x))
+                .ok()
+                .map(|output_index| (*source_id, output_row_ids[output_index]))
+        })
+        .collect::<Vec<_>>();
+    let copied_output_indices = source_x
+        .iter()
+        .filter_map(|x| output_x.binary_search_by(|value| value.total_cmp(x)).ok())
+        .collect::<HashSet<_>>();
+    let inserted_output_ids = output_x
+        .iter()
+        .enumerate()
+        .filter(|(index, _)| !copied_output_indices.contains(index))
+        .map(|(index, _)| output_row_ids[index])
+        .collect::<Vec<_>>();
+    let source_reference_ranges = compact_row_ranges(&source_namespace, source_row_ids);
+    let mut contributions = Vec::new();
+
+    for existing in &source.contributions {
+        let mapped_columns = existing
+            .columns
+            .iter()
+            .filter_map(|column| map_column(column))
+            .collect::<Vec<_>>();
+        if mapped_columns.is_empty() {
+            continue;
+        }
+        let rows = copied_rows
+            .iter()
+            .filter(|(source_id, _)| {
+                existing.row_ranges.iter().any(|range| {
+                    range.namespace == source_namespace
+                        && range.first <= *source_id
+                        && *source_id <= range.last
+                })
+            })
+            .map(|(_, output_id)| *output_id)
+            .collect::<Vec<_>>();
+        let output_ranges = compact_row_ranges(output_namespace, &rows);
+        if output_ranges.is_empty() {
+            continue;
+        }
+        let mut input_refs = existing.input_refs.clone();
+        input_refs.push(DataRowReference {
+            namespace: source_namespace.clone(),
+            row_ranges: compact_row_ranges(
+                &source_namespace,
+                &copied_rows
+                    .iter()
+                    .filter(|(source_id, _)| {
+                        existing.row_ranges.iter().any(|range| {
+                            range.namespace == source_namespace
+                                && range.first <= *source_id
+                                && *source_id <= range.last
+                        })
+                    })
+                    .map(|(source_id, _)| *source_id)
+                    .collect::<Vec<_>>(),
+            ),
+            columns: existing.columns.clone(),
+        });
+        contributions.push(DataContribution {
+            source: existing.source.clone(),
+            columns: mapped_columns,
+            row_ranges: output_ranges,
+            input_refs,
+            operation_id: existing.operation_id,
+        });
+    }
+
+    if source.contributions.is_empty() && !copied_rows.is_empty() {
+        let rows = copied_rows
+            .iter()
+            .map(|(_, output_id)| *output_id)
+            .collect::<Vec<_>>();
+        contributions.push(DataContribution {
+            source: DataSource::Imported {
+                description: Some(format!("Copied from experiment '{source_experiment_id}'")),
+            },
+            columns: std::iter::once(x_column.to_string())
+                .chain(fitted_columns.iter().map(|column| column.name.clone()))
+                .collect(),
+            row_ranges: compact_row_ranges(output_namespace, &rows),
+            input_refs: vec![DataRowReference {
+                namespace: source_namespace.clone(),
+                row_ranges: source_reference_ranges.clone(),
+                columns: std::iter::once(x_column.to_string())
+                    .chain(fitted_columns.iter().map(|column| column.fit.y_col.clone()))
+                    .collect(),
+            }],
+            operation_id: None,
+        });
+    }
+
+    if !inserted_output_ids.is_empty() {
+        let fit_inputs = std::iter::once(x_column.to_string())
+            .chain(fitted_columns.iter().map(|column| column.fit.y_col.clone()))
+            .collect::<Vec<_>>();
+        let input_ref = DataRowReference {
+            namespace: source_namespace.clone(),
+            row_ranges: source_reference_ranges,
+            columns: fit_inputs,
+        };
+        let inserted_ranges = compact_row_ranges(output_namespace, &inserted_output_ids);
+        contributions.push(DataContribution {
+            source: DataSource::Reconstructed {
+                method: "fitted X grid".into(),
+                parameters: Vec::new(),
+            },
+            columns: vec![x_column.to_string()],
+            row_ranges: inserted_ranges.clone(),
+            input_refs: vec![input_ref.clone()],
+            operation_id: Some(reconstruction_operation_id),
+        });
+        for column in fitted_columns {
+            contributions.push(DataContribution {
+                source: DataSource::Reconstructed {
+                    method: column.fit.equation.clone(),
+                    parameters: column.fit.coefficients.clone(),
+                },
+                columns: vec![column.name.clone()],
+                row_ranges: inserted_ranges.clone(),
+                input_refs: vec![input_ref.clone()],
+                operation_id: Some(reconstruction_operation_id),
+            });
+        }
+    }
+    contributions
+}
+
+fn compact_row_ranges(namespace: &str, ids: &[u64]) -> Vec<RowIdRange> {
+    if ids.is_empty() || namespace.is_empty() {
+        return Vec::new();
+    }
+    let mut sorted = ids.to_vec();
+    sorted.sort_unstable();
+    sorted.dedup();
+    let mut ranges = Vec::new();
+    let mut first = sorted[0];
+    let mut last = first;
+    for id in sorted.into_iter().skip(1) {
+        if last.checked_add(1) == Some(id) {
+            last = id;
+        } else {
+            ranges.push(RowIdRange {
+                namespace: namespace.to_string(),
+                first,
+                last,
+            });
+            first = id;
+            last = id;
+        }
+    }
+    ranges.push(RowIdRange {
+        namespace: namespace.to_string(),
+        first,
+        last,
+    });
+    ranges
 }
 
 fn monotonic_direction(values: &[f64]) -> Option<i8> {
@@ -2706,6 +2926,7 @@ mod tests {
                     isothermal_temperature: Some(600.0),
                     thermal_mode: crate::Kinetics::experimental_kinetics::experiment_series_main::ExperimentThermalMode::Isothermal,
                     comment: Some("empty fitting negative test".to_string()),
+                    acquisition: Default::default(),
                 },
             )
             .expect("empty synthetic dataframe is valid test setup");
@@ -3916,28 +4137,118 @@ mod tests {
         let reconstructed = series
             .get_experiment_by_id("gapped_reconstruction")
             .unwrap();
+        let lineage = reconstructed.dataset.data_lineage();
+        lineage.validate().unwrap();
+        let output_namespace = &lineage.row_namespace;
+        let source_namespace = &series
+            .get_experiment_by_id("gapped_source")
+            .unwrap()
+            .dataset
+            .data_lineage()
+            .row_namespace;
+        let measured = lineage
+            .contributions
+            .iter()
+            .find(|contribution| matches!(contribution.source, DataSource::Synthetic { .. }))
+            .expect("copied rows retain their synthetic source classification");
+        assert_eq!(
+            measured.columns,
+            vec!["time", "temperature_rebuilt", "mass_rebuilt"]
+        );
+        assert!(
+            measured
+                .row_ranges
+                .iter()
+                .all(|range| range.namespace == *output_namespace)
+        );
+        assert!(measured.input_refs.iter().any(|reference| {
+            reference.namespace == *source_namespace
+                && reference.columns == vec!["time", "temperature", "mass"]
+        }));
+        let reconstructed_rows = lineage
+            .contributions
+            .iter()
+            .filter(|contribution| matches!(contribution.source, DataSource::Reconstructed { .. }))
+            .collect::<Vec<_>>();
+        assert_eq!(reconstructed_rows.len(), 3);
+        for contribution in reconstructed_rows {
+            assert_eq!(contribution.row_ranges.len(), 1);
+            assert_eq!(contribution.row_ranges[0].namespace, *output_namespace);
+            assert_eq!(contribution.row_ranges[0].first, 4);
+            assert_eq!(contribution.row_ranges[0].last, 6);
+            assert_eq!(contribution.input_refs.len(), 1);
+            assert_eq!(contribution.input_refs[0].namespace, *source_namespace);
+        }
+        let csv = tempfile::NamedTempFile::new().unwrap();
+        series.to_csv_series(csv.path()).unwrap();
+        let restored = TGASeries::from_csv_series(csv.path()).unwrap();
+        assert_eq!(
+            restored
+                .get_experiment_by_id("gapped_reconstruction")
+                .unwrap()
+                .dataset
+                .data_lineage(),
+            lineage
+        );
         let frame = reconstructed.dataset.frame.clone().collect().unwrap();
         assert_eq!(frame.height(), observed_x.len() + 3);
-        assert_eq!(frame.width(), 3);
+        assert_eq!(
+            frame.width(),
+            4,
+            "physical frame includes one hidden row-ID column"
+        );
+        assert_eq!(reconstructed.dataset.list_of_columns().len(), 3);
+        let preview = reconstructed
+            .dataset
+            .preview_rows(&["time", "temperature_rebuilt", "mass_rebuilt"], 4)
+            .unwrap();
+        assert_eq!(preview.columns.len(), 3);
+        assert!(
+            !preview
+                .columns
+                .contains_key(crate::Kinetics::experimental_kinetics::row_identity::ROW_ID_COLUMN)
+        );
         assert!(
             frame
                 .columns()
                 .iter()
                 .all(|column| column.null_count() == 0)
         );
+        let reconstruction_history = &reconstructed
+            .dataset
+            .history_of_operations
+            .vector_of_operations;
         assert_eq!(
-            reconstructed
-                .dataset
-                .history_of_operations
-                .vector_of_operations
-                .len(),
-            1
+            reconstruction_history.last().unwrap().operation_name,
+            "insert_fitted_evaluation_batch"
         );
+        assert_eq!(
+            reconstruction_history.last().unwrap().timestamp + 1,
+            reconstruction_history.len()
+        );
+        assert!(
+            reconstruction_history[..reconstruction_history.len() - 1]
+                .iter()
+                .all(|operation| !operation.reversible && operation.expr.is_none())
+        );
+        for contribution in lineage
+            .contributions
+            .iter()
+            .filter(|contribution| matches!(contribution.source, DataSource::Reconstructed { .. }))
+        {
+            let operation_id = contribution.operation_id.unwrap();
+            assert_eq!(
+                reconstruction_history[operation_id].operation_name,
+                "insert_fitted_evaluation_batch"
+            );
+        }
         assert!(
             reconstructed
                 .dataset
                 .history_of_operations
-                .vector_of_operations[0]
+                .vector_of_operations
+                .last()
+                .unwrap()
                 .description
                 .contains("FillGap { start: 3.0, end: 7.0, missing_points: 3 }")
         );

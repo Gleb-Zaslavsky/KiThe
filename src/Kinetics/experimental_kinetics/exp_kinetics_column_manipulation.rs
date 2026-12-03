@@ -68,6 +68,7 @@ use crate::Kinetics::experimental_kinetics::one_experiment_dataset::{
     AffectedColumns, ColumnMeta, ColumnNature, ColumnOrigin, ColumnTypes, TGADataset,
     TGADomainError, TimeMonotonicityReport, TimeOrderViolation, UnaryOp, Unit,
 };
+use crate::Kinetics::experimental_kinetics::row_identity::ROW_ID_COLUMN;
 use log::{info, warn};
 use polars::prelude::DataType;
 use polars::prelude::Expr;
@@ -215,10 +216,10 @@ impl TGADataset {
     ///✔ Zero copy
     /// ✔ Lazy
     /// Фильтрация строк по заданному предикату
-    pub fn filter_rows(self, predicate: Expr) -> Self {
+    pub fn filter_rows(self, predicate: Expr) -> Result<Self, TGADomainError> {
         let mut dataset = self;
-        dataset.filter_rows_inplace(predicate);
-        dataset
+        dataset.filter_rows_inplace(predicate)?;
+        Ok(dataset)
     }
 
     /// Deletes complete rows by their current zero-based row indices.
@@ -229,6 +230,7 @@ impl TGADataset {
                 "No source rows were selected for deletion".to_string(),
             ));
         }
+        self.ensure_row_identity()?;
 
         let mut indices = row_indices.to_vec();
         indices.sort_unstable();
@@ -271,18 +273,23 @@ impl TGADataset {
             row_index_name.push('_');
         }
         let row_index = col(&row_index_name).cast(DataType::UInt64);
-        let keep_row = indices.iter().try_fold(lit(true), |predicate, index| {
-            let index = u64::try_from(*index).map_err(|_| TGADomainError::OutOfRange)?;
-            Ok::<_, TGADomainError>(predicate.and(row_index.clone().neq(lit(index))))
-        })?;
+        let deleted_indices = indices
+            .iter()
+            .map(|index| u64::try_from(*index).map_err(|_| TGADomainError::OutOfRange))
+            .collect::<Result<Vec<_>, _>>()?;
+        let deleted_indices = lit(Series::new("deleted_row_indices".into(), deleted_indices));
+        let keep_row = row_index.is_in(deleted_indices, false).eq(lit(false));
         let frame = self
             .frame
+            .clone()
             .clone()
             .with_row_index(row_index_name.clone(), None)
             .filter(keep_row)
             .drop(cols([row_index_name.as_str()]));
+        let lineage = self.lineage_for_frame(&frame)?;
 
         self.push_undo_snapshot();
+        self.data_lineage = lineage;
         self.log_operation(
             "delete_rows_by_index",
             AffectedColumns::All,
@@ -343,6 +350,7 @@ impl TGADataset {
         let frame = self
             .frame
             .clone()
+            .clone()
             .with_row_index(row_index_name.clone(), None)
             .with_column(replacement_expr.clone())
             .drop(cols([row_index_name.as_str()]));
@@ -359,13 +367,13 @@ impl TGADataset {
         Ok(())
     }
 
-    pub(crate) fn filter_rows_inplace(&mut self, predicate: Expr) {
+    pub(crate) fn filter_rows_inplace(&mut self, predicate: Expr) -> Result<(), TGADomainError> {
         self.filter_rows_with_operation(
             predicate,
             "filter_rows",
             AffectedColumns::All,
             "Filtered rows by predicate".to_string(),
-        );
+        )
     }
 
     fn filter_rows_with_operation(
@@ -374,9 +382,31 @@ impl TGADataset {
         operation_name: &str,
         affected: AffectedColumns,
         description: String,
-    ) {
+    ) -> Result<(), TGADomainError> {
+        self.ensure_row_identity()?;
         let pred_clone = predicate.clone();
-        let frame = self.frame.clone().filter(predicate);
+        let filtered = self.frame.clone().filter(predicate);
+        let (frame, lineage) = if self.data_lineage.contributions.is_empty() {
+            (filtered, self.data_lineage.clone())
+        } else {
+            // Row-scoped lineage must be clipped to the surviving IDs. Collect the
+            // filtered frame once and reuse it, rather than evaluating the plan once
+            // for IDs and again later when the lazy frame is consumed.
+            let frame = filtered.collect()?;
+            let row_ids = frame.column(ROW_ID_COLUMN)?.u64()?;
+            let row_ids = (0..row_ids.len())
+                .map(|index| {
+                    row_ids.get(index).ok_or_else(|| {
+                        TGADomainError::InvalidOperation(format!(
+                            "Internal row ID is null at filtered row {index}"
+                        ))
+                    })
+                })
+                .collect::<Result<Vec<_>, _>>()?;
+            let mut lineage = self.data_lineage.clone();
+            lineage.retain_current_rows(&row_ids);
+            (frame.lazy(), lineage)
+        };
         self.push_undo_snapshot();
 
         self.log_operation(
@@ -388,26 +418,33 @@ impl TGADataset {
         );
 
         self.frame = frame;
+        self.data_lineage = lineage;
+        Ok(())
     }
     /// Фильтрация строк по маске
-    pub fn filter_by_mask(self, mask: Expr) -> Self {
+    pub fn filter_by_mask(self, mask: Expr) -> Result<Self, TGADomainError> {
         let mut dataset = self;
-        dataset.filter_by_mask_inplace(mask);
-        dataset
+        dataset.filter_by_mask_inplace(mask)?;
+        Ok(dataset)
     }
 
-    pub(crate) fn filter_by_mask_inplace(&mut self, mask: Expr) {
-        self.filter_rows_inplace(mask);
+    pub(crate) fn filter_by_mask_inplace(&mut self, mask: Expr) -> Result<(), TGADomainError> {
+        self.filter_rows_inplace(mask)
     }
     /// Handy helper: cut interval
     /// Обрезка данных вне заданного интервала
-    pub fn cut_interval(self, colmn: &str, from: f64, to: f64) -> Self {
+    pub fn cut_interval(self, colmn: &str, from: f64, to: f64) -> Result<Self, TGADomainError> {
         let mut dataset = self;
-        dataset.cut_interval_inplace(colmn, from, to);
-        dataset
+        dataset.cut_interval_inplace(colmn, from, to)?;
+        Ok(dataset)
     }
 
-    pub(crate) fn cut_interval_inplace(&mut self, colmn: &str, from: f64, to: f64) {
+    pub(crate) fn cut_interval_inplace(
+        &mut self,
+        colmn: &str,
+        from: f64,
+        to: f64,
+    ) -> Result<(), TGADomainError> {
         println!("\n column: {} ", colmn);
         let pred = (col(colmn).gt(lit(from)).and(col(colmn).lt(lit(to)))).not();
         self.filter_rows_with_operation(
@@ -415,7 +452,7 @@ impl TGADataset {
             "cut_interval",
             AffectedColumns::All,
             format!("Cut interval ({}, {}) from column {}", from, to, colmn),
-        );
+        )
     }
     /// Обрезка данных по времени вне заданного интервала
     pub fn cut_time_interval(self, from: f64, to: f64) -> Result<Self, TGADomainError> {
@@ -425,7 +462,7 @@ impl TGADataset {
             .clone()
             .ok_or(TGADomainError::TimeNotBound)?;
         println!("\n column: {} ", time_col);
-        Ok(self.cut_interval(&time_col, from, to))
+        self.cut_interval(&time_col, from, to)
     }
     /// Обрезка данных по температуре вне заданного интервала
     pub fn cut_temperature_interval(self, from: f64, to: f64) -> Result<Self, TGADomainError> {
@@ -435,7 +472,7 @@ impl TGADataset {
             .clone()
             .ok_or(TGADomainError::TemperatureNotBound)?;
         println!("\n column: {} ", temp_col);
-        Ok(self.cut_interval(&temp_col, from, to))
+        self.cut_interval(&temp_col, from, to)
     }
     /// Обрезка данных по массе вне заданного интервала
     pub fn cut_mass_interval(self, from: f64, to: f64) -> Result<Self, TGADomainError> {
@@ -445,7 +482,7 @@ impl TGADataset {
             .clone()
             .ok_or(TGADomainError::MassNotBound)?;
         println!("\n column: {} ", mass_col);
-        Ok(self.cut_interval(&mass_col, from, to))
+        self.cut_interval(&mass_col, from, to)
     }
     /// Обрезка данных до времени t_end
     /// Обрезка данных до времени t_start
@@ -458,7 +495,7 @@ impl TGADataset {
             .clone();
         println!("\n column: {} ", time_col);
 
-        Ok(self.filter_rows(col(&time_col).gt_eq(lit(t_start))))
+        self.filter_rows(col(&time_col).gt_eq(lit(t_start)))
     }
 
     pub fn cut_after_time(self, t_after: f64) -> Result<Self, TGADomainError> {
@@ -469,25 +506,35 @@ impl TGADataset {
             .ok_or(TGADomainError::TimeNotBound)?;
         println!("\n column: {} ", time_col);
 
-        Ok(self.filter_rows(col(&time_col).lt_eq(lit(t_after))))
+        self.filter_rows(col(&time_col).lt_eq(lit(t_after)))
     }
     /// trim edges
     /// Обрезка данных в заданном диапазоне
-    pub fn trim_range(self, column: &str, from: f64, to: f64) -> Self {
+    pub fn trim_range(self, column: &str, from: f64, to: f64) -> Result<Self, TGADomainError> {
         let mut dataset = self;
-        dataset.trim_range_inplace(column, from, to);
-        dataset
+        dataset.trim_range_inplace(column, from, to)?;
+        Ok(dataset)
     }
 
-    pub(crate) fn trim_range_inplace(&mut self, column: &str, from: f64, to: f64) {
+    pub(crate) fn trim_range_inplace(
+        &mut self,
+        column: &str,
+        from: f64,
+        to: f64,
+    ) -> Result<(), TGADomainError> {
         println!("\n column: {} ", column);
         self.filter_rows_inplace(
             // from ≤ x ≤ to
             col(column).gt_eq(lit(from)).and(col(column).lt_eq(lit(to))),
-        );
+        )
     }
     /// Removes rows inside the closed interval `[from, to]` and keeps the rest.
-    pub fn trim_range_inverse(self, column: &str, from: f64, to: f64) -> Self {
+    pub fn trim_range_inverse(
+        self,
+        column: &str,
+        from: f64,
+        to: f64,
+    ) -> Result<Self, TGADomainError> {
         println!("\n column: {} ", column);
         self.filter_rows(col(column).lt(lit(from)).or(col(column).gt(lit(to))))
     }
@@ -495,11 +542,13 @@ impl TGADataset {
     // points of the rate column is nill
     /// Обрезка краев данных
     pub fn trim_edges(mut self, left: usize, right: usize) -> Result<Self, TGADomainError> {
+        self.ensure_row_identity()?;
         let df = self.frame.clone().collect()?;
         let total = df.height();
         let length = total.saturating_sub(left.saturating_add(right));
         let sliced_df = df.slice(left as i64, length);
         let frame = sliced_df.lazy();
+        let lineage = self.lineage_for_frame(&frame)?;
         self.push_undo_snapshot();
 
         self.log_operation(
@@ -511,19 +560,25 @@ impl TGADataset {
         );
 
         self.frame = frame;
+        self.data_lineage = lineage;
         self.oneframeplot = None;
         Ok(self)
     }
 
     /// Обрезка краев с нулевыми значениями
     pub fn trim_null_edges(mut self) -> Result<Self, TGADomainError> {
+        self.ensure_row_identity()?;
         let start = Instant::now();
         let df = self.frame.clone().collect()?;
 
         let mut left = 0usize;
         let mut right = 0usize;
 
-        for col in df.columns() {
+        for col in df
+            .columns()
+            .iter()
+            .filter(|column| column.name().as_str() != ROW_ID_COLUMN)
+        {
             let s = col;
             let n = s.len();
             let mut l = 0;
@@ -547,10 +602,14 @@ impl TGADataset {
             )));
         }
 
-        self.push_undo_snapshot();
-        self.frame = self
+        let frame = self
             .frame
+            .clone()
             .slice(left as i64, df.height().saturating_sub(left + right) as u32);
+        let lineage = self.lineage_for_frame(&frame)?;
+        self.push_undo_snapshot();
+        self.frame = frame;
+        self.data_lineage = lineage;
 
         self.log_operation(
             "trim_null_edges",
@@ -568,6 +627,7 @@ impl TGADataset {
         mut self,
         cols_to_trim: &[&str],
     ) -> Result<Self, TGADomainError> {
+        self.ensure_row_identity()?;
         if cols_to_trim.is_empty() {
             return Err(TGADomainError::InvalidOperation(
                 "At least one column is required to trim null edges".into(),
@@ -605,10 +665,14 @@ impl TGADataset {
             )));
         }
 
-        self.push_undo_snapshot();
-        self.frame = self
+        let frame = self
             .frame
+            .clone()
             .slice(left as i64, df.height().saturating_sub(left + right) as u32);
+        let lineage = self.lineage_for_frame(&frame)?;
+        self.push_undo_snapshot();
+        self.frame = frame;
+        self.data_lineage = lineage;
 
         self.log_operation(
             "trim_null_edges_for_columns",
@@ -627,6 +691,11 @@ impl TGADataset {
     }
     /// Переименование колонки
     pub fn rename_column(mut self, old: &str, new: &str) -> Result<Self, TGADomainError> {
+        if old == ROW_ID_COLUMN || new == ROW_ID_COLUMN {
+            return Err(TGADomainError::InvalidOperation(
+                "The reserved row-identity column cannot be renamed".into(),
+            ));
+        }
         println!("\n column: {} ", old);
         println!("\n column: {} ", new);
         if old != new {
@@ -638,6 +707,7 @@ impl TGADataset {
         if old != new {
             self.schema.update_schema(old, new);
             self.schema.columns.remove(old);
+            self.data_lineage.rename_column(old, new);
         }
 
         self.log_operation(
@@ -655,6 +725,11 @@ impl TGADataset {
     /// If the column is currently bound as time, temperature, or mass, the corresponding binding is set to None.
     /// Удаление колонки
     pub fn drop_column(mut self, col_name: &str) -> Result<Self, TGADomainError> {
+        if col_name == ROW_ID_COLUMN {
+            return Err(TGADomainError::InvalidOperation(
+                "The reserved row-identity column cannot be dropped".into(),
+            ));
+        }
         println!("\n column: {} ", col_name);
         let exists_in_meta = self.schema.columns.contains_key(col_name);
         let exists_in_frame = self
@@ -677,6 +752,14 @@ impl TGADataset {
         self.frame = self.frame.select(remaining_cols);
 
         self.schema.drop_schema_record(col_name);
+        self.data_lineage.retain_columns(
+            &self
+                .schema
+                .columns
+                .keys()
+                .map(String::as_str)
+                .collect::<Vec<_>>(),
+        );
 
         self.log_operation(
             "drop_column",
@@ -728,6 +811,22 @@ impl TGADataset {
         for name in &unique_names {
             self.schema.drop_schema_record(name);
         }
+        self.data_lineage.retain_columns(
+            &self
+                .schema
+                .columns
+                .keys()
+                .map(String::as_str)
+                .collect::<Vec<_>>(),
+        );
+        self.data_lineage.retain_columns(
+            &self
+                .schema
+                .columns
+                .keys()
+                .map(String::as_str)
+                .collect::<Vec<_>>(),
+        );
         self.log_operation(
             "drop_columns",
             AffectedColumns::Specific(unique_names.clone()),
@@ -2027,6 +2126,7 @@ impl TGADataset {
     /// This keeps row alignment intact: every column follows the same row
     /// permutation, so the operation is safe for multi-column experiments.
     pub fn sort_by_bound_time_inplace(&mut self) -> Result<(), TGADomainError> {
+        self.ensure_row_identity()?;
         let time_col = self
             .schema
             .time
@@ -2198,7 +2298,12 @@ impl TGADataset {
         &self,
         n: usize,
     ) -> Result<Vec<Vec<f64>>, TGADomainError> {
-        let df = self.frame.clone().collect()?;
+        let public_columns = self.list_of_columns();
+        let public_projection = public_columns
+            .iter()
+            .map(|name| col(name.as_str()))
+            .collect::<Vec<_>>();
+        let df = self.frame.clone().select(public_projection).collect()?;
         let width = df.width();
         let height = df.height();
 

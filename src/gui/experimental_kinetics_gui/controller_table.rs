@@ -15,7 +15,7 @@
 
 use crate::Kinetics::experimental_kinetics::column_provenance::QualityReference;
 use crate::Kinetics::experimental_kinetics::experiment_series_main::{
-    ExperimentThermalMode, TGASeries,
+    AcquisitionMetadata, ExperimentThermalMode, SampleMass, SampleMassUnit, TGASeries,
 };
 use crate::Kinetics::experimental_kinetics::math::ndarray_statistics::{
     FilterQualityReport, filter_quality_from_arrays,
@@ -793,6 +793,13 @@ pub struct ColumnManagerState {
     comment_input: String,
     heating_rate_input: String,
     temperature_input: String,
+    measurement_date_input: String,
+    measurement_time_input: String,
+    sample_description_input: String,
+    sample_mass_input: String,
+    sample_mass_unit: SampleMassUnit,
+    instrument_input: String,
+    operator_input: String,
     /// Confirmation dialog state for experiment dropping
     confirm_drop_experiment: Option<String>,
     confirm_drop_columns: Vec<(String, String)>,
@@ -1743,6 +1750,9 @@ impl ColumnManagerState {
                     .clicked()
                 {
                     self.selected_experiment = self.table_experiment.clone();
+                    if let Some(experiment_id) = self.selected_experiment.clone() {
+                        self.load_metadata_draft(model, &experiment_id);
+                    }
                     self.metadata_window_open = true;
                     ui.close();
                 }
@@ -3464,6 +3474,43 @@ impl ColumnManagerState {
     }
 
     /// Renders metadata editor window
+    fn load_metadata_draft(&mut self, model: &PlotModel, experiment_id: &str) {
+        let Ok(experiment) = model.series.get_experiment_by_id(experiment_id) else {
+            return;
+        };
+        self.comment_input = experiment.meta.comment.clone().unwrap_or_default();
+        self.heating_rate_input = experiment
+            .meta
+            .heating_rate
+            .map(|value| value.to_string())
+            .unwrap_or_default();
+        self.temperature_input = experiment
+            .meta
+            .isothermal_temperature
+            .map(|value| value.to_string())
+            .unwrap_or_default();
+        let acquisition = &experiment.meta.acquisition;
+        self.measurement_date_input = acquisition
+            .measurement_date
+            .map(|date| date.format("%Y-%m-%d").to_string())
+            .unwrap_or_default();
+        self.measurement_time_input = acquisition
+            .measurement_time
+            .map(|time| time.format("%H:%M:%S").to_string())
+            .unwrap_or_default();
+        self.sample_description_input = acquisition.sample_description.clone().unwrap_or_default();
+        self.sample_mass_input = acquisition
+            .initial_sample_mass
+            .map(|mass| mass.value.to_string())
+            .unwrap_or_default();
+        self.sample_mass_unit = acquisition
+            .initial_sample_mass
+            .map(|mass| mass.unit)
+            .unwrap_or_default();
+        self.instrument_input = acquisition.instrument.clone().unwrap_or_default();
+        self.operator_input = acquisition.operator.clone().unwrap_or_default();
+    }
+
     fn show_metadata_window(&mut self, ctx: &egui::Context, model: &mut PlotModel) {
         if !self.metadata_window_open {
             return;
@@ -3472,11 +3519,12 @@ impl ColumnManagerState {
         egui::Window::new("Edit Metadata")
             .open(&mut self.metadata_window_open.clone())
             .resizable(true)
-            .default_size([400.0, 300.0])
+            .vscroll(true)
+            .default_size([500.0, 620.0])
             .show(ctx, |ui| {
                 let experiments = model.list_of_experiments();
 
-                egui::ComboBox::from_label("Select Experiment")
+                let selection_changed = egui::ComboBox::from_label("Select Experiment")
                     .selected_text(self.selected_experiment.as_deref().unwrap_or("None"))
                     .show_ui(ui, |ui| {
                         for exp_id in &experiments {
@@ -3486,27 +3534,74 @@ impl ColumnManagerState {
                                 exp_id,
                             );
                         }
-                    });
+                    })
+                    .response
+                    .changed();
+                if selection_changed {
+                    if let Some(experiment_id) = self.selected_experiment.clone() {
+                        self.load_metadata_draft(model, &experiment_id);
+                    }
+                }
 
                 ui.separator();
 
                 let comment_label = ui.label("Comment:").on_hover_text(
-                    "Optional experiment note. Leave blank to keep the current comment.",
+                    "Optional experiment note. A blank value clears the existing note.",
                 );
                 ui.text_edit_multiline(&mut self.comment_input)
                     .labelled_by(comment_label.id);
 
-                let rate_label = ui.label("Heating Rate (K/min):").on_hover_text(
-                    "Optional numeric metadata in K/min; leave blank to keep the current value.",
-                );
+                let rate_label = ui
+                    .label("Heating Rate (K/min):")
+                    .on_hover_text("Optional numeric metadata in K/min. A blank value clears it.");
                 ui.text_edit_singleline(&mut self.heating_rate_input)
                     .labelled_by(rate_label.id);
 
-                let temperature_label = ui.label("Temperature (K):").on_hover_text(
-                    "Optional numeric metadata in K; leave blank to keep the current value.",
-                );
+                let temperature_label = ui
+                    .label("Temperature (K):")
+                    .on_hover_text("Optional numeric metadata in K. A blank value clears it.");
                 ui.text_edit_singleline(&mut self.temperature_input)
                     .labelled_by(temperature_label.id);
+
+                ui.separator();
+                ui.heading("Acquisition details");
+                let label = ui.label("Measurement date (YYYY-MM-DD):");
+                ui.text_edit_singleline(&mut self.measurement_date_input)
+                    .labelled_by(label.id);
+                let label = ui.label("Measurement time (HH:MM:SS):");
+                ui.text_edit_singleline(&mut self.measurement_time_input)
+                    .labelled_by(label.id);
+                let label = ui.label("Sample description:");
+                ui.text_edit_singleline(&mut self.sample_description_input)
+                    .labelled_by(label.id);
+                ui.horizontal(|ui| {
+                    let label = ui.label("Initial sample mass:");
+                    ui.text_edit_singleline(&mut self.sample_mass_input)
+                        .labelled_by(label.id);
+                    egui::ComboBox::from_label("Sample mass unit")
+                        .selected_text(match self.sample_mass_unit {
+                            SampleMassUnit::Gram => "g",
+                            SampleMassUnit::Milligram => "mg",
+                        })
+                        .show_ui(ui, |ui| {
+                            ui.selectable_value(
+                                &mut self.sample_mass_unit,
+                                SampleMassUnit::Gram,
+                                "g",
+                            );
+                            ui.selectable_value(
+                                &mut self.sample_mass_unit,
+                                SampleMassUnit::Milligram,
+                                "mg",
+                            );
+                        });
+                });
+                let label = ui.label("Instrument name / inventory number:");
+                ui.text_edit_singleline(&mut self.instrument_input)
+                    .labelled_by(label.id);
+                let label = ui.label("Operator:");
+                ui.text_edit_singleline(&mut self.operator_input)
+                    .labelled_by(label.id);
 
                 ui.separator();
 
@@ -3524,6 +3619,13 @@ impl ColumnManagerState {
                             &self.comment_input,
                             &self.heating_rate_input,
                             &self.temperature_input,
+                            &self.measurement_date_input,
+                            &self.measurement_time_input,
+                            &self.sample_description_input,
+                            &self.sample_mass_input,
+                            self.sample_mass_unit,
+                            &self.instrument_input,
+                            &self.operator_input,
                         ) {
                             Ok(()) => {
                                 self.set_message(
@@ -3565,6 +3667,13 @@ fn apply_metadata_draft(
     comment: &str,
     heating_rate_input: &str,
     temperature_input: &str,
+    measurement_date_input: &str,
+    measurement_time_input: &str,
+    sample_description_input: &str,
+    sample_mass_input: &str,
+    sample_mass_unit: SampleMassUnit,
+    instrument_input: &str,
+    operator_input: &str,
 ) -> Result<(), String> {
     // Parse the complete draft before touching the experiment, then commit once.
     let heating_rate = parse_optional_finite_positive(heating_rate_input, "Heating rate")?;
@@ -3572,32 +3681,77 @@ fn apply_metadata_draft(
     if heating_rate.is_some() && temperature.is_some() {
         return Err("Set either heating rate or isothermal temperature, not both".to_string());
     }
+    let measurement_date = if measurement_date_input.trim().is_empty() {
+        None
+    } else {
+        Some(
+            chrono::NaiveDate::parse_from_str(measurement_date_input.trim(), "%Y-%m-%d")
+                .map_err(|_| "Measurement date must use YYYY-MM-DD format")?,
+        )
+    };
+    let measurement_time = if measurement_time_input.trim().is_empty() {
+        None
+    } else {
+        Some(
+            ["%H:%M:%S%.f", "%H:%M"]
+                .into_iter()
+                .find_map(|format| {
+                    chrono::NaiveTime::parse_from_str(measurement_time_input.trim(), format).ok()
+                })
+                .ok_or("Measurement time must use HH:MM or HH:MM:SS format")?,
+        )
+    };
+    let initial_sample_mass = if sample_mass_input.trim().is_empty() {
+        None
+    } else {
+        let value = parse_optional_finite_positive(sample_mass_input, "Initial sample mass")?
+            .ok_or_else(|| "Initial sample mass is required".to_string())?;
+        Some(
+            SampleMass {
+                value,
+                unit: sample_mass_unit,
+            }
+            .validate()
+            .map_err(|error| error.to_string())?,
+        )
+    };
+    let acquisition = AcquisitionMetadata {
+        measurement_date,
+        measurement_time,
+        sample_description: optional_metadata_value(sample_description_input),
+        initial_sample_mass,
+        instrument: optional_metadata_value(instrument_input),
+        operator: optional_metadata_value(operator_input),
+    };
 
     series
         .try_mutate_by_id(experiment_id, |experiment| {
-            if !comment.trim().is_empty() {
-                experiment.meta.comment = Some(comment.trim().to_string());
-            }
-            if let Some(rate) = heating_rate {
-                experiment.meta.heating_rate = Some(rate);
+            experiment.meta.comment = optional_metadata_value(comment);
+            experiment.meta.heating_rate = heating_rate;
+            experiment.meta.isothermal_temperature = temperature;
+            experiment.meta.acquisition = acquisition;
+            if heating_rate.is_some() {
                 experiment.meta.thermal_mode = ExperimentThermalMode::NonIsothermal;
-                experiment.meta.isothermal_temperature = None;
-            }
-            if let Some(temperature) = temperature {
-                experiment.meta.isothermal_temperature = Some(temperature);
+            } else if temperature.is_some() {
                 experiment.meta.thermal_mode = ExperimentThermalMode::Isothermal;
-                experiment.meta.heating_rate = None;
+            } else {
+                experiment.meta.thermal_mode = ExperimentThermalMode::Unspecified;
             }
             Ok(())
         })
         .map_err(|error| error.to_string())
 }
 
+fn optional_metadata_value(input: &str) -> Option<String> {
+    let trimmed = input.trim();
+    (!trimmed.is_empty()).then(|| trimmed.to_string())
+}
+
 #[cfg(test)]
 mod metadata_input_tests {
     use super::{apply_metadata_draft, parse_optional_finite_positive};
     use crate::Kinetics::experimental_kinetics::experiment_series_main::{
-        ExperimentMeta, ExperimentThermalMode, TGAExperiment, TGASeries,
+        ExperimentMeta, ExperimentThermalMode, SampleMassUnit, TGAExperiment, TGASeries,
     };
     use crate::Kinetics::experimental_kinetics::testing_mod::VirtualTGA;
     use crate::gui::experimental_kinetics_gui::model::PlotModel;
@@ -3629,6 +3783,7 @@ mod metadata_input_tests {
                     isothermal_temperature: None,
                     thermal_mode: ExperimentThermalMode::NonIsothermal,
                     comment: Some("keep me".into()),
+                    acquisition: experiment.meta.acquisition.clone(),
                 };
                 Ok(())
             })
@@ -3659,7 +3814,21 @@ mod metadata_input_tests {
         let mut series = series_with_metadata();
         let before = series.get_experiment_by_id("meta").unwrap().meta.clone();
 
-        let error = apply_metadata_draft(&mut series, "meta", "changed", "5", "NaN").unwrap_err();
+        let error = apply_metadata_draft(
+            &mut series,
+            "meta",
+            "changed",
+            "5",
+            "NaN",
+            "",
+            "",
+            "",
+            "",
+            SampleMassUnit::Gram,
+            "",
+            "",
+        )
+        .unwrap_err();
 
         assert!(error.contains("finite and greater than zero"));
         let after = &series.get_experiment_by_id("meta").unwrap().meta;
@@ -3668,18 +3837,63 @@ mod metadata_input_tests {
         assert_eq!(after.isothermal_temperature, before.isothermal_temperature);
         assert_eq!(after.thermal_mode, before.thermal_mode);
         assert_eq!(after.comment, before.comment);
+        assert_eq!(after.acquisition, before.acquisition);
     }
 
     #[test]
     fn valid_metadata_draft_commits_mode_and_comment_together() {
         let mut series = series_with_metadata();
-        apply_metadata_draft(&mut series, "meta", "  updated  ", "", "523.15").unwrap();
+        apply_metadata_draft(
+            &mut series,
+            "meta",
+            "  updated  ",
+            "",
+            "523.15",
+            "",
+            "",
+            "",
+            "",
+            SampleMassUnit::Gram,
+            "",
+            "",
+        )
+        .unwrap();
 
         let meta = &series.get_experiment_by_id("meta").unwrap().meta;
         assert_eq!(meta.comment.as_deref(), Some("updated"));
         assert_eq!(meta.thermal_mode, ExperimentThermalMode::Isothermal);
         assert_eq!(meta.isothermal_temperature, Some(523.15));
         assert!(meta.heating_rate.is_none());
+    }
+
+    #[test]
+    fn invalid_acquisition_draft_does_not_partially_update_metadata() {
+        let mut series = series_with_metadata();
+        let before = series.get_experiment_by_id("meta").unwrap().meta.clone();
+
+        let error = apply_metadata_draft(
+            &mut series,
+            "meta",
+            "changed",
+            "",
+            "523.15",
+            "2026-12-01",
+            "09:30",
+            "changed sample",
+            "NaN",
+            SampleMassUnit::Milligram,
+            "changed instrument",
+            "changed operator",
+        )
+        .unwrap_err();
+
+        assert!(error.contains("Initial sample mass"));
+        let after = &series.get_experiment_by_id("meta").unwrap().meta;
+        assert_eq!(after.comment, before.comment);
+        assert_eq!(after.heating_rate, before.heating_rate);
+        assert_eq!(after.isothermal_temperature, before.isothermal_temperature);
+        assert_eq!(after.thermal_mode, before.thermal_mode);
+        assert_eq!(after.acquisition, before.acquisition);
     }
 
     #[test]
@@ -3741,6 +3955,13 @@ mod metadata_input_tests {
         manager.selected_experiment = Some("meta".into());
         manager.comment_input = "updated from GUI".into();
         manager.temperature_input = "523.15".into();
+        manager.measurement_date_input = "2026-12-01".into();
+        manager.measurement_time_input = "09:30".into();
+        manager.sample_description_input = "powder batch B".into();
+        manager.sample_mass_input = "15.2".into();
+        manager.sample_mass_unit = SampleMassUnit::Milligram;
+        manager.instrument_input = "TGA-04 / INV-882".into();
+        manager.operator_input = "A. User".into();
         let mut harness = Harness::new_ui_state(
             |ui, state: &mut MetadataUiState| {
                 state
@@ -3764,6 +3985,28 @@ mod metadata_input_tests {
         assert_eq!(meta.thermal_mode, ExperimentThermalMode::Isothermal);
         assert_eq!(meta.isothermal_temperature, Some(523.15));
         assert!(meta.heating_rate.is_none());
+        assert_eq!(
+            meta.acquisition.measurement_date,
+            Some(chrono::NaiveDate::from_ymd_opt(2026, 12, 1).unwrap())
+        );
+        assert_eq!(
+            meta.acquisition.measurement_time,
+            Some(chrono::NaiveTime::from_hms_opt(9, 30, 0).unwrap())
+        );
+        assert_eq!(
+            meta.acquisition.sample_description.as_deref(),
+            Some("powder batch B")
+        );
+        assert_eq!(meta.acquisition.initial_sample_mass.unwrap().value, 15.2);
+        assert_eq!(
+            meta.acquisition.initial_sample_mass.unwrap().unit,
+            SampleMassUnit::Milligram
+        );
+        assert_eq!(
+            meta.acquisition.instrument.as_deref(),
+            Some("TGA-04 / INV-882")
+        );
+        assert_eq!(meta.acquisition.operator.as_deref(), Some("A. User"));
         assert!(
             state
                 .manager

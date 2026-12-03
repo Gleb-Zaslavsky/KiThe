@@ -207,6 +207,12 @@ impl PlotApp {
             self.test_options
                 .show_settings_window(ui.ctx(), &mut self.model);
         }
+        self.test_options.show_catalog_window_with_plot_editor(
+            ui.ctx(),
+            &mut self.model,
+            &mut self.new_experiment_dialog,
+            Some(&mut self.kithe_plot_window),
+        );
         // Show help window if open (managed inside TestOptions)
         self.test_options.open_requested_contextual_help(ui.ctx());
         self.test_options.show_help_window_ui(ui.ctx());

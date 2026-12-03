@@ -17,6 +17,7 @@ pub fn solution_to_experiment(sol: IVPSolution, heating_rate: f64, id: &str) -> 
             isothermal_temperature: None,
             thermal_mode: ExperimentThermalMode::NonIsothermal,
             comment: None,
+            acquisition: Default::default(),
         },
 
         time: sol.time,
@@ -108,6 +109,7 @@ fn test_conversion_grid_build() {
                 isothermal_temperature: None,
                 thermal_mode: ExperimentThermalMode::NonIsothermal,
                 comment: None,
+                acquisition: Default::default(),
             },
             time,
             temperature,

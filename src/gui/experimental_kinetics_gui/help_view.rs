@@ -804,6 +804,44 @@ mod workflow_help_tests {
     }
 
     #[test]
+    fn catalog_help_documents_typed_metadata_as_source_of_truth() {
+        for (
+            language,
+            canonical_text,
+            mismatch_text,
+            note_text,
+            dataset_only_text,
+            checked_id_text,
+        ) in [
+            (
+                HelpLanguage::Eng,
+                "The card is a searchable projection, not a second place to edit acquisition facts",
+                "A mismatch rejects publication",
+                "catalog-only note",
+                "A dataset-only typed CSV contains column/binding metadata and the experiment ID",
+                "only its ID can be checked",
+            ),
+            (
+                HelpLanguage::Rus,
+                "поисковое представление типизированного эксперимента",
+                "Если эти поля в карточке каталога и typed CSV расходятся",
+                "заметка, относящиеся к каталогу",
+                "Отдельный dataset-only typed CSV содержит метаданные колонок и ID опыта",
+                "для такого файла каталог может сверить только ID",
+            ),
+        ] {
+            let mut options = TestOptions::new();
+            options.help_lang = language;
+            options.reload_help().unwrap();
+            assert!(options.parsed_help.raw_markdown.contains(canonical_text));
+            assert!(options.parsed_help.raw_markdown.contains(mismatch_text));
+            assert!(options.parsed_help.raw_markdown.contains(note_text));
+            assert!(options.parsed_help.raw_markdown.contains(dataset_only_text));
+            assert!(options.parsed_help.raw_markdown.contains(checked_id_text));
+        }
+    }
+
+    #[test]
     fn advanced_workflow_articles_explain_fit_pipeline_and_column_manager_contracts() {
         for language in [HelpLanguage::Eng, HelpLanguage::Rus] {
             let mut options = TestOptions::new();

@@ -21,7 +21,7 @@ use polars::prelude::{
     Column, CsvWriter, DataFrame, DataType, IntoLazy, NamedFrom, SerWriter, Series,
 };
 use std::collections::HashMap;
-use std::io::Write;
+use std::io::{BufRead, BufReader, Write};
 use std::path::Path;
 
 #[path = "experiment_series_core.rs"]
@@ -161,6 +161,79 @@ pub struct ExperimentMeta {
 
     /// Free-form user comment
     pub comment: Option<String>,
+
+    /// Acquisition and sample details belong to the typed experiment document,
+    /// not to the catalog's searchable summary.
+    pub acquisition: AcquisitionMetadata,
+}
+
+fn read_experiment_identity(path: &Path) -> Result<Option<String>, TGADomainError> {
+    let file = std::fs::File::open(path).map_err(|error| {
+        TGADomainError::InvalidOperation(format!("Cannot read typed CSV identity: {error}"))
+    })?;
+    let mut identity = None;
+    for line in BufReader::new(file).lines() {
+        let line = line.map_err(|error| {
+            TGADomainError::InvalidOperation(format!("Cannot read typed CSV identity: {error}"))
+        })?;
+        let Some(value) = line.strip_prefix("# Experiment identity: ") else {
+            if !line.starts_with('#') {
+                break;
+            }
+            continue;
+        };
+        if identity.is_some() || uuid::Uuid::parse_str(value).is_err() {
+            return Err(TGADomainError::InvalidOperation(
+                "Typed CSV contains a duplicate or invalid experiment identity".into(),
+            ));
+        }
+        identity = Some(value.to_string());
+    }
+    Ok(identity)
+}
+
+/// Optional information recorded when an experiment is measured.
+#[derive(Clone, Debug, Default, PartialEq)]
+pub struct AcquisitionMetadata {
+    pub measurement_date: Option<chrono::NaiveDate>,
+    pub measurement_time: Option<chrono::NaiveTime>,
+    pub sample_description: Option<String>,
+    pub initial_sample_mass: Option<SampleMass>,
+    /// Instrument name and/or inventory number, without imposing a vendor schema.
+    pub instrument: Option<String>,
+    pub operator: Option<String>,
+}
+
+/// Sample mass keeps the unit entered by the user; calculations can request grams.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct SampleMass {
+    pub value: f64,
+    pub unit: SampleMassUnit,
+}
+
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum SampleMassUnit {
+    #[default]
+    Gram,
+    Milligram,
+}
+
+impl SampleMass {
+    pub fn validate(self) -> Result<Self, TGADomainError> {
+        if !self.value.is_finite() || self.value <= 0.0 {
+            return Err(TGADomainError::InvalidOperation(
+                "Initial sample mass must be a finite positive value".to_string(),
+            ));
+        }
+        Ok(self)
+    }
+
+    pub fn in_grams(self) -> f64 {
+        match self.unit {
+            SampleMassUnit::Gram => self.value,
+            SampleMassUnit::Milligram => self.value / 1000.0,
+        }
+    }
 }
 
 /// Thermal regime is independent of whether an instrument temperature column
@@ -185,6 +258,7 @@ impl ExperimentMeta {
             isothermal_temperature: None,
             thermal_mode: ExperimentThermalMode::Unspecified,
             comment: None,
+            acquisition: AcquisitionMetadata::default(),
         }
     }
 
@@ -331,10 +405,14 @@ impl TGAExperiment {
     /// to dataset and engine modules in experimental kinetics.
     pub fn from_csv_with_units(path: &Path) -> Result<Self, TGADomainError> {
         let dataset = TGADataset::from_csv_with_units(path)?;
-        Ok(Self {
+        let mut experiment = Self {
             dataset,
             meta: ExperimentMeta::new(),
-        })
+        };
+        if let Some(identity) = read_experiment_identity(path)? {
+            experiment.meta.identity = identity;
+        }
+        Ok(experiment)
     }
 
     /// from_csv_universal API method in the experiment/series facade.
@@ -342,16 +420,21 @@ impl TGAExperiment {
     /// to dataset and engine modules in experimental kinetics.
     pub fn from_csv_universal(path: &Path) -> Result<Self, TGADomainError> {
         let dataset = TGADataset::from_csv_universal(path)?;
-        Ok(Self {
+        let mut experiment = Self {
             dataset,
             meta: ExperimentMeta::new(),
-        })
+        };
+        if let Some(identity) = read_experiment_identity(path)? {
+            experiment.meta.identity = identity;
+        }
+        Ok(experiment)
     }
     /// to_csv_with_units API method in the experiment/series facade.
     /// It keeps call-sites ergonomic while delegating core logic
     /// to dataset and engine modules in experimental kinetics.
     pub fn to_csv_with_units(&self, path: &Path) -> Result<(), TGADomainError> {
-        self.dataset.to_csv_with_units(path)?;
+        self.dataset
+            .to_csv_with_units_and_identity(path, Some(self.meta.identity()))?;
         Ok(())
     }
 
@@ -363,7 +446,11 @@ impl TGAExperiment {
         path: &Path,
         columns: &[&str],
     ) -> Result<(), TGADomainError> {
-        self.dataset.to_csv_with_units_selected(path, columns)?;
+        self.dataset.to_csv_with_units_selected_and_identity(
+            path,
+            columns,
+            Some(self.meta.identity()),
+        )?;
         Ok(())
     }
     tgaexperiment_forward_result! {
@@ -384,10 +471,10 @@ impl TGAExperiment {
     }
 
     tgaexperiment_forward_self! {
-        pub fn filter_rows(self, predicate: polars::prelude::Expr) -> Self => filter_rows;
-        pub fn filter_by_mask(self, mask: polars::prelude::Expr) -> Self => filter_by_mask;
-        pub fn cut_interval(self, colmn: &str, from: f64, to: f64) -> Self => cut_interval;
-        pub fn trim_range(self, column: &str, from: f64, to: f64) -> Self => trim_range;
+        pub fn filter_rows(self, predicate: polars::prelude::Expr) -> Result<Self, TGADomainError> => filter_rows;
+        pub fn filter_by_mask(self, mask: polars::prelude::Expr) -> Result<Self, TGADomainError> => filter_by_mask;
+        pub fn cut_interval(self, colmn: &str, from: f64, to: f64) -> Result<Self, TGADomainError> => cut_interval;
+        pub fn trim_range(self, column: &str, from: f64, to: f64) -> Result<Self, TGADomainError> => trim_range;
     }
 
     tgaexperiment_forward_result! {
@@ -478,6 +565,7 @@ impl TGAExperiment {
 /// It groups domain data and exposes a stable facade over
 /// dataset-level processing modules used throughout KiThe.
 pub struct TGASeries {
+    identity: String,
     experiments: Vec<TGAExperiment>,
     exp_map: HashMap<String, usize>,
     data_revision: u64,
@@ -500,6 +588,15 @@ impl CalibrationSnapshot {
 }
 
 impl TGASeries {
+    /// Stable identity preserved by typed-series serialization and catalog registration.
+    pub fn identity(&self) -> &str {
+        &self.identity
+    }
+
+    pub(crate) fn restore_identity(&mut self, identity: String) {
+        self.identity = identity;
+    }
+
     pub fn analysis_results(&self) -> &super::analysis_results::AnalysisResultCatalog {
         &self.analysis_results
     }
@@ -857,7 +954,7 @@ impl TGASeries {
         predicate: polars::prelude::Expr,
     ) -> Result<(), TGADomainError> {
         self.try_mutate_by_id_in_place(id, |exp| {
-            exp.dataset.filter_rows_inplace(predicate);
+            exp.dataset.filter_rows_inplace(predicate)?;
             Ok(())
         })
     }
@@ -897,7 +994,7 @@ impl TGASeries {
         mask: polars::prelude::Expr,
     ) -> Result<(), TGADomainError> {
         self.try_mutate_by_id_in_place(id, |exp| {
-            exp.dataset.filter_by_mask_inplace(mask);
+            exp.dataset.filter_by_mask_inplace(mask)?;
             Ok(())
         })
     }
@@ -913,7 +1010,7 @@ impl TGASeries {
         to: f64,
     ) -> Result<(), TGADomainError> {
         self.try_mutate_by_id_in_place(id, |exp| {
-            exp.dataset.cut_interval_inplace(colmn, from, to);
+            exp.dataset.cut_interval_inplace(colmn, from, to)?;
             Ok(())
         })
     }
@@ -972,7 +1069,7 @@ impl TGASeries {
         to: f64,
     ) -> Result<(), TGADomainError> {
         self.try_mutate_by_id_in_place(id, |exp| {
-            exp.dataset.trim_range_inplace(column, from, to);
+            exp.dataset.trim_range_inplace(column, from, to)?;
             Ok(())
         })
     }

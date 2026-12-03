@@ -4,13 +4,15 @@
 #![allow(non_snake_case)]
 use crate::Kinetics::experimental_kinetics::exp_engine_api::XY;
 use crate::Kinetics::experimental_kinetics::experiment_series_main::{
-    ExperimentMeta, ExperimentThermalMode, TGAExperiment, TGASeries,
+    AcquisitionMetadata, ExperimentMeta, ExperimentThermalMode, SampleMass, SampleMassUnit,
+    TGAExperiment, TGASeries,
 };
 use crate::Kinetics::experimental_kinetics::one_experiment_dataset::{
     ColumnNature, TGADataset, TGADomainError, Unit,
 };
 use crate::gui::experimental_kinetics_gui::model::PlotModel;
 use crate::gui::experimental_kinetics_gui::model::TGAGUIError;
+use crate::gui::experimental_kinetics_gui::settings::Settings;
 
 use crate::gui::experimental_kinetics_gui::controller_filters::Mathematics;
 use crate::gui::experimental_kinetics_gui::controller_golden_pipeline::GoldenPipelineDialogState;
@@ -159,7 +161,13 @@ impl TopDropDownMenues {
                 "F2",
                 requested_menu == Some(TopMenuShortcut::File),
                 |ui| {
-                    FileManager::show(ui, model, new_experiment_dialog, kithe_plot_window);
+                    FileManager::show(
+                        ui,
+                        model,
+                        new_experiment_dialog,
+                        test_options,
+                        kithe_plot_window,
+                    );
                 },
             );
 
@@ -247,6 +255,7 @@ impl FileManager {
         ui: &mut egui::Ui,
         model: &mut PlotModel,
         new_experiment_dialog: &mut NewExperimentDialogState,
+        test_options: &mut TestOptions,
         kithe_plot_window: &mut KiThePlotWindowState,
     ) {
         if ui
@@ -263,7 +272,7 @@ impl FileManager {
             )
             .clicked()
         {
-            new_experiment_dialog.choose_import_file();
+            new_experiment_dialog.choose_import_file(model);
         }
         if ui.button("Append to experiment")
             .on_hover_text("Import a continuation, preview its time alignment, then append it or replace the selected experiment.")
@@ -336,6 +345,17 @@ impl FileManager {
         {
             Self::save_as_image(ui.ctx(), model, kithe_plot_window);
         }
+        ui.separator();
+        ui.menu_button("Catalog...", |ui| {
+            if ui.button("Register Current Series...").clicked() {
+                test_options.open_catalog_window();
+                ui.close();
+            }
+            if ui.button("Browse Local Catalog...").clicked() {
+                test_options.open_catalog_browser();
+                ui.close();
+            }
+        });
     }
 
     fn save_as_image(
@@ -1157,6 +1177,68 @@ enum ImportFileFormat {
     TypedSeries,
 }
 
+fn parse_optional_measurement_date(input: &str) -> Result<Option<chrono::NaiveDate>, String> {
+    let value = input.trim();
+    if value.is_empty() {
+        return Ok(None);
+    }
+    chrono::NaiveDate::parse_from_str(value, "%Y-%m-%d")
+        .map(Some)
+        .map_err(|_| "Measurement date must use YYYY-MM-DD format".to_string())
+}
+
+fn parse_optional_measurement_time(input: &str) -> Result<Option<chrono::NaiveTime>, String> {
+    let value = input.trim();
+    if value.is_empty() {
+        return Ok(None);
+    }
+    ["%H:%M:%S%.f", "%H:%M"]
+        .into_iter()
+        .find_map(|format| chrono::NaiveTime::parse_from_str(value, format).ok())
+        .map(Some)
+        .ok_or_else(|| "Measurement time must use HH:MM or HH:MM:SS format".to_string())
+}
+
+fn parse_acquisition_metadata(
+    date: &str,
+    time: &str,
+    sample_description: &str,
+    sample_mass: &str,
+    sample_mass_unit: SampleMassUnit,
+    instrument: &str,
+    operator: &str,
+) -> Result<AcquisitionMetadata, String> {
+    let initial_sample_mass = if sample_mass.trim().is_empty() {
+        None
+    } else {
+        let value = sample_mass
+            .trim()
+            .parse::<f64>()
+            .map_err(|_| "Initial sample mass must be a number".to_string())?;
+        Some(
+            SampleMass {
+                value,
+                unit: sample_mass_unit,
+            }
+            .validate()
+            .map_err(|error| error.to_string())?,
+        )
+    };
+    Ok(AcquisitionMetadata {
+        measurement_date: parse_optional_measurement_date(date)?,
+        measurement_time: parse_optional_measurement_time(time)?,
+        sample_description: optional_metadata_text(sample_description),
+        initial_sample_mass,
+        instrument: optional_metadata_text(instrument),
+        operator: optional_metadata_text(operator),
+    })
+}
+
+fn optional_metadata_text(input: &str) -> Option<String> {
+    let value = input.trim();
+    (!value.is_empty()).then(|| value.to_string())
+}
+
 fn detect_import_file_format(path: &Path) -> Result<ImportFileFormat, String> {
     let file = File::open(path).map_err(|error| format!("Could not read file: {error}"))?;
     let lines = BufReader::new(file)
@@ -1215,6 +1297,13 @@ pub struct NewExperimentDialogState {
     unsaved_changes_open: bool,
     heating_rate_input: String,
     isothermal_temp_input: String,
+    measurement_date_input: String,
+    measurement_time_input: String,
+    sample_description_input: String,
+    sample_mass_input: String,
+    sample_mass_unit: SampleMassUnit,
+    instrument_input: String,
+    operator_input: String,
     thermal_mode: ExperimentThermalMode,
     use_measured_temperature_mean: bool,
     bind_mass_input: String,
@@ -1303,6 +1392,13 @@ impl NewExperimentDialogState {
             unsaved_changes_open: false,
             heating_rate_input: String::new(),
             isothermal_temp_input: String::new(),
+            measurement_date_input: String::new(),
+            measurement_time_input: String::new(),
+            sample_description_input: String::new(),
+            sample_mass_input: String::new(),
+            sample_mass_unit: SampleMassUnit::Gram,
+            instrument_input: String::new(),
+            operator_input: String::new(),
             thermal_mode: ExperimentThermalMode::Unspecified,
             use_measured_temperature_mean: false,
             bind_mass_input: String::new(),
@@ -1734,6 +1830,45 @@ impl NewExperimentDialogState {
         Ok(imported_ids)
     }
 
+    pub(crate) fn open_typed_document_from_catalog(
+        &mut self,
+        model: &mut PlotModel,
+        path: &Path,
+    ) -> Result<(), String> {
+        match detect_import_file_format(path)? {
+            ImportFileFormat::TypedSeries => self.request_open_typed_series(model, path),
+            ImportFileFormat::TypedDataset => {
+                self.set_import_file(path.to_path_buf());
+                self.open_import_dialog();
+                self.apply_acquisition_defaults(&model.settings);
+            }
+            ImportFileFormat::Raw => {
+                return Err(
+                    "The selected catalog attachment is a raw file, not a typed KiThe document."
+                        .into(),
+                );
+            }
+        }
+        Ok(())
+    }
+
+    pub(crate) fn import_raw_file_from_catalog(
+        &mut self,
+        model: &PlotModel,
+        path: &Path,
+    ) -> Result<(), String> {
+        let format = detect_import_file_format(path)?;
+        if format != ImportFileFormat::Raw {
+            return Err(format!(
+                "The selected catalog item is not a raw instrument file (detected {format:?})."
+            ));
+        }
+        self.set_import_file(path.to_path_buf());
+        self.open_import_dialog();
+        self.apply_acquisition_defaults(&model.settings);
+        Ok(())
+    }
+
     fn request_open_typed_series(&mut self, model: &mut PlotModel, path: &Path) {
         if self.is_document_dirty(model) {
             self.pending_open_series = Some(path.to_path_buf());
@@ -1944,6 +2079,41 @@ impl NewExperimentDialogState {
                                 let comment = self.meta.comment.get_or_insert_with(String::new);
                                 let input = ui.text_edit_multiline(comment);
                                 let _ = input.labelled_by(label.id);
+
+                                if self.import_file_format == Some(ImportFileFormat::Raw) {
+                                    ui.separator();
+                                    ui.heading("Acquisition details");
+                                    ui.label("All fields are optional. Values are stored with the experiment, not inferred from the file name.");
+                                    let label = ui.label("Measurement date (YYYY-MM-DD):");
+                                    let input = ui.text_edit_singleline(&mut self.measurement_date_input);
+                                    let _ = input.labelled_by(label.id);
+                                    let label = ui.label("Measurement time (HH:MM[:SS]):");
+                                    let input = ui.text_edit_singleline(&mut self.measurement_time_input);
+                                    let _ = input.labelled_by(label.id);
+                                    let label = ui.label("Sample description:");
+                                    let input = ui.text_edit_singleline(&mut self.sample_description_input);
+                                    let _ = input.labelled_by(label.id);
+                                    ui.horizontal(|ui| {
+                                        let label = ui.label("Initial sample mass:");
+                                        let input = ui.text_edit_singleline(&mut self.sample_mass_input);
+                                        let _ = input.labelled_by(label.id);
+                                        egui::ComboBox::from_label("Sample mass unit")
+                                            .selected_text(match self.sample_mass_unit {
+                                                SampleMassUnit::Gram => "g",
+                                                SampleMassUnit::Milligram => "mg",
+                                            })
+                                            .show_ui(ui, |ui| {
+                                                ui.selectable_value(&mut self.sample_mass_unit, SampleMassUnit::Gram, "g");
+                                                ui.selectable_value(&mut self.sample_mass_unit, SampleMassUnit::Milligram, "mg");
+                                            });
+                                    });
+                                    let label = ui.label("Instrument name / inventory number:");
+                                    let input = ui.text_edit_singleline(&mut self.instrument_input);
+                                    let _ = input.labelled_by(label.id);
+                                    let label = ui.label("Operator:");
+                                    let input = ui.text_edit_singleline(&mut self.operator_input);
+                                    let _ = input.labelled_by(label.id);
+                                }
                             }
 
                             ui.add_space(8.0);
@@ -2334,6 +2504,25 @@ impl NewExperimentDialogState {
                         }
                     }
 
+                    if self.import_file_format == Some(ImportFileFormat::Raw) {
+                        match parse_acquisition_metadata(
+                            &self.measurement_date_input,
+                            &self.measurement_time_input,
+                            &self.sample_description_input,
+                            &self.sample_mass_input,
+                            self.sample_mass_unit,
+                            &self.instrument_input,
+                            &self.operator_input,
+                        ) {
+                            Ok(metadata) => self.meta.acquisition = metadata,
+                            Err(error) => {
+                                self.last_error = Some(error.clone());
+                                let _ = model.push_message(&format!("Import failed: {error}"));
+                                return;
+                            }
+                        }
+                    }
+
                     let file_path_candidate = if self.file_path_input.trim().is_empty() {
                         self.selected_file.clone()
                     } else {
@@ -2621,16 +2810,33 @@ impl NewExperimentDialogState {
         }
     }
 
-    fn choose_import_file(&mut self) {
+    fn choose_import_file(&mut self, model: &PlotModel) {
         if let Some(path) = self.pick_open_file("Import Data", false) {
             self.set_import_file(path);
             self.open_import_dialog();
+            self.apply_acquisition_defaults(&model.settings);
         }
+    }
+
+    fn apply_acquisition_defaults(&mut self, settings: &Settings) {
+        self.instrument_input = settings
+            .default_instrument_name()
+            .unwrap_or_default()
+            .into();
+        self.operator_input = settings.default_operator_name().unwrap_or_default().into();
     }
 
     fn open_import_dialog(&mut self) {
         self.open = true;
         self.append_mode = false;
+        self.meta.acquisition = AcquisitionMetadata::default();
+        self.measurement_date_input.clear();
+        self.measurement_time_input.clear();
+        self.sample_description_input.clear();
+        self.sample_mass_input.clear();
+        self.sample_mass_unit = SampleMassUnit::Gram;
+        self.instrument_input.clear();
+        self.operator_input.clear();
         self.import_file_format = self
             .selected_file
             .as_deref()
@@ -2936,6 +3142,11 @@ impl NewExperimentDialogState {
 
     fn is_document_dirty(&self, model: &PlotModel) -> bool {
         model.series.document_revision() != self.saved_document_revision
+    }
+
+    #[cfg(test)]
+    pub(crate) fn current_document_path(&self) -> Option<&Path> {
+        self.current_document_path.as_deref()
     }
 
     pub(crate) fn document_generation(&self) -> u64 {
@@ -3803,6 +4014,28 @@ mod tests {
         assert!(dialog.replace_series_on_import);
         dialog.open_import_dialog();
         assert!(!dialog.replace_series_on_import);
+    }
+
+    #[test]
+    fn raw_acquisition_metadata_parsing_is_typed_and_rejects_bad_values() {
+        let metadata = parse_acquisition_metadata(
+            "2026-12-01",
+            "09:30",
+            "sample A",
+            "2.5",
+            SampleMassUnit::Milligram,
+            "TGA-04",
+            "operator",
+        )
+        .unwrap();
+        assert_eq!(metadata.initial_sample_mass.unwrap().in_grams(), 0.0025);
+        assert!(
+            parse_acquisition_metadata("2026-02-30", "", "", "", SampleMassUnit::Gram, "", "",)
+                .is_err()
+        );
+        assert!(
+            parse_acquisition_metadata("", "", "", "NaN", SampleMassUnit::Gram, "", "",).is_err()
+        );
     }
 
     #[test]

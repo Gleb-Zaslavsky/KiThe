@@ -54,11 +54,19 @@ impl TGADataset {
                 mass: Some("mass".to_string()),
                 ..TGASchema::default()
             },
+            data_lineage: Default::default(),
             oneframeplot: None,
             history_of_operations: History::new(),
             undo_stack: Default::default(),
             undo_snapshot_latch: false,
         };
+        dataset.initialize_row_identity()?;
+        dataset.initialize_source_lineage(
+            crate::Kinetics::experimental_kinetics::data_lineage::DataSource::Synthetic {
+                description: "VirtualTGA generated dataset".into(),
+            },
+            vec!["time".into(), "temperature".into(), "mass".into()],
+        );
         dataset.initialize_column_provenance();
 
         dataset.log_operation(
@@ -296,6 +304,7 @@ impl VirtualTGA {
                 isothermal_temperature: Some(temperature),
                 thermal_mode: ExperimentThermalMode::Isothermal,
                 comment: None,
+                acquisition: Default::default(),
             },
         })
     }
@@ -341,6 +350,7 @@ impl VirtualTGA {
                 isothermal_temperature: None,
                 thermal_mode: ExperimentThermalMode::NonIsothermal,
                 comment: None,
+                acquisition: Default::default(),
             },
         })
     }

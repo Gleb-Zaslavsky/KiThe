@@ -1,3 +1,4 @@
+pub mod catalog_transfers;
 pub mod controller;
 pub mod controller_buttons_and_panels;
 pub mod controller_filters;

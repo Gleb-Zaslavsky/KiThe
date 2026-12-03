@@ -1,7 +1,11 @@
 //! MODULE FOR I/O OPERATIONS WITH KINETIC METHODS
 use super::kinetic_methods::KineticDataView;
+use crate::Kinetics::experimental_kinetics::column_provenance::{
+    ColumnProvenance, KineticSourceRef,
+};
 use crate::Kinetics::experimental_kinetics::experiment_series_main::{TGAExperiment, TGASeries};
 use crate::Kinetics::experimental_kinetics::experiment_series2::UnitedDataset;
+use crate::Kinetics::experimental_kinetics::kinetic_methods::ExperimentData;
 use crate::Kinetics::experimental_kinetics::kinetic_methods::integral_isoconversion::IsoconversionalResult;
 use crate::Kinetics::experimental_kinetics::kinetic_methods::isoconversion::IsoconversionalMethod;
 use crate::Kinetics::experimental_kinetics::one_experiment_dataset::{
@@ -217,12 +221,69 @@ impl TGASeries {
         &mut self,
         result: &IsoconversionalResult,
         id: &str,
+        sources: &[KineticSourceRef],
     ) -> Result<(), TGADomainError> {
-        let dataset = result.to_tga_dataset()?;
+        let dataset = result.to_tga_dataset_with_sources(sources)?;
         let exp = TGAExperiment::new(dataset).with_id(id);
         self.push(exp)?;
         info!("Isoconversional method results added!");
         Ok(())
+    }
+
+    /// Resolve materialized method inputs to the active schema bindings of their source runs.
+    pub fn kinetic_source_refs(
+        &self,
+        source_data: &[ExperimentData],
+        required_natures: &[ColumnNature],
+    ) -> Result<Vec<KineticSourceRef>, TGADomainError> {
+        source_data
+            .iter()
+            .map(|source| {
+                let experiment = self
+                    .experiments()
+                    .iter()
+                    .find(|experiment| experiment.meta.identity() == source.meta.identity())
+                    .ok_or_else(|| TGADomainError::ExperimentNotFound(source.meta.id.clone()))?;
+                let mut columns = Vec::new();
+                let mut column_units = Vec::new();
+                for nature in required_natures {
+                    let column = experiment
+                        .dataset
+                        .get_column_by_nature(*nature)?
+                        .ok_or_else(|| {
+                            TGADomainError::InvalidOperation(format!(
+                                "Kinetic source '{}' has no active {:?} column binding",
+                                experiment.meta.id, nature
+                            ))
+                        })?;
+                    if !columns.contains(&column) {
+                        let unit = experiment
+                            .dataset
+                            .schema
+                            .columns
+                            .get(&column)
+                            .map(|meta| format!("{:?}", meta.unit))
+                            .unwrap_or_else(|| "Unknown".to_string());
+                        column_units.push((column.clone(), unit));
+                        columns.push(column);
+                    }
+                }
+                let mut conditions = Vec::new();
+                if let Some(value) = experiment.meta.heating_rate {
+                    conditions.push(("heating_rate_K_per_min".to_string(), value));
+                }
+                if let Some(value) = experiment.meta.isothermal_temperature {
+                    conditions.push(("isothermal_temperature_K".to_string(), value));
+                }
+                Ok(KineticSourceRef {
+                    experiment_identity: experiment.meta.identity().to_string(),
+                    experiment_id_snapshot: experiment.meta.id.clone(),
+                    columns,
+                    column_units,
+                    conditions,
+                })
+            })
+            .collect()
     }
 
     /// Add a numeric column from Vec<f64> to a specific experiment by id.
@@ -244,6 +305,45 @@ impl TGASeries {
             })
         })?;
         Ok(())
+    }
+
+    pub fn add_column_from_vec_with_provenance(
+        &mut self,
+        id: &str,
+        name: &str,
+        unit: Unit,
+        nature: ColumnNature,
+        data: Vec<f64>,
+        provenance: ColumnProvenance,
+    ) -> Result<(), TGADomainError> {
+        self.try_transform_by_id(id, move |exp| {
+            let dataset = exp
+                .dataset
+                .add_column_from_vec_with_provenance(name, unit, nature, data, provenance)?;
+            Ok(TGAExperiment {
+                dataset,
+                meta: exp.meta,
+            })
+        })?;
+        Ok(())
+    }
+
+    pub fn add_column_from_vec_to_identity(
+        &mut self,
+        identity: &str,
+        name: &str,
+        unit: Unit,
+        nature: ColumnNature,
+        data: Vec<f64>,
+        provenance: ColumnProvenance,
+    ) -> Result<(), TGADomainError> {
+        let current_id = self
+            .experiments()
+            .iter()
+            .find(|experiment| experiment.meta.identity() == identity)
+            .map(|experiment| experiment.meta.id.clone())
+            .ok_or_else(|| TGADomainError::ExperimentNotFound(identity.to_string()))?;
+        self.add_column_from_vec_with_provenance(&current_id, name, unit, nature, data, provenance)
     }
 
     /// Add a formula-derived numeric column to one experiment.
@@ -355,6 +455,47 @@ mod tests {
             .create_kinetic_data_view_for_method(None, &IsoconversionalMethod::KAS)
             .unwrap_err();
         assert!(format!("{error}").contains("declared isothermal"));
+    }
+
+    #[test]
+    fn kinetic_source_refs_use_stable_identity_and_active_column_bindings() {
+        let mut series = build_series();
+        series
+            .rename_column("exp_1", "temperature", "sensor_temperature")
+            .unwrap();
+        let view = series
+            .create_kinetic_data_view(
+                Some(&["exp_1"]),
+                vec![
+                    ColumnNature::Time,
+                    ColumnNature::Temperature,
+                    ColumnNature::Mass,
+                ],
+            )
+            .unwrap();
+        let refs = series
+            .kinetic_source_refs(
+                &view.experiments,
+                &[
+                    ColumnNature::Time,
+                    ColumnNature::Temperature,
+                    ColumnNature::Mass,
+                ],
+            )
+            .unwrap();
+
+        assert_eq!(refs.len(), 1);
+        assert_eq!(
+            refs[0].experiment_identity,
+            view.experiments[0].meta.identity()
+        );
+        assert_eq!(refs[0].experiment_id_snapshot, "exp_1");
+        assert_eq!(refs[0].columns, vec!["time", "sensor_temperature", "mass"]);
+        assert!(
+            refs[0]
+                .column_units
+                .contains(&("sensor_temperature".into(), "Kelvin".into()))
+        );
     }
 
     #[test]

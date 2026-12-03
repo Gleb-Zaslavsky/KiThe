@@ -182,19 +182,26 @@ impl PlotModel {
 
         let plot_result = (|| -> Result<(), TGAGUIError> {
             for res in results {
+                let experiment_id = self
+                    .series
+                    .experiments()
+                    .iter()
+                    .find(|experiment| experiment.meta.identity() == res.experiment_identity)
+                    .map(|experiment| experiment.meta.id.clone())
+                    .unwrap_or_else(|| res.experiment_id.clone());
                 let conv_col = self
                     .series
-                    .get_column_by_nature(&res.experiment_id, ColumnNature::Conversion)?
+                    .get_column_by_nature(&experiment_id, ColumnNature::Conversion)?
                     .ok_or_else(|| {
                         TGAGUIError::BindingError(format!(
                             "Conversion column not found for experiment '{}'",
-                            res.experiment_id
+                            experiment_id
                         ))
                     })?;
 
-                self.set_x(&res.experiment_id, &conv_col)?;
-                self.set_y(&res.experiment_id, output_column)?;
-                self.create_points_for_curve_with_builder(&res.experiment_id, Colours::Red)?;
+                self.set_x(&experiment_id, &conv_col)?;
+                self.set_y(&experiment_id, output_column)?;
+                self.create_points_for_curve_with_builder(&experiment_id, Colours::Red)?;
             }
             Ok(())
         })();

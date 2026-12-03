@@ -42,6 +42,7 @@ pub mod tests {
         )
         .unwrap()
         .lazy();
+        first.initialize_row_identity().unwrap();
         let mut next = ds_from_csv(&make_csv(3, 102));
         next.frame = df!(
             "time" => [0.0, 1.0, 2.0],
@@ -50,15 +51,21 @@ pub mod tests {
         )
         .unwrap()
         .lazy();
+        next.initialize_row_identity().unwrap();
 
         let combined = first.append_continuation(&next).unwrap();
-        let frame = combined.frame.collect().unwrap();
+        let frame = combined.frame.clone().collect().unwrap();
         let time = frame.column("time").unwrap().f64().unwrap();
         assert_eq!(
             time.into_no_null_iter().collect::<Vec<_>>(),
             vec![0.0, 1.0, 2.0, 3.0, 4.0, 5.0]
         );
         assert_eq!(frame.height(), 6);
+        assert_eq!(combined.internal_row_ids().unwrap(), vec![0, 1, 2, 3, 4, 5]);
+        assert_eq!(
+            combined.data_lineage().row_namespace,
+            first.data_lineage().row_namespace
+        );
         assert_eq!(first.frame.clone().collect().unwrap().height(), 3);
         assert_eq!(next.frame.clone().collect().unwrap().height(), 3);
         assert!(
@@ -66,6 +73,260 @@ pub mod tests {
                 .history_of_operations
                 .feed_text()
                 .contains("append_continuation")
+        );
+    }
+
+    #[test]
+    fn appended_dataset_keeps_mixed_sources_and_reconstructed_rows_in_one_column() {
+        use crate::Kinetics::experimental_kinetics::data_lineage::{
+            DataContribution, DataRowReference, DataSource, RowIdRange,
+        };
+
+        let first_csv = make_csv(3, 1701);
+        let second_csv = make_csv(3, 1702);
+        let first = ds_from_csv(&first_csv);
+        let mut second = ds_from_csv(&second_csv);
+        let second_namespace = second.data_lineage().row_namespace.clone();
+        second.initialize_source_lineage(
+            DataSource::Simulated {
+                model: "test IVP".into(),
+                parameters: vec![("k".into(), 0.1)],
+            },
+            second.list_of_columns(),
+        );
+
+        let mut combined = first.append_continuation(&second).unwrap();
+        let output_namespace = combined.data_lineage().row_namespace.clone();
+        combined
+            .record_data_contribution(DataContribution {
+                source: DataSource::Reconstructed {
+                    method: "test fit".into(),
+                    parameters: vec![("slope".into(), -0.5)],
+                },
+                columns: vec!["mass".into()],
+                row_ranges: vec![RowIdRange::new(output_namespace, 3, 5).unwrap()],
+                input_refs: vec![DataRowReference {
+                    namespace: second_namespace.clone(),
+                    row_ranges: vec![RowIdRange::new(second_namespace.clone(), 0, 2).unwrap()],
+                    columns: vec!["time".into(), "mass".into()],
+                }],
+                operation_id: None,
+            })
+            .unwrap();
+
+        let lineage = combined.data_lineage();
+        lineage.validate().unwrap();
+        assert!(lineage.contributions.iter().any(|entry| {
+            matches!(entry.source, DataSource::Measured { .. })
+                && entry.columns.contains(&"mass".into())
+                && entry
+                    .row_ranges
+                    .iter()
+                    .any(|range| range.first == 0 && range.last == 2)
+        }));
+        assert!(lineage.contributions.iter().any(|entry| {
+            matches!(entry.source, DataSource::Simulated { .. })
+                && entry.columns.contains(&"mass".into())
+                && entry
+                    .row_ranges
+                    .iter()
+                    .any(|range| range.first == 3 && range.last == 5)
+        }));
+        let reconstructed = lineage
+            .contributions
+            .iter()
+            .find(|entry| matches!(entry.source, DataSource::Reconstructed { .. }))
+            .unwrap();
+        assert_eq!(reconstructed.columns, vec!["mass"]);
+        assert_eq!(reconstructed.row_ranges[0].first, 3);
+        assert_eq!(reconstructed.row_ranges[0].last, 5);
+        assert_eq!(reconstructed.input_refs[0].namespace, second_namespace);
+
+        let expected_lineage = lineage.clone();
+        combined.sort_by_bound_time_inplace().unwrap();
+        let expected_frame = combined.frame().collect().unwrap();
+        let expected_time = expected_frame
+            .column("time")
+            .unwrap()
+            .f64()
+            .unwrap()
+            .into_no_null_iter()
+            .collect::<Vec<_>>();
+        let expected_mass = expected_frame
+            .column("mass")
+            .unwrap()
+            .f64()
+            .unwrap()
+            .into_no_null_iter()
+            .collect::<Vec<_>>();
+        let sorted_ids = combined.internal_row_ids().unwrap();
+        let mut cut = combined.cut_interval("time", 0.15, 0.25).unwrap();
+        assert_eq!(cut.internal_row_ids().unwrap().len(), sorted_ids.len() - 1);
+        cut.undo_last().unwrap();
+        assert_eq!(cut.internal_row_ids().unwrap(), sorted_ids);
+        assert_eq!(cut.data_lineage(), &expected_lineage);
+        let restored_rows = cut.frame().collect().unwrap();
+        assert_eq!(
+            restored_rows
+                .column("time")
+                .unwrap()
+                .f64()
+                .unwrap()
+                .into_no_null_iter()
+                .collect::<Vec<_>>(),
+            expected_time
+        );
+        assert_eq!(
+            restored_rows
+                .column("mass")
+                .unwrap()
+                .f64()
+                .unwrap()
+                .into_no_null_iter()
+                .collect::<Vec<_>>(),
+            expected_mass
+        );
+
+        let mut series =
+            crate::Kinetics::experimental_kinetics::experiment_series_main::TGASeries::new();
+        series
+            .push(
+                crate::Kinetics::experimental_kinetics::experiment_series_main::TGAExperiment::new(
+                    cut,
+                )
+                .with_id("mixed_lineage"),
+            )
+            .unwrap();
+        let csv = tempfile::NamedTempFile::new().unwrap();
+        series
+            .to_csv_series_selected(
+                csv.path(),
+                &["mixed_lineage".to_string()],
+                &std::collections::HashMap::from([(
+                    "mixed_lineage".to_string(),
+                    vec!["time".to_string(), "mass".to_string()],
+                )]),
+            )
+            .unwrap();
+        let restored = crate::Kinetics::experimental_kinetics::experiment_series_main::TGASeries::from_csv_series(csv.path()).unwrap();
+        let restored_dataset = &restored.experiments()[0].dataset;
+        let exported_rows = restored_dataset.frame().collect().unwrap();
+        assert_eq!(
+            exported_rows
+                .column("time")
+                .unwrap()
+                .f64()
+                .unwrap()
+                .into_no_null_iter()
+                .collect::<Vec<_>>(),
+            expected_time
+        );
+        assert_eq!(
+            exported_rows
+                .column("mass")
+                .unwrap()
+                .f64()
+                .unwrap()
+                .into_no_null_iter()
+                .collect::<Vec<_>>(),
+            expected_mass
+        );
+        let restored_columns = restored_dataset.list_of_columns();
+        assert_eq!(restored_columns.len(), 2);
+        assert!(restored_columns.contains(&"time".to_string()));
+        assert!(restored_columns.contains(&"mass".to_string()));
+        let restored_lineage = restored_dataset.data_lineage();
+        restored_lineage.validate().unwrap();
+        assert!(restored_lineage.contributions.iter().any(|entry| {
+            matches!(entry.source, DataSource::Measured { .. })
+                && entry.columns.len() == 2
+                && entry.columns.contains(&"time".to_string())
+                && entry.columns.contains(&"mass".to_string())
+        }));
+        assert!(
+            restored_lineage.contributions.iter().any(|entry| {
+                matches!(entry.source, DataSource::Simulated { .. })
+                    && entry.columns.len() == 2
+                    && entry.columns.contains(&"time".to_string())
+                    && entry.columns.contains(&"mass".to_string())
+            }),
+            "restored contributions: {:#?}",
+            restored_lineage.contributions
+        );
+        assert!(restored_lineage.contributions.iter().any(|entry| {
+            matches!(entry.source, DataSource::Reconstructed { .. })
+                && entry.columns == vec!["mass"]
+        }));
+    }
+
+    #[test]
+    fn append_continuation_offsets_operation_references_into_merged_history() {
+        use crate::Kinetics::experimental_kinetics::data_lineage::{
+            DataContribution, DataRowReference, DataSource, RowIdRange,
+        };
+
+        let first_csv = make_csv(3, 1401);
+        let next_csv = make_csv(3, 1402);
+        let mut first = ds_from_csv(&first_csv);
+        let mut next = ds_from_csv(&next_csv);
+        for dataset in [&mut first, &mut next] {
+            let namespace = dataset.data_lineage().row_namespace.clone();
+            let input_ref = DataRowReference {
+                namespace: namespace.clone(),
+                row_ranges: vec![RowIdRange::new(namespace.clone(), 0, 2).unwrap()],
+                columns: vec!["mass".into()],
+            };
+            dataset
+                .record_data_contribution(DataContribution {
+                    source: DataSource::Measured { artifact_id: None },
+                    columns: vec!["mass".into()],
+                    row_ranges: vec![RowIdRange::new(namespace, 0, 2).unwrap()],
+                    input_refs: vec![input_ref],
+                    operation_id: None,
+                })
+                .unwrap();
+        }
+        let target_history_len = first.history_of_operations.vector_of_operations.len();
+        let continuation_namespace = next.data_lineage().row_namespace.clone();
+        let continuation_operation = next
+            .data_lineage()
+            .contributions
+            .last()
+            .unwrap()
+            .operation_id
+            .unwrap();
+
+        let combined = first.append_continuation(&next).unwrap();
+        let appended_operation = combined
+            .data_lineage()
+            .contributions
+            .last()
+            .unwrap()
+            .operation_id
+            .unwrap();
+        assert_eq!(
+            appended_operation,
+            target_history_len + continuation_operation
+        );
+        assert_eq!(
+            combined.history_of_operations.vector_of_operations[appended_operation].operation_name,
+            "record_data_contribution"
+        );
+        let appended = combined.data_lineage().contributions.last().unwrap();
+        assert_eq!(
+            appended.row_ranges[0].namespace,
+            combined.data_lineage().row_namespace
+        );
+        assert_eq!(appended.row_ranges[0].first, 3);
+        assert_eq!(appended.row_ranges[0].last, 5);
+        assert_eq!(appended.input_refs[0].namespace, continuation_namespace);
+        assert_eq!(appended.input_refs[0].row_ranges[0].first, 0);
+        assert_eq!(appended.input_refs[0].row_ranges[0].last, 2);
+        assert!(
+            combined.history_of_operations.vector_of_operations
+                [target_history_len..appended_operation]
+                .iter()
+                .all(|operation| !operation.reversible && operation.expr.is_none())
         );
     }
 
@@ -79,6 +340,7 @@ pub mod tests {
         )
         .unwrap()
         .lazy();
+        first.initialize_row_identity().unwrap();
         let mut next = ds_from_csv(&make_csv(2, 104));
         next.frame = df!(
             "time" => [3.0, 4.0],
@@ -87,6 +349,7 @@ pub mod tests {
         )
         .unwrap()
         .lazy();
+        next.initialize_row_identity().unwrap();
 
         let frame = first
             .append_continuation(&next)
@@ -161,6 +424,8 @@ pub mod tests {
         )
         .unwrap()
         .lazy();
+        dataset.data_lineage = Default::default();
+        dataset.initialize_row_identity().unwrap();
 
         let page = dataset
             .preview_rows_page(&["time", "mass", "temperature"], 1, 3)
@@ -304,6 +569,8 @@ pub mod tests {
         )
         .unwrap()
         .lazy();
+        dataset.data_lineage.next_row_id = 0;
+        dataset.initialize_row_identity().unwrap();
         let original_history_len = dataset.history_of_operations.vector_of_operations.len();
 
         dataset.delete_rows_by_index(&[3, 1]).unwrap();
@@ -350,6 +617,305 @@ pub mod tests {
         dataset.undo_last().unwrap();
         assert_eq!(dataset.frame.clone().collect().unwrap().height(), 5);
         assert!(dataset.history_of_operations.vector_of_operations.len() > original_history_len);
+    }
+
+    #[test]
+    fn sparse_bulk_row_deletion_preserves_id_and_column_alignment() {
+        let csv = make_csv(5_000, 1703);
+        let mut dataset = ds_from_csv(&csv);
+        let deleted = (0..5_000).step_by(7).collect::<Vec<_>>();
+        dataset.delete_rows_by_index(&deleted).unwrap();
+
+        let ids = dataset.internal_row_ids().unwrap();
+        let frame = dataset.frame().collect().unwrap();
+        let times = frame.column("time").unwrap().f64().unwrap();
+        assert_eq!(ids.len(), 5_000 - deleted.len());
+        assert_eq!(frame.height(), ids.len());
+        for (row, id) in ids.iter().enumerate() {
+            assert!(!deleted.contains(&(*id as usize)));
+            assert_eq!(times.get(row).unwrap(), *id as f64 * 0.1);
+        }
+        dataset.data_lineage().validate_current_rows(&ids).unwrap();
+
+        dataset.undo_last().unwrap();
+        assert_eq!(
+            dataset.internal_row_ids().unwrap(),
+            (0..5_000).collect::<Vec<_>>()
+        );
+    }
+
+    #[test]
+    fn filtering_preserves_row_ids_and_clips_lineage_and_undo_restores_both() {
+        use crate::Kinetics::experimental_kinetics::data_lineage::{
+            DataContribution, DataSource, RowIdRange,
+        };
+
+        let csv = make_csv(5, 159);
+        let mut dataset = ds_from_csv(&csv);
+        let namespace = dataset.data_lineage().row_namespace.clone();
+        let original_ids = dataset.internal_row_ids().unwrap();
+        dataset
+            .record_data_contribution(DataContribution {
+                source: DataSource::Measured { artifact_id: None },
+                columns: vec!["mass".into()],
+                row_ranges: vec![RowIdRange::new(namespace.clone(), 0, 4).unwrap()],
+                input_refs: Vec::new(),
+                operation_id: None,
+            })
+            .unwrap();
+
+        let mut dataset = dataset.filter_rows(col("time").gt_eq(lit(0.2))).unwrap();
+        assert_eq!(dataset.internal_row_ids().unwrap(), vec![2, 3, 4]);
+        assert_eq!(
+            dataset.data_lineage().contributions[0].row_ranges,
+            vec![RowIdRange::new(namespace.clone(), 2, 4).unwrap()]
+        );
+
+        dataset.undo_last().unwrap();
+        assert_eq!(dataset.internal_row_ids().unwrap(), original_ids);
+        assert_eq!(
+            dataset.data_lineage().contributions[0].row_ranges,
+            vec![RowIdRange::new(namespace, 0, 4).unwrap()]
+        );
+    }
+
+    #[test]
+    fn lineage_recording_rejects_partially_missing_range_without_mutation() {
+        use crate::Kinetics::experimental_kinetics::data_lineage::{
+            DataContribution, DataSource, RowIdRange,
+        };
+
+        let csv = make_csv(5, 1591);
+        let mut dataset = ds_from_csv(&csv)
+            .filter_rows(col("time").gt_eq(lit(0.2)))
+            .unwrap();
+        let namespace = dataset.data_lineage().row_namespace.clone();
+        let history_len = dataset.history_of_operations.vector_of_operations.len();
+        let undo_depth = dataset.undo_depth();
+        let error = dataset
+            .record_data_contribution(DataContribution {
+                source: DataSource::Measured { artifact_id: None },
+                columns: vec!["mass".into()],
+                row_ranges: vec![RowIdRange::new(namespace, 0, 4).unwrap()],
+                input_refs: Vec::new(),
+                operation_id: None,
+            })
+            .unwrap_err();
+
+        assert!(
+            matches!(error, TGADomainError::InvalidOperation(message) if message.contains("exactly match live rows"))
+        );
+        assert_eq!(dataset.data_lineage().contributions.len(), 1);
+        assert_eq!(
+            dataset.history_of_operations.vector_of_operations.len(),
+            history_len
+        );
+        assert_eq!(dataset.undo_depth(), undo_depth);
+    }
+
+    #[test]
+    fn missing_reserved_row_id_is_rejected_without_reissuing_identity() {
+        use crate::Kinetics::experimental_kinetics::row_identity::ROW_ID_COLUMN;
+
+        let csv = make_csv(5, 1592);
+        let mut dataset = ds_from_csv(&csv);
+        let namespace = dataset.data_lineage().row_namespace.clone();
+        dataset.frame = dataset
+            .frame
+            .select([col("time"), col("temperature"), col("mass")]);
+        let before = dataset.data_lineage().clone();
+
+        assert!(matches!(
+            dataset.ensure_row_identity(),
+            Err(TGADomainError::InvalidOperation(_))
+        ));
+        assert_eq!(dataset.data_lineage(), &before);
+        assert!(
+            dataset
+                .frame
+                .clone()
+                .collect_schema()
+                .unwrap()
+                .get(ROW_ID_COLUMN)
+                .is_none()
+        );
+        assert_eq!(namespace, before.row_namespace);
+
+        let fresh = ds_from_csv(&csv);
+        let out = tempfile::NamedTempFile::new().unwrap();
+        assert!(
+            fresh
+                .to_csv_with_units_selected(out.path(), &[ROW_ID_COLUMN])
+                .is_err()
+        );
+    }
+
+    #[test]
+    fn csv_import_records_measured_lineage_for_bound_source_columns() {
+        let csv = make_csv(5, 1596);
+        let dataset = ds_from_csv(&csv);
+        let contributions = &dataset.data_lineage().contributions;
+        assert_eq!(contributions.len(), 1);
+        assert!(matches!(
+            contributions[0].source,
+            crate::Kinetics::experimental_kinetics::data_lineage::DataSource::Measured { .. }
+        ));
+        assert_eq!(
+            contributions[0].columns,
+            vec!["time", "temperature", "mass"]
+        );
+        assert_eq!(contributions[0].row_ranges[0].first, 0);
+        assert_eq!(contributions[0].row_ranges[0].last, 4);
+    }
+
+    #[test]
+    fn append_uses_high_water_mark_after_tail_trim_and_undo() {
+        let first = tempfile::NamedTempFile::new().unwrap();
+        std::fs::write(
+            first.path(),
+            "time,mass,temperature\n0,10,300\n1,9,301\n2,8,302\n3,7,303\n",
+        )
+        .unwrap();
+        let mut base = ds_from_csv(&first);
+        base.frame = base.frame.filter(col("time").lt_eq(lit(1.0)));
+        assert_eq!(base.internal_row_ids().unwrap(), vec![0, 1]);
+        assert_eq!(base.data_lineage().next_row_id, 4);
+
+        let second = tempfile::NamedTempFile::new().unwrap();
+        std::fs::write(second.path(), "time,mass,temperature\n0,6,304\n1,5,305\n").unwrap();
+        let continuation = ds_from_csv(&second);
+        let appended = base.append_continuation(&continuation).unwrap();
+        assert_eq!(appended.internal_row_ids().unwrap(), vec![0, 1, 4, 5]);
+        assert_eq!(appended.data_lineage().next_row_id, 6);
+
+        let mut undone = appended;
+        undone.undo_last().unwrap();
+        assert_eq!(undone.internal_row_ids().unwrap(), vec![0, 1]);
+        assert_eq!(undone.data_lineage().next_row_id, 6);
+        let appended_again = undone.append_continuation(&continuation).unwrap();
+        assert_eq!(appended_again.internal_row_ids().unwrap(), vec![0, 1, 6, 7]);
+    }
+
+    #[test]
+    fn independent_fork_changes_namespace_but_preserves_row_values() {
+        let csv = make_csv(4, 1593);
+        let original = ds_from_csv(&csv);
+        let fork = original.fork_independent();
+        assert_ne!(
+            original.data_lineage().row_namespace,
+            fork.data_lineage().row_namespace
+        );
+        assert_eq!(
+            original.internal_row_ids().unwrap(),
+            fork.internal_row_ids().unwrap()
+        );
+        assert!(fork.undo_depth() == 0);
+        assert_eq!(
+            original.frame.clone().collect().unwrap(),
+            fork.frame.clone().collect().unwrap()
+        );
+    }
+
+    #[test]
+    fn independent_fork_rekeys_output_rows_but_keeps_origin_references() {
+        use crate::Kinetics::experimental_kinetics::data_lineage::{
+            DataContribution, DataRowReference, DataSource, RowIdRange,
+        };
+
+        let csv = make_csv(4, 1597);
+        let mut original = ds_from_csv(&csv);
+        let original_namespace = original.data_lineage().row_namespace.clone();
+        original
+            .record_data_contribution(DataContribution {
+                source: DataSource::Reconstructed {
+                    method: "fit".into(),
+                    parameters: Vec::new(),
+                },
+                columns: vec!["mass".into()],
+                row_ranges: vec![RowIdRange::new(original_namespace.clone(), 0, 3).unwrap()],
+                input_refs: vec![DataRowReference {
+                    namespace: original_namespace.clone(),
+                    row_ranges: vec![RowIdRange::new(original_namespace.clone(), 0, 3).unwrap()],
+                    columns: vec!["time".into(), "mass".into()],
+                }],
+                operation_id: None,
+            })
+            .unwrap();
+
+        let fork = original.fork_independent();
+        let fork_namespace = &fork.data_lineage().row_namespace;
+        assert_ne!(fork_namespace, &original_namespace);
+        let contribution = fork.data_lineage().contributions.last().unwrap();
+        assert_eq!(contribution.row_ranges[0].namespace, *fork_namespace);
+        assert_eq!(contribution.input_refs[0].namespace, original_namespace);
+        assert_eq!(
+            contribution.input_refs[0].row_ranges[0].namespace,
+            original_namespace
+        );
+    }
+
+    #[test]
+    fn restore_rejects_high_water_mark_below_saved_ids_atomically() {
+        let csv = make_csv(3, 1594);
+        let mut dataset = ds_from_csv(&csv);
+        dataset.data_lineage.next_row_id = 1;
+        let original_namespace = dataset.data_lineage.row_namespace.clone();
+        let original_ids = dataset.internal_row_ids().unwrap();
+
+        let result = dataset.restore_row_identity("new-namespace".into(), vec![10, 11, 12]);
+        assert!(result.is_err());
+        assert_eq!(dataset.data_lineage.row_namespace, original_namespace);
+        assert_eq!(dataset.internal_row_ids().unwrap(), original_ids);
+        assert_eq!(dataset.data_lineage.next_row_id, 1);
+    }
+
+    #[test]
+    fn row_id_exhaustion_is_reported_without_wrapping() {
+        let csv = make_csv(2, 1595);
+        let mut dataset = ds_from_csv(&csv);
+        let result = dataset.restore_row_identity("overflow-test".into(), vec![u64::MAX]);
+        assert!(result.is_err());
+        assert_eq!(dataset.internal_row_ids().unwrap(), vec![0, 1]);
+        assert_ne!(dataset.data_lineage.row_namespace, "overflow-test");
+    }
+
+    #[test]
+    fn sorting_preserves_lineage_and_cut_removes_only_deleted_row_references() {
+        use crate::Kinetics::experimental_kinetics::data_lineage::{
+            DataContribution, DataSource, RowIdRange,
+        };
+
+        let csv = tempfile::NamedTempFile::new().unwrap();
+        std::fs::write(
+            csv.path(),
+            "time,mass,temperature\n0,10,300\n2,8,302\n1,9,301\n",
+        )
+        .unwrap();
+        let mut dataset = ds_from_csv(&csv);
+        let namespace = dataset.data_lineage().row_namespace.clone();
+        dataset
+            .record_data_contribution(DataContribution {
+                source: DataSource::Measured { artifact_id: None },
+                columns: vec!["mass".into()],
+                row_ranges: vec![RowIdRange::new(namespace.clone(), 0, 2).unwrap()],
+                input_refs: Vec::new(),
+                operation_id: None,
+            })
+            .unwrap();
+
+        dataset.sort_by_bound_time_inplace().unwrap();
+        assert_eq!(dataset.internal_row_ids().unwrap(), vec![0, 2, 1]);
+        assert_eq!(
+            dataset.data_lineage().contributions[0].row_ranges,
+            vec![RowIdRange::new(namespace.clone(), 0, 2).unwrap()]
+        );
+
+        let dataset = dataset.cut_interval("time", 0.5, 1.5).unwrap();
+        assert_eq!(dataset.internal_row_ids().unwrap(), vec![0, 1]);
+        assert_eq!(
+            dataset.data_lineage().contributions[0].row_ranges,
+            vec![RowIdRange::new(namespace, 0, 1).unwrap()]
+        );
     }
 
     #[test]
@@ -626,7 +1192,7 @@ pub mod tests {
         let original_height = ds.frame.clone().collect().unwrap().height();
         let original_history_len = ds.history_of_operations.vector_of_operations.len();
 
-        let mut cut = ds.cut_interval("time", 1.0, 2.0);
+        let mut cut = ds.cut_interval("time", 1.0, 2.0).unwrap();
         assert_eq!(
             cut.history_of_operations.vector_of_operations.len(),
             original_history_len + 1
@@ -714,6 +1280,8 @@ pub mod tests {
             .unwrap()
             .sort_by_bound_time()
             .unwrap();
+
+        assert_eq!(ds.internal_row_ids().unwrap(), vec![0, 2, 1]);
 
         let df = ds.frame.collect().unwrap();
         let time: Vec<f64> = df
@@ -842,7 +1410,7 @@ pub mod tests {
     fn trim_range_limits_time_inclusive() {
         let csv = make_csv(2_000, 7);
         let ds = ds_from_csv(&csv);
-        let ds_trim = ds.trim_range("time", 5.0, 50.0);
+        let ds_trim = ds.trim_range("time", 5.0, 50.0).unwrap();
         let df = ds_trim.frame.collect().unwrap();
         assert!(df.height() > 0);
         let time: Vec<f64> = df
@@ -862,7 +1430,7 @@ pub mod tests {
     fn trim_range_inverse_removes_time_interval_inclusive() {
         let csv = make_csv(2_000, 70);
         let ds = ds_from_csv(&csv);
-        let ds_trim = ds.trim_range_inverse("time", 5.0, 50.0);
+        let ds_trim = ds.trim_range_inverse("time", 5.0, 50.0).unwrap();
         let df = ds_trim.frame.collect().unwrap();
         assert!(df.height() > 0);
         let time: Vec<f64> = df
@@ -1288,7 +1856,7 @@ pub mod tests {
         let csv = make_csv(500, 88);
         let ds = ds_from_csv(&csv);
         let th = 15.0; // seconds
-        let ds2 = ds.filter_by_mask(col("time").lt(lit(th)));
+        let ds2 = ds.filter_by_mask(col("time").lt(lit(th))).unwrap();
         let df = ds2.frame.collect().unwrap();
         let t: Vec<f64> = df
             .column("time")
@@ -1864,6 +2432,7 @@ pub mod tests {
         assert!(cols.contains(&"time"));
         assert!(cols.contains(&"mass"));
         assert!(cols.contains(&"temperature"));
+        assert!(!header_row.contains("__kithe_internal_row_id"));
         // and at least one data row
         assert!(lines.next().is_some());
     }
@@ -1897,8 +2466,8 @@ pub mod tests {
         );
 
         // compare few values across columns
-        let df1 = ds.frame.clone().collect().unwrap();
-        let df2 = ds2.frame.clone().collect().unwrap();
+        let df1 = ds.frame().collect().unwrap();
+        let df2 = ds2.frame().collect().unwrap();
         assert_eq!(df1.get_column_names(), df2.get_column_names());
         for name in df1.get_column_names() {
             let v1: Vec<f64> = df1
@@ -2168,6 +2737,43 @@ pub mod tests {
     }
 
     #[test]
+    fn lineage_column_references_follow_rename_and_drop() {
+        use crate::Kinetics::experimental_kinetics::data_lineage::{
+            DataContribution, DataSource, RowIdRange,
+        };
+
+        let csv = make_csv(4, 1111);
+        let mut dataset = ds_from_csv(&csv);
+        let namespace = dataset.data_lineage().row_namespace.clone();
+        dataset
+            .record_data_contribution(DataContribution {
+                source: DataSource::Measured { artifact_id: None },
+                columns: vec!["mass".into()],
+                row_ranges: vec![RowIdRange::new(namespace, 0, 3).unwrap()],
+                input_refs: Vec::new(),
+                operation_id: None,
+            })
+            .unwrap();
+
+        let dataset = dataset.rename_column("mass", "mass_renamed").unwrap();
+        assert!(
+            dataset
+                .data_lineage()
+                .contributions
+                .iter()
+                .any(|contribution| contribution.columns.contains(&"mass_renamed".to_string()))
+        );
+        let dataset = dataset.drop_column("mass_renamed").unwrap();
+        assert!(
+            dataset
+                .data_lineage()
+                .contributions
+                .iter()
+                .all(|contribution| !contribution.columns.contains(&"mass_renamed".to_string()))
+        );
+    }
+
+    #[test]
     fn filtering_and_column_edits_preserve_repeated_nature_and_active_binding() {
         let csv = make_csv(12, 112);
         let ds = ds_from_csv(&csv)
@@ -2179,6 +2785,7 @@ pub mod tests {
             )
             .unwrap()
             .filter_by_mask(col("time").gt(lit(3.0)))
+            .unwrap()
             .rename_column("time_copy", "elapsed_copy")
             .unwrap();
 
@@ -2364,6 +2971,14 @@ pub mod tests {
 
         let ds2 = TGADataset::from_csv_with_units(out.path()).unwrap();
         assert_eq!(ds2.schema.columns.get("time").unwrap().unit, Unit::Minute);
+        assert_eq!(
+            ds2.internal_row_ids().unwrap(),
+            ds.internal_row_ids().unwrap()
+        );
+        assert!(matches!(
+            ds2.data_lineage().contributions[0].source,
+            crate::Kinetics::experimental_kinetics::data_lineage::DataSource::Measured { .. }
+        ));
     }
 
     #[test]

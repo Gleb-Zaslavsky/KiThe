@@ -11,6 +11,9 @@
 //! stores the fitted curve, and provides helpers to aggregate results and
 //! push fitted rates back into a `TGASeries`.
 
+use crate::Kinetics::experimental_kinetics::column_provenance::{
+    ColumnProvenance, KineticSourceRef,
+};
 use crate::Kinetics::experimental_kinetics::experiment_series_main::TGASeries;
 use crate::Kinetics::experimental_kinetics::kinetic_methods::kinetic_regression::{
     LinearRegressionResult, linear_regression,
@@ -62,6 +65,11 @@ impl IsThisASublimationResult {
 #[derive(Debug, Clone)]
 pub struct SublimationResult {
     pub experiment_id: String,
+    pub experiment_identity: String,
+    pub fit_eta_min: f64,
+    pub fit_eta_max: f64,
+    pub fit_points: usize,
+    pub source_refs: Vec<KineticSourceRef>,
     /// Activation energy (J/mol).
     pub ea: f64,
     /// Pre-exponential factor k₀.
@@ -80,6 +88,11 @@ impl Default for SublimationResult {
     fn default() -> Self {
         Self {
             experiment_id: String::new(),
+            experiment_identity: String::new(),
+            fit_eta_min: 0.0,
+            fit_eta_max: 1.0,
+            fit_points: 0,
+            source_refs: Vec::new(),
             ea: 0.0,
             k: 0.0,
             regression: LinearRegressionResult::default(),
@@ -193,6 +206,7 @@ impl SublimationMethod {
                 )));
             }
 
+            let fit_points = xs.len();
             let reg = linear_regression(&Array1::from(xs), &Array1::from(ys))?;
 
             // ln(rate) = intercept + slope/T  →  slope = -E/R, intercept = ln(k)
@@ -209,6 +223,11 @@ impl SublimationMethod {
 
             results.push(SublimationResult {
                 experiment_id: exp.meta.id.clone(),
+                experiment_identity: exp.meta.identity().to_string(),
+                fit_eta_min: self.eta_min,
+                fit_eta_max: self.eta_max,
+                fit_points,
+                source_refs: Vec::new(),
                 ea,
                 k,
                 regression: reg,
@@ -262,8 +281,23 @@ impl SublimationMethod {
                 "Fitted sublimation-rate output column name cannot be empty".into(),
             ));
         }
+        // Publish to a candidate so a later result failure cannot leave only part
+        // of a multi-experiment fit in the user's series.
+        let mut candidate = series.clone();
         for res in results {
-            let exp = series.get_experiment_by_id(&res.experiment_id)?;
+            let exp = if res.experiment_identity.is_empty() {
+                candidate.get_experiment_by_id(&res.experiment_id)?
+            } else {
+                candidate
+                    .experiments()
+                    .iter()
+                    .find(|experiment| experiment.meta.identity() == res.experiment_identity)
+                    .ok_or_else(|| {
+                        TGADomainError::ExperimentNotFound(res.experiment_identity.clone())
+                    })?
+            };
+            let target_identity = exp.meta.identity().to_string();
+            let target_id = exp.meta.id.clone();
             let temperature_column = exp
                 .dataset
                 .schema
@@ -322,14 +356,67 @@ impl SublimationMethod {
                 .iter()
                 .map(|&temperature| res.k * (-res.ea / (R * temperature)).exp())
                 .collect();
-            series.add_column_from_vec(
-                &res.experiment_id,
+            let source_refs = if res.source_refs.is_empty() {
+                let mut columns = vec![temperature_column.to_string()];
+                for nature in [ColumnNature::Conversion, ColumnNature::ConversionRate] {
+                    if let Some(column) = exp.dataset.get_column_by_nature(nature)? {
+                        if !columns.contains(&column) {
+                            columns.push(column);
+                        }
+                    }
+                }
+                let column_units = columns
+                    .iter()
+                    .map(|column| {
+                        let unit = exp
+                            .dataset
+                            .schema
+                            .columns
+                            .get(column)
+                            .map(|meta| format!("{:?}", meta.unit))
+                            .unwrap_or_else(|| "Unknown".to_string());
+                        (column.clone(), unit)
+                    })
+                    .collect();
+                vec![KineticSourceRef {
+                    experiment_identity: target_identity.clone(),
+                    experiment_id_snapshot: res.experiment_id.clone(),
+                    columns,
+                    column_units,
+                    conditions: exp
+                        .meta
+                        .heating_rate
+                        .map(|value| vec![("heating_rate_K_per_min".to_string(), value)])
+                        .unwrap_or_default(),
+                }]
+            } else {
+                res.source_refs.clone()
+            };
+            let provenance = ColumnProvenance::kinetic_method(
+                output_column,
+                "SublimationMethod",
+                Some("rate(T)=k0*exp(-Ea/(R*T))".into()),
+                Some("ordinary least squares".into()),
+                "s^-1",
+                vec![
+                    ("Ea_J_per_mol".to_string(), res.ea),
+                    ("k0_per_s".to_string(), res.k),
+                    ("R2".to_string(), res.regression.r2),
+                ],
+                source_refs,
+                Some(("conversion".to_string(), res.fit_eta_min, res.fit_eta_max)),
+                vec![format!("fit points: {}", res.fit_points)],
+            );
+            candidate.add_column_from_vec_with_provenance(
+                &target_id,
                 output_column,
                 Unit::PerSecond,
                 ColumnNature::ConversionRate,
                 fitted_rates,
+                provenance,
             )?;
         }
+        *series = candidate;
         Ok(())
     }
 }
@@ -371,6 +458,7 @@ impl KineticMethod for SublimationMethod {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::Kinetics::experimental_kinetics::column_provenance::ColumnTransformKind;
     use crate::Kinetics::experimental_kinetics::experiment_series_main::{
         ExperimentMeta, TGAExperiment,
     };
@@ -417,6 +505,7 @@ mod tests {
                 isothermal_temperature: None,
                 thermal_mode: crate::Kinetics::experimental_kinetics::experiment_series_main::ExperimentThermalMode::Unspecified,
                 comment: None,
+                acquisition: Default::default(),
             },
             time: (0..n).map(|i| i as f64).collect(),
             temperature: temps,
@@ -579,7 +668,7 @@ mod tests {
         let n = 500_usize;
         let ids = ["exp_a", "exp_b"];
         let view = make_view(1e6, 80_000.0, &ids);
-        let results = SublimationMethod::new(0.05, 0.95).solve(&view).unwrap();
+        let mut results = SublimationMethod::new(0.05, 0.95).solve(&view).unwrap();
 
         // build TGASeries from VirtualTGA with matching length
         let mut series = TGASeries::new();
@@ -591,6 +680,10 @@ mod tests {
             };
             let ds = TGADataset::create_from_synthetic_data(&v).unwrap();
             series.push(TGAExperiment::new(ds).with_id(id)).unwrap();
+        }
+        for result in &mut results {
+            let source = series.get_experiment_by_id(&result.experiment_id).unwrap();
+            result.experiment_identity = source.meta.identity().to_string();
         }
 
         SublimationMethod::push_fitted_rates_to_series(&results, &mut series).unwrap();
@@ -612,6 +705,32 @@ mod tests {
                     .unit,
                 Unit::PerSecond
             );
+            let step = exp
+                .dataset
+                .schema
+                .columns
+                .get("fitted_sublim_rate")
+                .unwrap()
+                .provenance
+                .steps
+                .last()
+                .unwrap();
+            let ColumnTransformKind::KineticMethod {
+                method,
+                parameters,
+                sources,
+                value_range,
+                ..
+            } = &step.kind
+            else {
+                panic!("expected kinetic-method provenance on fitted rate");
+            };
+            assert_eq!(method, "SublimationMethod");
+            assert_eq!(sources[0].experiment_identity, exp.meta.identity());
+            assert_eq!(value_range.as_ref().unwrap().0, "conversion");
+            assert_relative_eq!(value_range.as_ref().unwrap().1, 0.05, epsilon = 1e-12);
+            assert_relative_eq!(value_range.as_ref().unwrap().2, 0.95, epsilon = 1e-12);
+            assert!(parameters.iter().any(|(name, _)| name == "Ea_J_per_mol"));
         }
         let first = series.get_experiment_by_id(ids[0]).unwrap();
         let actual = first
@@ -637,7 +756,7 @@ mod tests {
     fn named_rate_publication_rejects_existing_name_without_mutation_then_succeeds() {
         let ids = ["explicit_output"];
         let view = make_view(1e6, 80_000.0, &ids);
-        let results = SublimationMethod::default().solve(&view).unwrap();
+        let mut results = SublimationMethod::default().solve(&view).unwrap();
         let experiment = &view.experiments[0];
         let synthetic = VirtualTGA {
             time: experiment.time.clone(),
@@ -649,6 +768,12 @@ mod tests {
         series
             .push(TGAExperiment::new(dataset).with_id(ids[0]))
             .unwrap();
+        results[0].experiment_identity = series
+            .get_experiment_by_id(ids[0])
+            .unwrap()
+            .meta
+            .identity()
+            .to_string();
         let before = series
             .get_experiment_by_id(ids[0])
             .unwrap()
@@ -694,8 +819,9 @@ mod tests {
     fn push_fitted_rates_re_evaluates_against_full_source_temperature_axis() {
         let ids = ["short_fit_view"];
         let view = make_view(1e6, 80_000.0, &ids);
-        let results = SublimationMethod::new(0.05, 0.95).solve(&view).unwrap();
-        let fitted = &results[0];
+        let mut results = SublimationMethod::new(0.05, 0.95).solve(&view).unwrap();
+        let fitted_ea = results[0].ea;
+        let fitted_k = results[0].k;
         let fit_len = view.experiments[0].temperature.len();
         let mut full_temperature = view.experiments[0].temperature.clone();
         full_temperature.extend([
@@ -714,6 +840,12 @@ mod tests {
         series
             .push(TGAExperiment::new(dataset).with_id(ids[0]))
             .unwrap();
+        results[0].experiment_identity = series
+            .get_experiment_by_id(ids[0])
+            .unwrap()
+            .meta
+            .identity()
+            .to_string();
 
         SublimationMethod::push_fitted_rates_to_series(&results, &mut series).unwrap();
 
@@ -730,8 +862,92 @@ mod tests {
         assert_eq!(fitted_rates.len(), full_len);
         assert_relative_eq!(
             fitted_rates.get(full_len - 1).unwrap(),
-            fitted.k * (-fitted.ea / (R * full_temperature[full_len - 1])).exp(),
+            fitted_k * (-fitted_ea / (R * full_temperature[full_len - 1])).exp(),
             epsilon = 1e-12
+        );
+    }
+
+    #[test]
+    fn publication_follows_source_identity_after_rename_and_id_reuse() {
+        let view = make_view(1e6, 80_000.0, &["source-id"]);
+        let mut results = SublimationMethod::default().solve(&view).unwrap();
+        let source = &view.experiments[0];
+        let make_dataset = |mass: Vec<f64>| {
+            TGADataset::create_from_synthetic_data(&VirtualTGA {
+                time: source.time.clone(),
+                temperature: source.temperature.clone(),
+                mass,
+            })
+            .unwrap()
+        };
+        let mut series = TGASeries::new();
+        series
+            .push(
+                TGAExperiment::new(make_dataset(vec![1.0; source.time.len()])).with_id("source-id"),
+            )
+            .unwrap();
+        results[0].experiment_identity = series
+            .get_experiment_by_id("source-id")
+            .unwrap()
+            .meta
+            .identity()
+            .to_string();
+        series.set_experiment_id(0, "renamed-source").unwrap();
+        series
+            .push(
+                TGAExperiment::new(make_dataset(vec![2.0; source.time.len()])).with_id("source-id"),
+            )
+            .unwrap();
+
+        SublimationMethod::push_fitted_rates_to_series(&results, &mut series).unwrap();
+
+        assert!(
+            series
+                .list_of_columns("renamed-source")
+                .unwrap()
+                .contains(&"fitted_sublim_rate".to_string())
+        );
+        assert!(
+            !series
+                .list_of_columns("source-id")
+                .unwrap()
+                .contains(&"fitted_sublim_rate".to_string())
+        );
+    }
+
+    #[test]
+    fn multi_experiment_publication_is_atomic_when_a_later_identity_is_missing() {
+        let ids = ["atomic-a", "atomic-b"];
+        let view = make_view(1e6, 80_000.0, &ids);
+        let mut results = SublimationMethod::default().solve(&view).unwrap();
+        let mut series = TGASeries::new();
+        for (result, source) in results.iter_mut().zip(view.experiments.iter()) {
+            let dataset = TGADataset::create_from_synthetic_data(&VirtualTGA {
+                time: source.time.clone(),
+                temperature: source.temperature.clone(),
+                mass: vec![1.0; source.time.len()],
+            })
+            .unwrap();
+            series
+                .push(TGAExperiment::new(dataset).with_id(&source.meta.id))
+                .unwrap();
+            result.experiment_identity = series
+                .get_experiment_by_id(&source.meta.id)
+                .unwrap()
+                .meta
+                .identity()
+                .to_string();
+        }
+        results[1].experiment_identity = "missing-stable-identity".into();
+        let revision = series.document_revision();
+
+        assert!(SublimationMethod::push_fitted_rates_to_series(&results, &mut series).is_err());
+        assert_eq!(series.document_revision(), revision);
+        assert!(
+            !series
+                .list_of_columns(ids[0])
+                .unwrap()
+                .contains(&"fitted_sublim_rate".to_string())
         );
     }
 }

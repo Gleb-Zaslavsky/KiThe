@@ -3830,8 +3830,11 @@ transitions.
   - [x] A source audit found no non-test consumer outside the compatibility
     module that still calls `gas_solver*`, `solve`, or
     `solve_with_phase_control`; remaining calls are characterization coverage.
-    The mutable temperature-range methods remain deprecated now that the typed
-    range facade is available.
+    After matched-seed parity and a full debug corpus pass, mutable
+    temperature-range entry points, workers, snapshots, and result buffers are
+    now `cfg(test)` only. They remain as a reference oracle, not as production
+    API or runtime orchestration. The typed range facade is the sole production
+    range path.
 - [x] During migration, compare both implementations only in characterization
   tests; do not expose two production APIs as equivalent long-term choices.
 - [x] Add a typed temperature-range facade above the fixed-`P,T` production
@@ -7965,6 +7968,63 @@ not an established production defect.
     continuation recovery switch only after a dedicated recovery-parity
     decision; retain `EquilibriumLogMoles` for callers that still require the
     mutable/range compatibility contract.
+    - [x] First cleanup slice (2026-12-01): remove the deprecated
+      `gas_solver_for_T_range_for_elements` wrapper and its output-only test.
+      The canonical element-inventory temperature-range story already asserts
+      accepted continuation and physical inventory preservation; it passed
+      before and after the removal. This did not remove the remaining mutable
+      serial/parallel sweep contracts.
+    - [x] Reuse `publish_temperature_sweep()` from both parallel range routes
+      instead of duplicating mole-table construction and publication of sweep
+      fields. This keeps serial and parallel publication atomic and derives the
+      legacy failed-temperature list from the same typed failure records.
+    - [x] Share parallel result collection, failure conversion, and ordering in
+      `collect_temperature_sweep_results()`; chunked-continuation and
+      independent-parallel execution remain separate. The independent sweep,
+      large parallel convenience story, and range-validation tests passed.
+      Added a short successful chunked-parallel publication story because that
+      route previously had only invalid-input coverage.
+    - [x] Make `PreparedEquilibriumRunner` reusable across numeric bindings:
+      retarget T/seed/Gibbs and solve again without consuming the runner. A
+      rejected binding preserves the prior point, and the next accepted point
+      matches a freshly prepared solve. Keep the existing retarget snapshot
+      cloning for now: PERF-PH-09 measured that cost in microseconds, so this
+      change is lifecycle capability, not a justified allocation optimization.
+    - [x] Add an O2/O success-path parity gate between mutable serial range and
+      typed transactional range using the same positive seed, temperature grid,
+      unscaled formulation, and Native LM cascade. Repeated debug runs stayed
+      within `1e-4` componentwise relative mole drift (one run reached
+      `2.01e-12 mol` on a `2.51e-8 mol` component; another agreed to roundoff),
+      with physical balance errors around `1e-14`. This establishes only
+      successful-point parity; isolated failed-point continuation remains open.
+    - [x] Characterize large-scale recovery on the same O2/O range at inventory
+      scale `1e8`. The mutable route failed all three points; the typed route
+      recovered the first point and reused its formulation for the remaining
+      points. Against a unit-scale reference, repeated runs stayed below
+      `7.4e-8` relative mole error at 1000 K and `1.6e-14` at later points;
+      relative element-balance error stayed below `1.2e-15`. This proves a
+      capability difference, not behavioral parity: any retirement of mutable
+      range publication must intentionally adopt the typed transactional and
+      normalization-recovery contract rather than promise legacy partial rows.
+    - [x] Add a strict-versus-best-effort typed range contract and an isolated
+      middle-point failure gate using a `cfg(test)`-only one-shot failpoint.
+      Strict execution remains atomic; best-effort execution reports the
+      indexed failure and retains accepted points before and after it. The
+      injected-failure result matches the mutable partial sweep in temperatures
+      and component moles. This addresses orchestration semantics, not all
+      numerical parity.
+    - [x] Resolve the apparent low-iteration O2/O discrepancy. The original
+      comparison did not use the same seed: mutable setup generated initial
+      log-moles `[-3.0214071623, 0.6431923633]`, while typed setup used the
+      physical feed `[1, 1e-5]` directly. The corrected test preserves physical
+      oxygen inventory `2.00001` and supplies `exp(mutable.initial_guess)` as
+      the typed numerical seed. Residual and analytical Jacobian are identical
+      at the matched state, and accepted/failed temperatures match for budgets
+      1..30. This closes the isolated O2/O no-worse discrepancy. The ordinary
+      debug ChemEquilibrium corpus passed both before and after production
+      retirement: `1029 passed, 0 failed, 77 ignored` on each run. The mutable
+      range route is now test-only; the typed range is the sole production
+      path. Mutable single-point solving and phase control were unchanged.
     - [x] Element-defined typed ranges (2026-09-11) now use the existing
       `TemperatureRangeRequest::from_element_inventory` path. The public
       pipeline no longer rejects `ElementInventory`; the range story proves

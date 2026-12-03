@@ -3,10 +3,12 @@
 //! This module is the production range facade. It resolves and prepares one
 //! immutable phase layout, then refreshes only temperature-dependent
 //! thermochemistry while using the previous accepted log-mole vector as the
-//! next initial guess. The result is published only after every requested
-//! point succeeds.
+//! next initial guess. Callers may choose an atomic all-points result or a
+//! best-effort outcome retaining successes around indexed point failures.
 
 use std::time::{Duration, Instant};
+#[cfg(test)]
+use std::{cell::Cell, thread_local};
 
 use crate::Thermodynamics::ChemEquilibrium::equilibrium_candidate_selection::EquilibriumCandidateSelectionReport;
 use crate::Thermodynamics::ChemEquilibrium::equilibrium_diagnostics::EquilibriumRangeDiagnosticsPolicy;
@@ -18,7 +20,9 @@ use crate::Thermodynamics::ChemEquilibrium::equilibrium_multiphase_domain::{
     MultiphaseEquilibriumLayout, MultiphaseInitialComposition,
     initial_composition_from_element_inventory,
 };
-use crate::Thermodynamics::ChemEquilibrium::equilibrium_nonlinear::ReactionExtentError;
+use crate::Thermodynamics::ChemEquilibrium::equilibrium_nonlinear::{
+    ReactionExtentError, ReactionExtentErrorKind,
+};
 use crate::Thermodynamics::ChemEquilibrium::equilibrium_problem::{
     DEFAULT_TRACE_MOLE_FLOOR, EquilibriumConditions, LogMolesInitialGuess, TraceSpeciesSeedPolicy,
 };
@@ -34,6 +38,31 @@ use crate::Thermodynamics::ChemEquilibrium::phase_equilibrium_workflow::{
     EquilibriumSolveOptions, PhaseControlPolicy, ResolvedPhaseEquilibriumRequest,
     recover_resolved_pt_after_numerical_failure,
 };
+
+#[cfg(test)]
+thread_local! {
+    static TEST_RANGE_FAILURE_INDEX: Cell<Option<usize>> = const { Cell::new(None) };
+}
+
+#[cfg(test)]
+pub(crate) fn arm_test_range_failure(point_index: usize) {
+    TEST_RANGE_FAILURE_INDEX.with(|index| index.set(Some(point_index)));
+}
+
+#[cfg(test)]
+pub(crate) fn take_test_range_failure(point_index: usize) -> Option<ReactionExtentError> {
+    TEST_RANGE_FAILURE_INDEX.with(|index| {
+        if index.get() == Some(point_index) {
+            index.set(None);
+            Some(ReactionExtentError::InvalidProblem {
+                field: "test_temperature_range_failure",
+                message: "test-only injected point failure".to_string(),
+            })
+        } else {
+            None
+        }
+    })
+}
 use crate::Thermodynamics::User_PhaseOrSolution::ResolvedPhaseSystem;
 
 /// Direction of a validated temperature grid.
@@ -403,6 +432,79 @@ impl TemperatureRangeSolution {
     }
 }
 
+/// A point-level failure retained by a best-effort temperature sweep.
+#[derive(Debug)]
+pub struct TemperatureRangePointFailure {
+    point_index: usize,
+    temperature: f64,
+    error: ReactionExtentError,
+}
+
+impl TemperatureRangePointFailure {
+    pub fn point_index(&self) -> usize {
+        self.point_index
+    }
+
+    pub fn temperature(&self) -> f64 {
+        self.temperature
+    }
+
+    pub fn error(&self) -> &ReactionExtentError {
+        &self.error
+    }
+}
+
+/// Best-effort sweep result containing every accepted point and every
+/// point-level failure, in requested-grid order within each collection.
+#[derive(Debug)]
+pub struct TemperatureRangeBestEffortOutcome {
+    solution: TemperatureRangeSolution,
+    failures: Vec<TemperatureRangePointFailure>,
+    requested_point_count: usize,
+}
+
+impl TemperatureRangeBestEffortOutcome {
+    pub(crate) fn from_solution(solution: TemperatureRangeSolution) -> Self {
+        let requested_point_count = solution.points().len();
+        Self {
+            solution,
+            failures: Vec::new(),
+            requested_point_count,
+        }
+    }
+
+    pub fn solution(&self) -> &TemperatureRangeSolution {
+        &self.solution
+    }
+
+    pub fn failures(&self) -> &[TemperatureRangePointFailure] {
+        &self.failures
+    }
+
+    pub fn requested_point_count(&self) -> usize {
+        self.requested_point_count
+    }
+
+    pub fn accepted_point_count(&self) -> usize {
+        self.solution.points().len()
+    }
+
+    pub fn is_complete(&self) -> bool {
+        self.failures.is_empty() && self.accepted_point_count() == self.requested_point_count
+    }
+
+    /// Consumes the diagnostic wrapper and returns the accepted range points.
+    pub fn into_solution(self) -> TemperatureRangeSolution {
+        self.solution
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum RangeFailureMode {
+    Abort,
+    Continue,
+}
+
 /// Production request for a fixed-pressure, fixed-reference-pressure
 /// temperature continuation over an already resolved phase system.
 pub struct TemperatureRangeRequest<'a> {
@@ -564,7 +666,25 @@ impl<'a> TemperatureRangeRequest<'a> {
     /// Solves every point transactionally with continuation from the previous
     /// accepted point. A failure returns an error and publishes no range.
     pub fn solve(self) -> Result<TemperatureRangeSolution, ReactionExtentError> {
+        self.solve_with_failure_mode(RangeFailureMode::Abort)
+            .map(|outcome| outcome.solution)
+    }
+
+    /// Solves every point, retaining accepted results around point-level
+    /// failures and continuing from the last accepted state. Cancellation and
+    /// range-wide preparation errors still abort the operation.
+    pub fn solve_best_effort(
+        self,
+    ) -> Result<TemperatureRangeBestEffortOutcome, ReactionExtentError> {
+        self.solve_with_failure_mode(RangeFailureMode::Continue)
+    }
+
+    fn solve_with_failure_mode(
+        self,
+        failure_mode: RangeFailureMode,
+    ) -> Result<TemperatureRangeBestEffortOutcome, ReactionExtentError> {
         let started = Instant::now();
+        let requested_point_count = self.temperatures.values().len();
         let execution_control: Option<EquilibriumExecutionControl> =
             self.solve_options.execution_control().cloned();
         if let Some(control) = &execution_control {
@@ -616,6 +736,8 @@ impl<'a> TemperatureRangeRequest<'a> {
                 timing_mode,
                 trace_policy,
                 execution_control,
+                failure_mode,
+                requested_point_count,
             );
         }
         let mut template = bundle.into_temperature_template(
@@ -630,6 +752,7 @@ impl<'a> TemperatureRangeRequest<'a> {
             trace_policy,
         )?;
         let mut points = Vec::with_capacity(self.temperatures.values().len());
+        let mut failures = Vec::new();
 
         for (index, &temperature) in self.temperatures.values().iter().enumerate() {
             if let Some(control) = &execution_control {
@@ -641,23 +764,53 @@ impl<'a> TemperatureRangeRequest<'a> {
                     Some(temperature),
                 ));
             }
+            #[cfg(test)]
+            if let Some(error) = take_test_range_failure(index) {
+                let error = range_point_error(index, temperature, error);
+                if failure_mode == RangeFailureMode::Abort
+                    || error.kind() == ReactionExtentErrorKind::Cancelled
+                {
+                    return Err(error);
+                }
+                failures.push(TemperatureRangePointFailure {
+                    point_index: index,
+                    temperature,
+                    error,
+                });
+                continue;
+            }
             let conditions =
                 EquilibriumConditions::new(temperature, self.pressure, self.reference_pressure)?;
             let continuation = index > 0;
             let point_seed = seed.clone();
             let point_started = Instant::now();
-            let (solution, recovered) = match template.solve_at(
+            let solve_result = match template.solve_at(
                 conditions,
                 point_seed.clone(),
                 self.solve_options.clone().into_settings(),
                 timing_mode,
             ) {
-                Ok(solution) => (solution, false),
-                Err(error) => (
-                    self.recover_failed_point(conditions, point_seed, None, error)
-                        .map_err(|error| range_point_error(index, temperature, error))?,
-                    true,
-                ),
+                Ok(solution) => Ok((solution, false)),
+                Err(error) => self
+                    .recover_failed_point(conditions, point_seed, None, error)
+                    .map(|solution| (solution, true)),
+            };
+            let (solution, recovered) = match solve_result {
+                Ok(outcome) => outcome,
+                Err(error) => {
+                    let error = range_point_error(index, temperature, error);
+                    if failure_mode == RangeFailureMode::Abort
+                        || error.kind() == ReactionExtentErrorKind::Cancelled
+                    {
+                        return Err(error);
+                    }
+                    failures.push(TemperatureRangePointFailure {
+                        point_index: index,
+                        temperature,
+                        error,
+                    });
+                    continue;
+                }
             };
             let solution = if recovered {
                 solution.with_timing_total(point_started.elapsed())
@@ -704,7 +857,7 @@ impl<'a> TemperatureRangeRequest<'a> {
 
         let point_timing = summarize_point_timing(&points);
 
-        Ok(TemperatureRangeSolution {
+        let solution = TemperatureRangeSolution {
             report: TemperatureRangeSolveReport {
                 direction: self.temperatures.direction(),
                 point_count: points.len(),
@@ -740,6 +893,11 @@ impl<'a> TemperatureRangeRequest<'a> {
                 total: started.elapsed(),
             },
             points,
+        };
+        Ok(TemperatureRangeBestEffortOutcome {
+            solution,
+            failures,
+            requested_point_count,
         })
     }
 
@@ -758,7 +916,9 @@ impl<'a> TemperatureRangeRequest<'a> {
         timing_mode: crate::Thermodynamics::ChemEquilibrium::equilibrium_timing::EquilibriumTimingMode,
         trace_policy: TraceSpeciesSeedPolicy,
         execution_control: Option<EquilibriumExecutionControl>,
-    ) -> Result<TemperatureRangeSolution, ReactionExtentError> {
+        failure_mode: RangeFailureMode,
+        requested_point_count: usize,
+    ) -> Result<TemperatureRangeBestEffortOutcome, ReactionExtentError> {
         let mut template = bundle.into_phase_control_template_with_diagnostics(
             |configured| *configured = phase_control_policy.into_phase_manager(),
             self.solve_options.diagnostics_options().clone(),
@@ -769,6 +929,7 @@ impl<'a> TemperatureRangeRequest<'a> {
             trace_policy,
         )?;
         let mut points = Vec::with_capacity(self.temperatures.values().len());
+        let mut failures = Vec::new();
         let mut transitions = 0usize;
 
         for (index, &temperature) in self.temperatures.values().iter().enumerate() {
@@ -780,6 +941,21 @@ impl<'a> TemperatureRangeRequest<'a> {
                     Some(self.temperatures.values().len()),
                     Some(temperature),
                 ));
+            }
+            #[cfg(test)]
+            if let Some(error) = take_test_range_failure(index) {
+                let error = range_point_error(index, temperature, error);
+                if failure_mode == RangeFailureMode::Abort
+                    || error.kind() == ReactionExtentErrorKind::Cancelled
+                {
+                    return Err(error);
+                }
+                failures.push(TemperatureRangePointFailure {
+                    point_index: index,
+                    temperature,
+                    error,
+                });
+                continue;
             }
             let conditions =
                 EquilibriumConditions::new(temperature, self.pressure, self.reference_pressure)?;
@@ -797,19 +973,34 @@ impl<'a> TemperatureRangeRequest<'a> {
             });
             let point_seed = seed.clone();
             let point_started = Instant::now();
-            let (mut solution, recovered) = match template.solve_at(
+            let solve_result = match template.solve_at(
                 conditions,
                 point_seed.clone(),
                 self.solve_options.clone().into_settings(),
                 timing_mode,
                 phase_set.clone(),
             ) {
-                Ok(solution) => (solution, false),
-                Err(error) => (
-                    self.recover_failed_point(conditions, point_seed, phase_set, error)
-                        .map_err(|error| range_point_error(index, temperature, error))?,
-                    true,
-                ),
+                Ok(solution) => Ok((solution, false)),
+                Err(error) => self
+                    .recover_failed_point(conditions, point_seed, phase_set, error)
+                    .map(|solution| (solution, true)),
+            };
+            let (mut solution, recovered) = match solve_result {
+                Ok(outcome) => outcome,
+                Err(error) => {
+                    let error = range_point_error(index, temperature, error);
+                    if failure_mode == RangeFailureMode::Abort
+                        || error.kind() == ReactionExtentErrorKind::Cancelled
+                    {
+                        return Err(error);
+                    }
+                    failures.push(TemperatureRangePointFailure {
+                        point_index: index,
+                        temperature,
+                        error,
+                    });
+                    continue;
+                }
             };
             if recovered {
                 solution = solution.with_timing_total(point_started.elapsed());
@@ -879,7 +1070,7 @@ impl<'a> TemperatureRangeRequest<'a> {
         }
 
         let phase_stability_geometry_cache = template.phase_stability_geometry_cache_statistics();
-        Ok(TemperatureRangeSolution {
+        let solution = TemperatureRangeSolution {
             report: TemperatureRangeSolveReport {
                 direction: self.temperatures.direction(),
                 point_count: points.len(),
@@ -915,6 +1106,11 @@ impl<'a> TemperatureRangeRequest<'a> {
                 total: started.elapsed(),
             },
             points,
+        };
+        Ok(TemperatureRangeBestEffortOutcome {
+            solution,
+            failures,
+            requested_point_count,
         })
     }
 }

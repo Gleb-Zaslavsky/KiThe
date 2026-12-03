@@ -2,6 +2,7 @@ use crate::Kinetics::experimental_kinetics::experiment_series2::SampledColumns;
 use crate::gui::experimental_kinetics_gui::model::{PlotModel, TGAGUIError};
 use eframe::egui;
 use kithe_plot::controller::PlotController;
+use kithe_plot::controller::action::Action;
 use kithe_plot::model::DataSource;
 use kithe_plot::view::PlotEditorView;
 
@@ -25,6 +26,8 @@ pub struct KiThePlotWindowState {
     view: Option<PlotEditorView>,
     font_setup_pending: bool,
     reposition_on_open: bool,
+    pending_catalog_project: Option<std::path::PathBuf>,
+    catalog_project_error: Option<String>,
 }
 
 impl KiThePlotWindowState {
@@ -79,6 +82,7 @@ impl KiThePlotWindowState {
     }
 
     pub fn show(&mut self, ctx: &egui::Context) {
+        self.show_catalog_project_confirmation(ctx);
         if !self.open {
             return;
         }
@@ -130,6 +134,82 @@ impl KiThePlotWindowState {
         if !self.open {
             self.controller = None;
             self.view = None;
+        }
+    }
+
+    pub fn open_catalog_project(
+        &mut self,
+        ctx: &egui::Context,
+        path: &std::path::Path,
+    ) -> Result<(), String> {
+        if self
+            .controller
+            .as_ref()
+            .is_some_and(PlotController::has_unsaved_changes)
+        {
+            self.pending_catalog_project = Some(path.to_path_buf());
+            self.catalog_project_error = None;
+            self.open = true;
+            return Ok(());
+        }
+        self.load_catalog_project(ctx, path)
+    }
+
+    fn load_catalog_project(
+        &mut self,
+        ctx: &egui::Context,
+        path: &std::path::Path,
+    ) -> Result<(), String> {
+        let mut controller = PlotController::new();
+        controller
+            .dispatch(Action::OpenProject {
+                path: path.to_string_lossy().into_owned(),
+            })
+            .map_err(|error| format!("Could not open KiThePlot project: {error}"))?;
+
+        self.controller = Some(controller);
+        self.view = Some(PlotEditorView::new());
+        install_plot_editor_font_fallbacks(ctx);
+        self.font_setup_pending = true;
+        self.reposition_on_open = true;
+        self.open = true;
+        self.pending_catalog_project = None;
+        self.catalog_project_error = None;
+        Ok(())
+    }
+
+    fn show_catalog_project_confirmation(&mut self, ctx: &egui::Context) {
+        if self.pending_catalog_project.is_none() {
+            return;
+        }
+
+        let mut discard_and_open = false;
+        let mut cancel = false;
+        egui::Window::new("Open catalog plot project?")
+            .collapsible(false)
+            .resizable(false)
+            .show(ctx, |ui| {
+                ui.label(
+                    "The Plot Editor has unsaved changes. Opening this project will discard them.",
+                );
+                if let Some(error) = &self.catalog_project_error {
+                    ui.colored_label(egui::Color32::RED, error);
+                }
+                ui.horizontal(|ui| {
+                    discard_and_open = ui.button("Discard changes and open").clicked();
+                    cancel = ui.button("Cancel").clicked();
+                });
+            });
+
+        if cancel {
+            self.pending_catalog_project = None;
+            self.catalog_project_error = None;
+            return;
+        }
+        if discard_and_open && let Some(path) = self.pending_catalog_project.clone() {
+            if let Err(error) = self.load_catalog_project(ctx, &path) {
+                self.catalog_project_error = Some(error);
+            }
         }
     }
 }
@@ -198,6 +278,109 @@ mod tests {
 
         assert_eq!(controller_before, controller_after);
         assert!(editor.open);
+    }
+
+    #[test]
+    fn catalog_project_opens_inside_editor_and_keeps_embedded_data() {
+        let directory = tempfile::tempdir().unwrap();
+        let project_path = directory.path().join("publication.kplot");
+        let source = SampledColumns::new(
+            vec![vec![0.0, 1.0], vec![4.0, 5.0]],
+            vec!["time".into(), "mass".into()],
+        );
+        let mut writer = PlotController::new();
+        writer.load_from_data_source(&source).unwrap();
+        writer
+            .dispatch(Action::SaveProject {
+                path: project_path.to_string_lossy().into_owned(),
+                dimensions: kithe_plot::model::PublicationDimensions::default(),
+            })
+            .unwrap();
+
+        let context = egui::Context::default();
+        let mut editor = KiThePlotWindowState::default();
+        context.begin_pass(Default::default());
+        editor
+            .open_catalog_project(&context, &project_path)
+            .unwrap();
+        let mut output = context.end_pass();
+        output.textures_delta.clear();
+
+        let controller = editor.controller.as_ref().unwrap();
+        assert!(editor.open);
+        assert_eq!(controller.column_len("time"), Some(2));
+        assert_eq!(controller.column_len("mass"), Some(2));
+        assert!(editor.pending_catalog_project.is_none());
+    }
+
+    #[test]
+    fn invalid_catalog_project_does_not_replace_the_current_plot() {
+        let directory = tempfile::tempdir().unwrap();
+        let invalid_path = directory.path().join("invalid.kplot");
+        std::fs::write(&invalid_path, "not a project").unwrap();
+        let source = SampledColumns::new(
+            vec![vec![0.0, 1.0], vec![4.0, 5.0]],
+            vec!["time".into(), "mass".into()],
+        );
+        let mut current = PlotController::new();
+        current.load_from_data_source(&source).unwrap();
+        let before = current.data_summary();
+        let mut editor = KiThePlotWindowState {
+            controller: Some(current),
+            view: Some(PlotEditorView::new()),
+            open: true,
+            ..KiThePlotWindowState::default()
+        };
+
+        let error = editor
+            .load_catalog_project(&egui::Context::default(), &invalid_path)
+            .unwrap_err();
+
+        assert!(error.contains("Could not open KiThePlot project"));
+        assert_eq!(editor.controller.as_ref().unwrap().data_summary(), before);
+        assert!(editor.open);
+    }
+
+    #[test]
+    fn opening_catalog_project_with_unsaved_edits_requires_confirmation() {
+        let directory = tempfile::tempdir().unwrap();
+        let project_path = directory.path().join("pending.kplot");
+        let source = SampledColumns::new(
+            vec![vec![0.0, 1.0], vec![4.0, 5.0]],
+            vec!["time".into(), "mass".into()],
+        );
+        let mut writer = PlotController::new();
+        writer.load_from_data_source(&source).unwrap();
+        writer
+            .dispatch(Action::SaveProject {
+                path: project_path.to_string_lossy().into_owned(),
+                dimensions: kithe_plot::model::PublicationDimensions::default(),
+            })
+            .unwrap();
+        let mut editor = KiThePlotWindowState::default();
+        let context = egui::Context::default();
+        editor.controller = Some(writer);
+
+        // A subsequent edit makes replacement destructive and must be confirmed.
+        editor
+            .controller
+            .as_mut()
+            .unwrap()
+            .dispatch(Action::SetChartTitle("unsaved".into()))
+            .unwrap();
+        let current_summary = editor.controller.as_ref().unwrap().data_summary();
+        editor
+            .open_catalog_project(&context, &project_path)
+            .unwrap();
+
+        assert_eq!(
+            editor.pending_catalog_project.as_deref(),
+            Some(project_path.as_path())
+        );
+        assert_eq!(
+            editor.controller.as_ref().unwrap().data_summary(),
+            current_summary
+        );
     }
 }
 

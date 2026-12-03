@@ -1221,6 +1221,7 @@ impl TGADataset {
         strategy: HampelStrategy,
         out_col: Option<&str>,
     ) -> Result<Self, TGADomainError> {
+        self.ensure_row_identity()?;
         let out_col = default_output_name("hampel_", col, out_col);
         validate_hampel_parameters(window, n_sigma)?;
         validate_filter_output(&self, col, &out_col)?;
@@ -1379,7 +1380,13 @@ impl TGADataset {
             ),
             true,
         );
+        let lineage = if is_drop {
+            self.lineage_for_frame(&new_df.clone().lazy())?
+        } else {
+            self.data_lineage.clone()
+        };
         self.frame = new_df.clone().lazy();
+        self.data_lineage = lineage;
         Ok(self)
     }
     pub fn hampel_filter_null_safe(

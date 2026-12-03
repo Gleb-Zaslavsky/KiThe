@@ -145,7 +145,7 @@ After confirmation, replaces the current workspace with the bundled demonstratio
 Generates synthetic TGA datasets for the selected thermal regime and model, with configurable sampling and supported noise options. Use it to exercise GUI workflows and compare processing results; it changes the current workspace by adding generated experiments.
 
 # Show and redact settings
-Opens the program settings window: calibration line (coefficients k, b), number of plot points, logging level. Changes are saved to tgasettings.json.
+Opens the program settings window: this computer's voltage-to-mass calibration line (coefficients k, b), default instrument name/inventory number, default operator, number of plot points, and logging level. Acquisition defaults prefill new raw-data imports and are copied into each experiment's metadata; they do not alter existing experiments. Calibration coefficients used by a processing operation are recorded with the result, while the active calibration is archived in typed-series CSV. Changes are saved to tgasettings.json.
 
 # Show Logs
 Displays the program event log (logs) for diagnostics.
@@ -282,3 +282,82 @@ Buttons "Add", "Sub", "Mul", "Divide", "ln", "exp" apply the corresponding mathe
 - **Isothermal series:** create one experiment per temperature, with the temperature stored in metadata (a `T` column is optional). Apply mass calibration, conversion, and smoothing independently to each run. Confirm IDs and temperatures, then run an isothermal series method.
 - **Non-isothermal series:** create one experiment per heating rate, bind its temperature trace, and store the heating rate in K/min. Apply the same preprocessing sequence to each run, checking the valid conversion range and temperature units. Then run a non-isothermal series method.
 - Keep the two regimes separate. A missing `T` trace is valid for an explicitly isothermal run, but it is not a substitute for a temperature program in a non-isothermal run.
+
+### Local Catalog
+
+The Local Catalog is a local SQLite index for scientific metadata and references to files. It does not replace the working document, change the target used by **Save**, copy attachments, or synchronize with a server.
+
+#### Configure the library
+
+1. Open **Test Options → TGA Settings...**.
+2. Enter a folder in **Library folder**, or choose **Browse...**. Choose a stable folder on a local disk; the catalog database is created there.
+3. Select **Open / Create local library**. Check that the library ID is displayed.
+4. Select **Save Settings** to remember the library location for later runs.
+
+The library location is machine-specific. The catalog currently works locally; server upload and synchronization are not implemented.
+
+#### Catalog concepts
+
+- **Experiment** is one measurement run with its own stable ID and data.
+- **Series** is an ordered collection of experiments processed or analyzed together, for example runs at several temperatures or heating rates. Series-level results, such as an activation-energy curve, belong to the series, not to an arbitrary member experiment.
+- **Substance** identifies the material. A series is assigned to one substance.
+- **Study** groups related substances and their series. It is an organizational/research grouping, not a replacement for a series.
+- **Prepared sample / batch** describes a physical specimen or batch of a substance. It can be assigned to an individual experiment.
+- **Registration** creates or refreshes searchable catalog cards.
+- **Publication snapshot** records a version of an experiment or series and its attachments. Snapshots are immutable: publishing later creates another version rather than rewriting the previous one.
+
+A useful relationship is: **Study → Substance → Series → Experiments**, with a prepared sample linked to an experiment. A study may contain several substances, and each substance may have several series.
+
+#### Register an experiment
+
+1. Open the desired experiment in the workspace and open **File Manager → Catalog**.
+2. Select that experiment in the catalog's **Experiment** field.
+3. Review the acquisition metadata shown in **Selected experiment metadata**. Date, measurement time, sample description, initial mass and unit, instrument, and operator come from the typed experiment. Edit these in **Column Manager**, then save the typed CSV. Enter only catalog-specific tags and the catalog-only note here. Use the prepared-sample controls for a structured sample/batch link.
+4. Select **Register Selected Experiment**.
+
+Registration records or refreshes searchable metadata; it does not save the numeric data as a file and does not publish an attachment. If the card contains different acquisition facts, registration replaces those fields with values from the current typed experiment; catalog tags and the catalog-only note remain catalog data. The card is a searchable projection, not a second place to edit acquisition facts. Save the typed experiment document separately, then attach it in a publication.
+
+#### Register a raw instrument file
+
+A raw file can be registered before it is imported. Select **Register raw source...** and choose the original file. The catalog records its external location and checksum as a raw-source attachment; it does not parse the file, bind its columns, or alter the current workspace. A raw file has no KiThe row-lineage metadata, so its origin is recorded as unknown. To process it, use **Import raw data** and complete the normal column binding step.
+
+#### Publish one experiment
+
+1. Register the selected experiment and save its typed CSV document.
+2. In **Publish snapshot...**, choose **Single experiment** and confirm the selected experiment.
+3. Add files and choose a purpose for each: **Raw instrument data**, **Typed KiThe document**, **Processed results**, **Plot image**, **Editable KiThePlot**, or **Other**.
+4. Add an author and a concise publication description, then select **Publish Current Experiment**.
+
+A typed single-experiment document must identify the same experiment as the selected target. A dataset-only typed CSV contains column/binding metadata and the experiment ID, but not the full acquisition metadata; when such a file is attached, only its ID can be checked. Use a typed-series CSV when you need the acquisition metadata to travel with the data and be checked against the catalog snapshot. PNG/JPEG images and .kplot files can optionally be linked to a parent publication for the same experiment. The catalog stores each attachment's purpose, format, size, path, and SHA-256 checksum. It does not copy or modify the file.
+
+#### Publish and update a series
+
+To add another run, first add and process it in the KiThe series workflow, then save the complete typed-series CSV. In Catalog, register the current series to refresh its searchable card. To publish the new state, choose **Whole series**, attach the complete typed-series CSV, and select **Publish Current Series**.
+
+The typed-series document must have the same stable series ID and ordered experiment membership as the selected series. For each experiment, publication also checks overlapping metadata (date, sample description, instrument, operator, thermal mode, temperature, and heating rate) against the catalog snapshot. A mismatch rejects publication; save the current typed CSV or correct the experiment metadata first. Measurement time and initial sample mass remain authoritative in the typed CSV even though they are not duplicated in the catalog card. A series-level result remains attached to that series. Do not publish a multi-experiment document as a single experiment. Each publication is a snapshot: after adding a run, publish a new snapshot; the previous snapshot retains its former membership and files.
+
+Registration and publication are distinct. Registering updates the current searchable card; publishing creates a historical, immutable version. A typed-series metadata mismatch blocks publication; save the current series CSV or correct the typed experiment before retrying. This does not alter older publication snapshots. Neither action replaces the typed CSV saved on disk.
+
+#### Create a study and link its records
+
+1. In **Research studies, substances, and samples**, create a study with a name and optional description.
+2. Create or select a substance. Chemical name is required; formula, CAS number, InChIKey, and notes are optional.
+3. Select the study and substance, then choose **Add substance to study**.
+4. Register the current series first. Select its substance and choose **Assign current series to substance**; then choose **Add current series to study**.
+5. To describe a physical specimen, create or select a prepared sample under its substance. Select an experiment and choose **Assign selected sample**, or create and assign a sample to the experiment.
+
+A series must be registered before it can be linked to a substance or study. A study can group several substances and their independent series. **Export study manifest...** exports metadata and relationships as JSON; it does not contain numeric frames or copy attachment files.
+
+#### Browse, inspect, and open
+
+Use **Browse** to search experiment and series cards. Narrow results with **Study filter** and **Substance filter**. By default, the newest publication is shown; enable **Show older publication versions** to inspect earlier snapshots. The browser can show publication descriptions, series membership, attachment purposes, and summaries indexed from typed-series documents.
+
+- **Open typed document** uses the normal document loader and its unsaved-changes confirmation.
+- **Import raw data** opens the binding form; rows are not imported until the bindings are confirmed.
+- .kplot opens in KiThe Plot Editor. PNG/JPEG opens in the system application.
+
+A file marked available has a path that exists; this quick check does not hash large files. Use **Verify checksum** to compare the file with its published SHA-256. If a folder moved, use **Relink moved folder** and select its new location. The catalog verifies referenced files before changing the root and rejects missing or changed content. If a file's contents changed, inspect it and publish a new snapshot instead of silently replacing the old record.
+
+#### Data safety and backups
+
+The catalog stores metadata and external file references, not the scientific data itself. Keep the referenced files at stable locations. Back up both the SQLite library folder and the source/result files separately; backing up the catalog alone does not back up its attachments. A publication is not a backup. Study manifests are metadata exports, not full data packages. Catalog publication and registration do not upload data to a server.

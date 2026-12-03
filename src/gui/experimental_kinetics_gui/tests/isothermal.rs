@@ -726,6 +726,7 @@ fn story_isothermal_method_rejects_series_without_isothermal_metadata() {
                     isothermal_temperature: None,
                     thermal_mode: crate::Kinetics::experimental_kinetics::experiment_series_main::ExperimentThermalMode::Unspecified,
                     comment: None,
+                    acquisition: Default::default(),
                 },
             )
             .unwrap();

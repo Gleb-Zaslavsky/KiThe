@@ -7,11 +7,13 @@
 use super::*;
 use crate::Kinetics::experimental_kinetics::analysis_results::AnalysisResultCatalog;
 use crate::Kinetics::experimental_kinetics::column_provenance::ColumnProvenance;
+use crate::Kinetics::experimental_kinetics::data_lineage::DataLineage;
 use crate::Kinetics::experimental_kinetics::experiment_series_main::CalibrationSnapshot;
 use crate::Kinetics::experimental_kinetics::one_experiment_dataset::{
     ColumnMeta, ColumnNature, ColumnOrigin, History, OperationRecord, TGADataset, TGASchema, Unit,
 };
-use polars::prelude::{CsvReader, SerReader, col};
+use crate::Kinetics::experimental_kinetics::row_identity::{ROW_ID_COLUMN, fresh_namespace};
+use polars::prelude::{CsvReader, DataType, SerReader, col};
 use std::collections::HashSet;
 use std::io::Cursor;
 
@@ -23,11 +25,17 @@ struct SeriesExperimentRecord {
     isothermal_temperature: Option<f64>,
     thermal_mode: Option<ExperimentThermalMode>,
     comment: Option<String>,
+    acquisition: AcquisitionMetadata,
     len: usize,
     columns: Vec<SeriesColumnRecord>,
     binds: HashMap<String, Option<String>>,
     provenance: HashMap<String, ColumnProvenance>,
+    data_lineage: DataLineage,
+    row_id_namespace: Option<String>,
+    row_id_header: Option<String>,
     history: Vec<OperationRecord>,
+    history_metadata_seen: bool,
+    lineage_metadata_seen: bool,
 }
 
 #[derive(Clone, Debug)]
@@ -90,7 +98,7 @@ pub(super) fn to_csv_series_selected_impl(
     let mut max_height = 0usize;
     let mut selected_column_count = 0usize;
     for exp in &selected_experiments {
-        let df = exp.dataset.frame.clone().collect()?;
+        let df = exp.dataset.frame().collect()?;
         if let Some(columns_by_experiment) = columns_by_experiment {
             let selected_names = columns_by_experiment.get(&exp.meta.id).ok_or_else(|| {
                 TGADomainError::InvalidOperation(format!(
@@ -139,6 +147,7 @@ pub(super) fn to_csv_series_selected_impl(
     }];
     // Selection exports are data interchange files, not complete session documents.
     if experiment_ids.is_none() && columns_by_experiment.is_none() {
+        meta_lines.push(format!("#META\tSERIES\t{}", series.identity()));
         let analysis_json = serde_json::to_string(&series.analysis_results).map_err(|error| {
             TGADomainError::InvalidOperation(format!(
                 "Failed to serialize analysis results: {error}"
@@ -164,7 +173,83 @@ pub(super) fn to_csv_series_selected_impl(
             thermal_mode_tag(exp.meta.resolved_thermal_mode()),
             encode_opt_string(exp.meta.comment.as_deref()),
         ));
+        if let Some(mass) = exp.meta.acquisition.initial_sample_mass {
+            mass.validate()?;
+        }
+        let acquisition = &exp.meta.acquisition;
+        meta_lines.push(format!(
+            "#META\tACQ\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}",
+            exp_id_token,
+            encode_opt_string(
+                acquisition
+                    .measurement_date
+                    .map(|date| date.to_string())
+                    .as_deref()
+            ),
+            encode_opt_string(
+                acquisition
+                    .measurement_time
+                    .map(|time| time.format("%H:%M:%S%.f").to_string())
+                    .as_deref()
+            ),
+            encode_opt_string(acquisition.sample_description.as_deref()),
+            encode_opt_f64(acquisition.initial_sample_mass.map(|mass| mass.value)),
+            acquisition
+                .initial_sample_mass
+                .map(|mass| mass_unit_tag(mass.unit))
+                .unwrap_or("-"),
+            encode_opt_string(acquisition.instrument.as_deref()),
+            encode_opt_string(acquisition.operator.as_deref()),
+        ));
         meta_lines.push(format!("#META\tLEN\t{}\t{}", exp_id_token, df.height()));
+        let row_id_namespace = if exp.dataset.data_lineage.row_namespace.is_empty() {
+            return Err(TGADomainError::InvalidOperation(format!(
+                "Experiment '{}' has no row identity namespace",
+                exp.meta.id
+            )));
+        } else {
+            exp.dataset.data_lineage.row_namespace.as_str()
+        };
+        let row_id_header =
+            build_unique_series_header(&mut header_counts, &exp_id, ROW_ID_COLUMN, idx);
+        meta_lines.push(format!(
+            "#META\tROWIDS\t{}\t{}\t{}",
+            exp_id_token,
+            escape_meta_field(row_id_namespace),
+            escape_meta_field(&row_id_header),
+        ));
+        let row_ids = exp.dataset.internal_row_ids()?;
+        if row_ids.len() != df.height() {
+            return Err(TGADomainError::InvalidOperation(format!(
+                "Experiment '{}' has {} row IDs but {} data rows",
+                exp.meta.id,
+                row_ids.len(),
+                df.height()
+            )));
+        }
+        exp.dataset
+            .data_lineage
+            .validate_current_rows(&row_ids)
+            .map_err(|error| {
+                TGADomainError::InvalidOperation(format!(
+                    "Invalid row lineage for experiment '{}': {error}",
+                    exp.meta.id
+                ))
+            })?;
+        exp.dataset
+            .data_lineage
+            .validate_history_links(exp.dataset.history_of_operations.vector_of_operations.len())
+            .map_err(|error| {
+                TGADomainError::InvalidOperation(format!(
+                    "Invalid operation references for experiment '{}': {error}",
+                    exp.meta.id
+                ))
+            })?;
+        let mut padded_row_ids = Vec::with_capacity(max_height);
+        for row in 0..max_height {
+            padded_row_ids.push(row_ids.get(row).copied());
+        }
+        export_columns.push(Series::new(row_id_header.clone().into(), padded_row_ids).into());
         let history_json =
             serde_json::to_string(&exp.dataset.history_of_operations.vector_of_operations)
                 .map_err(|error| {
@@ -177,6 +262,31 @@ pub(super) fn to_csv_series_selected_impl(
             "#META\tHISTORY\t{}\t{}",
             exp_id_token, history_json
         ));
+        {
+            let selected_names = columns_by_experiment
+                .and_then(|by_exp| by_exp.get(&exp.meta.id))
+                .cloned()
+                .unwrap_or_else(|| exp.dataset.list_of_columns());
+            let selected_names = selected_names
+                .iter()
+                .map(String::as_str)
+                .collect::<Vec<_>>();
+            let mut lineage = exp.dataset.data_lineage.clone();
+            lineage.retain_columns(&selected_names);
+            lineage
+                .validate()
+                .map_err(TGADomainError::InvalidOperation)?;
+            let lineage_json = serde_json::to_string(&lineage).map_err(|error| {
+                TGADomainError::InvalidOperation(format!(
+                    "Failed to serialize row lineage for '{}': {}",
+                    exp_id, error
+                ))
+            })?;
+            meta_lines.push(format!(
+                "#META\tLINEAGE\t{}\t{}",
+                exp_id_token, lineage_json
+            ));
+        }
 
         for (bind_key, bind_value) in [
             ("time", exp.dataset.schema.time.as_ref()),
@@ -264,7 +374,7 @@ pub(super) fn to_csv_series_selected_impl(
             e
         ))
     })?;
-    writeln!(file, "# format_version=7").map_err(|e| {
+    writeln!(file, "# format_version=10").map_err(|e| {
         TGADomainError::InvalidOperation(format!(
             "Failed to write series CSV '{}': {}",
             path.display(),
@@ -348,6 +458,7 @@ pub(super) fn from_csv_series_impl(path: &Path) -> Result<TGASeries, TGADomainEr
     let mut order: Vec<String> = Vec::new();
     let mut csv_data = String::new();
     let mut format_version = None;
+    let mut series_identity = None;
     let mut calibration_snapshot = None;
     let mut calibration_metadata_seen = false;
     let mut analysis_results = AnalysisResultCatalog::default();
@@ -366,7 +477,7 @@ pub(super) fn from_csv_series_impl(path: &Path) -> Result<TGASeries, TGADomainEr
                     version, error
                 ))
             })?;
-            if !(1..=7).contains(&parsed) {
+            if !(1..=10).contains(&parsed) {
                 return Err(TGADomainError::InvalidOperation(format!(
                     "Unsupported series CSV format version '{}'",
                     parsed
@@ -384,6 +495,7 @@ pub(super) fn from_csv_series_impl(path: &Path) -> Result<TGASeries, TGADomainEr
                 &mut calibration_metadata_seen,
                 &mut analysis_results,
                 &mut analysis_metadata_seen,
+                &mut series_identity,
             )?;
             continue;
         }
@@ -401,6 +513,9 @@ pub(super) fn from_csv_series_impl(path: &Path) -> Result<TGASeries, TGADomainEr
     };
 
     let mut series = TGASeries::new();
+    if let Some(identity) = series_identity {
+        series.restore_identity(identity);
+    }
     series.set_calibration_snapshot(calibration_snapshot);
     series.analysis_results = analysis_results;
     series
@@ -414,6 +529,14 @@ pub(super) fn from_csv_series_impl(path: &Path) -> Result<TGASeries, TGADomainEr
                 id
             ))
         })?;
+        if format_version.unwrap_or(1) >= 10
+            && (!rec.history_metadata_seen || !rec.lineage_metadata_seen)
+        {
+            return Err(TGADomainError::InvalidOperation(format!(
+                "Version 10 series CSV is missing history or lineage metadata for experiment '{}'",
+                rec.id
+            )));
+        }
 
         let mut exp_columns: Vec<Column> = Vec::new();
         if let Some(df) = data_df.as_ref() {
@@ -485,6 +608,7 @@ pub(super) fn from_csv_series_impl(path: &Path) -> Result<TGASeries, TGADomainEr
                 E: rec.binds.get("E").cloned().flatten(),
                 R2: rec.binds.get("R2").cloned().flatten(),
             },
+            data_lineage: rec.data_lineage.clone(),
             oneframeplot: None,
             history_of_operations: History {
                 vector_of_operations: rec.history.clone(),
@@ -493,6 +617,101 @@ pub(super) fn from_csv_series_impl(path: &Path) -> Result<TGASeries, TGADomainEr
             undo_stack: Default::default(),
             undo_snapshot_latch: false,
         };
+        if let Some(header) = rec.row_id_header.as_deref() {
+            let id_column = data_df
+                .as_ref()
+                .ok_or_else(|| {
+                    TGADomainError::InvalidOperation(format!(
+                        "Experiment '{}' declares row IDs but the CSV data table is empty",
+                        rec.id
+                    ))
+                })?
+                .column(header)
+                .map_err(|_| {
+                    TGADomainError::InvalidOperation(format!(
+                        "Series CSV is missing internal row-ID column '{}' for experiment '{}'",
+                        header, rec.id
+                    ))
+                })?
+                .cast(&DataType::UInt64)
+                .map_err(|error| {
+                    TGADomainError::InvalidOperation(format!(
+                        "Invalid internal row-ID values for experiment '{}': {error}",
+                        rec.id
+                    ))
+                })?;
+            let ids = id_column.u64().map_err(|error| {
+                TGADomainError::InvalidOperation(format!(
+                    "Invalid internal row-ID column for experiment '{}': {error}",
+                    rec.id
+                ))
+            })?;
+            let ids = (0..rec.len)
+                .map(|row| {
+                    ids.get(row).ok_or_else(|| {
+                        TGADomainError::InvalidOperation(format!(
+                            "Missing internal row ID at row {row} for experiment '{}'",
+                            rec.id
+                        ))
+                    })
+                })
+                .collect::<Result<Vec<_>, _>>()?;
+            if format_version.unwrap_or(1) >= 10
+                && ids
+                    .iter()
+                    .max()
+                    .is_some_and(|max_id| rec.data_lineage.next_row_id <= *max_id)
+            {
+                return Err(TGADomainError::InvalidOperation(format!(
+                    "Experiment '{}' has a next-row-ID counter that is not above its stored IDs",
+                    rec.id
+                )));
+            }
+            let namespace = rec.row_id_namespace.clone().ok_or_else(|| {
+                TGADomainError::InvalidOperation(format!(
+                    "Experiment '{}' has row IDs without a namespace",
+                    rec.id
+                ))
+            })?;
+            if !dataset.data_lineage.row_namespace.is_empty()
+                && dataset.data_lineage.row_namespace != namespace
+            {
+                return Err(TGADomainError::InvalidOperation(format!(
+                    "Row identity namespace disagrees with lineage metadata for '{}'",
+                    rec.id
+                )));
+            }
+            dataset.restore_row_identity(namespace, ids)?;
+        } else {
+            if format_version.unwrap_or(1) >= 10 {
+                return Err(TGADomainError::InvalidOperation(format!(
+                    "Version {} series CSV is missing ROWIDS metadata for experiment '{}'",
+                    format_version.unwrap_or(1),
+                    rec.id
+                )));
+            }
+            dataset.data_lineage.row_namespace = fresh_namespace();
+            dataset.initialize_row_identity()?;
+        }
+        let current_ids = dataset.internal_row_ids()?;
+        dataset
+            .data_lineage
+            .validate_current_rows(&current_ids)
+            .map_err(TGADomainError::InvalidOperation)?;
+        dataset
+            .data_lineage
+            .validate_history_links(dataset.history_of_operations.vector_of_operations.len())
+            .map_err(TGADomainError::InvalidOperation)?;
+        for contribution in &dataset.data_lineage.contributions {
+            for column in &contribution.columns {
+                if !dataset.schema.columns.contains_key(column) {
+                    return Err(TGADomainError::InvalidOperation(format!(
+                        "Lineage references unknown column '{}' in experiment '{}'",
+                        column, rec.id
+                    )));
+                }
+            }
+        }
         dataset
             .schema
             .refresh_active_column_natures()
@@ -526,6 +745,7 @@ pub(super) fn from_csv_series_impl(path: &Path) -> Result<TGASeries, TGADomainEr
                     .thermal_mode
                     .unwrap_or(ExperimentThermalMode::Unspecified),
                 comment: rec.comment,
+                acquisition: rec.acquisition,
             },
         };
         series.push(experiment)?;
@@ -542,6 +762,7 @@ fn parse_series_meta_line(
     calibration_metadata_seen: &mut bool,
     analysis_results: &mut AnalysisResultCatalog,
     analysis_metadata_seen: &mut bool,
+    series_identity: &mut Option<String>,
 ) -> Result<(), TGADomainError> {
     let parts: Vec<&str> = payload.split('\t').collect();
     if parts.is_empty() {
@@ -549,6 +770,20 @@ fn parse_series_meta_line(
     }
 
     match parts[0] {
+        "SERIES" => {
+            if parts.len() != 2 || series_identity.is_some() {
+                return Err(TGADomainError::InvalidOperation(
+                    "Invalid or duplicate SERIES metadata".to_string(),
+                ));
+            }
+            let identity = uuid::Uuid::parse_str(parts[1]).map_err(|error| {
+                TGADomainError::InvalidOperation(format!(
+                    "Invalid series identity '{}': {error}",
+                    parts[1]
+                ))
+            })?;
+            *series_identity = Some(identity.to_string());
+        }
         "ANALYSIS" => {
             if *analysis_metadata_seen || parts.len() != 2 {
                 return Err(TGADomainError::InvalidOperation(
@@ -627,6 +862,59 @@ fn parse_series_meta_line(
                 rec.comment = decode_opt_string(parts[4])?;
             }
         }
+        "ACQ" => {
+            if parts.len() != 9 {
+                return Err(TGADomainError::InvalidOperation(format!(
+                    "Invalid ACQ metadata line: '{}'",
+                    payload
+                )));
+            }
+            let id = unescape_meta_field(parts[1])?;
+            if !records.contains_key(&id) {
+                order.push(id.clone());
+            }
+            let rec = records
+                .entry(id.clone())
+                .or_insert_with(|| SeriesExperimentRecord {
+                    id,
+                    ..Default::default()
+                });
+            let date = decode_opt_string(parts[2])?
+                .map(|value| chrono::NaiveDate::parse_from_str(&value, "%Y-%m-%d"))
+                .transpose()
+                .map_err(|error| {
+                    TGADomainError::InvalidOperation(format!("Invalid measurement date: {error}"))
+                })?;
+            let time = decode_opt_string(parts[3])?
+                .map(|value| chrono::NaiveTime::parse_from_str(&value, "%H:%M:%S%.f"))
+                .transpose()
+                .map_err(|error| {
+                    TGADomainError::InvalidOperation(format!("Invalid measurement time: {error}"))
+                })?;
+            let mass_value = decode_opt_f64(parts[5])?;
+            let mass_unit = if parts[6] == "-" {
+                None
+            } else {
+                Some(parse_mass_unit_tag(parts[6])?)
+            };
+            let initial_sample_mass =
+                match (mass_value, mass_unit) {
+                    (Some(value), Some(unit)) => Some(SampleMass { value, unit }.validate()?),
+                    (None, None) => None,
+                    _ => return Err(TGADomainError::InvalidOperation(
+                        "Sample mass value and unit must either both be present or both be empty"
+                            .to_string(),
+                    )),
+                };
+            rec.acquisition = AcquisitionMetadata {
+                measurement_date: date,
+                measurement_time: time,
+                sample_description: decode_opt_string(parts[4])?,
+                initial_sample_mass,
+                instrument: decode_opt_string(parts[7])?,
+                operator: decode_opt_string(parts[8])?,
+            };
+        }
         "LEN" => {
             if parts.len() != 3 {
                 return Err(TGADomainError::InvalidOperation(format!(
@@ -650,6 +938,31 @@ fn parse_series_meta_line(
                     parts[2], e
                 ))
             })?;
+        }
+        "ROWIDS" => {
+            if parts.len() != 4 {
+                return Err(TGADomainError::InvalidOperation(
+                    "Invalid ROWIDS metadata line".to_string(),
+                ));
+            }
+            let id = unescape_meta_field(parts[1])?;
+            if !records.contains_key(&id) {
+                order.push(id.clone());
+            }
+            let rec = records
+                .entry(id.clone())
+                .or_insert_with(|| SeriesExperimentRecord {
+                    id,
+                    ..Default::default()
+                });
+            if rec.row_id_header.is_some() {
+                return Err(TGADomainError::InvalidOperation(format!(
+                    "Experiment '{}' declares row IDs more than once",
+                    rec.id
+                )));
+            }
+            rec.row_id_namespace = Some(unescape_meta_field(parts[2])?);
+            rec.row_id_header = Some(unescape_meta_field(parts[3])?);
         }
         "BIND" => {
             if parts.len() != 4 {
@@ -738,12 +1051,52 @@ fn parse_series_meta_line(
                     id,
                     ..Default::default()
                 });
+            if rec.history_metadata_seen {
+                return Err(TGADomainError::InvalidOperation(format!(
+                    "Experiment '{}' declares history metadata more than once",
+                    rec.id
+                )));
+            }
+            rec.history_metadata_seen = true;
             rec.history = serde_json::from_str(parts[2]).map_err(|error| {
                 TGADomainError::InvalidOperation(format!(
                     "Invalid operation history metadata for '{}': {}",
                     rec.id, error
                 ))
             })?;
+        }
+        "LINEAGE" => {
+            if parts.len() != 3 {
+                return Err(TGADomainError::InvalidOperation(
+                    "Invalid LINEAGE metadata line".to_string(),
+                ));
+            }
+            let id = unescape_meta_field(parts[1])?;
+            if !records.contains_key(&id) {
+                order.push(id.clone());
+            }
+            let rec = records
+                .entry(id.clone())
+                .or_insert_with(|| SeriesExperimentRecord {
+                    id,
+                    ..Default::default()
+                });
+            if rec.lineage_metadata_seen {
+                return Err(TGADomainError::InvalidOperation(format!(
+                    "Experiment '{}' declares lineage metadata more than once",
+                    rec.id
+                )));
+            }
+            rec.lineage_metadata_seen = true;
+            rec.data_lineage = serde_json::from_str(parts[2]).map_err(|error| {
+                TGADomainError::InvalidOperation(format!(
+                    "Invalid row lineage metadata for '{}': {}",
+                    rec.id, error
+                ))
+            })?;
+            rec.data_lineage
+                .validate()
+                .map_err(TGADomainError::InvalidOperation)?;
         }
         _ => {}
     }
@@ -847,6 +1200,23 @@ fn parse_unit_tag(tag: &str) -> Result<Unit, TGADomainError> {
         _ => Err(TGADomainError::InvalidOperation(format!(
             "Unknown unit tag '{}'",
             tag
+        ))),
+    }
+}
+
+fn mass_unit_tag(unit: SampleMassUnit) -> &'static str {
+    match unit {
+        SampleMassUnit::Gram => "g",
+        SampleMassUnit::Milligram => "mg",
+    }
+}
+
+fn parse_mass_unit_tag(tag: &str) -> Result<SampleMassUnit, TGADomainError> {
+    match tag {
+        "g" => Ok(SampleMassUnit::Gram),
+        "mg" => Ok(SampleMassUnit::Milligram),
+        _ => Err(TGADomainError::InvalidOperation(format!(
+            "Unknown sample-mass unit '{tag}'"
         ))),
     }
 }

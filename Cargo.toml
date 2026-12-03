@@ -1,6 +1,6 @@
 [package]
 name = "KiThe"
-version = "0.3.23"
+version = "0.3.24"
 edition = "2024"
 author = "Gleb Zaslavsky"
 license = "MIT"
@@ -62,6 +62,7 @@ tabled = "0.22.0"
 strum = "0.28.0"
 strum_macros = "0.28.0"
 serde_json = "1.0.154"
+rusqlite = { version = "0.43.0", features = ["bundled"] }
 uuid = { version = "1", features = ["v4"] }
 sha2 = "0.11.1"
 loc = "0.5.0"
@@ -90,7 +91,7 @@ rust_xlsxwriter = "0.104.0"
 plotters = "0.3"
 chrono = "0.4.41"
 dialoguer = "0.12.0"
-polars ={ version = "0.55.2", features = ["lazy", "csv", "parquet", "rolling_window", "polars-ops"] }
+polars ={ version = "0.55.2", features = ["lazy", "csv", "parquet", "rolling_window", "polars-ops", "is_in"] }
 ndarray = "0.17.2"
 
 ndarray-stats = "0.7.0"
@@ -157,6 +158,10 @@ harness = false
 
 [[bench]]
 name = "reaction_network_ivp_baseline"
+harness = false
+
+[[bench]]
+name = "experimental_kinetics_lineage"
 harness = false
 
 

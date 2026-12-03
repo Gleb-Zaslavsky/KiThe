@@ -447,7 +447,7 @@ impl TGAExperiment {
         from: f64,
         to: f64,
     ) -> Result<Self, TGADomainError> {
-        let dataset = self.dataset.cut_range_inverse_on_column(column, from, to);
+        let dataset = self.dataset.cut_range_inverse_on_column(column, from, to)?;
         Ok(Self {
             dataset,
             meta: self.meta,
